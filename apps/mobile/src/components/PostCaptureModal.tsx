@@ -103,6 +103,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   const engines = availableEngines.filter(isEngineName);
   const [placeText, setPlaceText] = useState('');
   const placeTouchedRef = useRef(false);
+  const placeInputRef = useRef<TextInput>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -134,20 +135,43 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
     setLocating(true);
     setLocError(null);
     try {
-      const perm = await Location.requestForegroundPermissionsAsync();
-      if (perm.status !== 'granted') {
-        setLocError('未授予定位权限');
+      const enabled = await Location.hasServicesEnabledAsync().catch(() => true);
+      if (!enabled) {
+        setLocError('系统定位未开启，请开启「位置信息」或直接在下方输入地点');
+        placeInputRef.current?.focus();
         return;
       }
-      const pos =
-        (await Location.getLastKnownPositionAsync({ maxAge: 5 * 60 * 1000 })) ??
-        (await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }), 8000));
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        setLocError('未授予定位权限，可在下方手动输入地点');
+        placeInputRef.current?.focus();
+        return;
+      }
+      // 1) Prefer recent cached fix (instant on Wi-Fi-only tablets & non-GMS Android);
+      // 2) Try Lowest/network accuracy (fast indoors without GPS satellite lock);
+      // 3) Fall back to any cached last-known position before failing gracefully.
+      let pos = await Location.getLastKnownPositionAsync({ maxAge: 30 * 60 * 1000 }).catch(() => null);
+      if (!pos) {
+        try {
+          pos = await withTimeout(
+            Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Lowest }),
+            6000,
+          );
+        } catch {
+          pos = await Location.getLastKnownPositionAsync().catch(() => null);
+        }
+      }
+      if (!pos) {
+        setLocError('当前室内暂无定位信号，可直接在下方手动输入地点');
+        placeInputRef.current?.focus();
+        return;
+      }
       const lat = Math.round(pos.coords.latitude * 1e6) / 1e6;
       const lng = Math.round(pos.coords.longitude * 1e6) / 1e6;
       let name: string | null = null;
       try {
-        // Android Geocoder needs network; coordinates alone are still recorded offline.
-        name = placeName((await withTimeout(Location.reverseGeocodeAsync({ latitude: lat, longitude: lng }), 5000))[0]);
+        // Android Geocoder needs network/GMS; keep timeout tight so coordinates still save fast.
+        name = placeName((await withTimeout(Location.reverseGeocodeAsync({ latitude: lat, longitude: lng }), 3000))[0]);
       } catch {
         name = null;
       }
@@ -157,7 +181,8 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
       const shownName = placeTouchedRef.current ? placeText.trim() || null : name;
       if (!titleTouchedRef.current) setTitle(defaultCaptureTitle(shownName, capture.startedAt));
     } catch (e) {
-      setLocError(e instanceof Error ? e.message : '定位失败');
+      setLocError(e instanceof Error ? e.message : '定位失败，可在下方手动输入地点');
+      placeInputRef.current?.focus();
     } finally {
       setLocating(false);
     }
@@ -288,6 +313,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               )}
             </Pressable>
             <TextInput
+              ref={placeInputRef}
               value={placeText}
               onChangeText={(v) => {
                 setPlaceText(v);

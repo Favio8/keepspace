@@ -46,8 +46,25 @@ if ($Adb) {
         Write-Host "  [OK] USB reverse active on $s -> http://127.0.0.1:$port" -ForegroundColor Green
     }
     if (-not $serials) {
-        Write-Host "  [INFO] No USB ADB device detected (LAN / Tailscale pairing still works)." -ForegroundColor Yellow
+        Write-Host "  [INFO] No USB ADB device detected yet (auto-watch enabled; LAN/Tailscale also works)." -ForegroundColor Yellow
     }
+    # Auto-restore `adb reverse` whenever the USB cable is unplugged and re-plugged
+    Start-Job -ScriptBlock {
+        param($adbExe, $p)
+        $env:ADB_LIBUSB = "1"
+        while ($true) {
+            Start-Sleep -Seconds 3
+            try {
+                $devs = & $adbExe devices 2>$null | Select-String "\tdevice$" | ForEach-Object { ($_ -split "\t")[0] }
+                foreach ($d in $devs) {
+                    $rev = (& $adbExe -s $d reverse --list 2>$null | Out-String)
+                    if ($rev -notmatch "tcp:$p") {
+                        & $adbExe -s $d reverse "tcp:$p" "tcp:$p" 2>$null | Out-Null
+                    }
+                }
+            } catch {}
+        }
+    } -ArgumentList $Adb, $port | Out-Null
 } else {
     Write-Host "[KeepSpace] adb.exe not found in PATH or Android SDK; starting LAN/Tailscale mode." -ForegroundColor Yellow
 }

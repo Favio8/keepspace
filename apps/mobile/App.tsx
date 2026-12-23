@@ -10,11 +10,12 @@
  */
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Animated, BackHandler, Easing, Linking, StyleSheet, Text, View } from 'react-native';
+import { Animated, BackHandler, Easing, Linking, StyleSheet, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { FloatingTabBar, type TabKey } from './src/components/FloatingTabBar';
+import { LaunchSplash } from './src/components/LaunchSplash';
 import { showToast, ToastHost } from './src/components/Toast';
 import { CaptureScreen } from './src/screens/CaptureScreen';
 import { NodeSettingsScreen } from './src/screens/NodeSettingsScreen';
@@ -26,7 +27,7 @@ import { nodeStore, testAndSaveConnection } from './src/services/nodeService';
 import { syncAll, syncStore } from './src/services/syncService';
 import { uploadStore } from './src/services/uploadQueue';
 import { useStore } from './src/state/store';
-import { colors, mono, type } from './src/theme/tokens';
+import { colors } from './src/theme/tokens';
 import { ACTIVE_JOB_STATES } from './src/types/contracts';
 import { parsePairingCode } from './src/utils/pairing';
 
@@ -65,6 +66,7 @@ function FadeOverlay({ visible, children }: { visible: boolean; children: ReactN
 
 function Shell(): JSX.Element {
   const [booted, setBooted] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
   const [tab, setTab] = useState<TabKey>('spaces');
   const [capturing, setCapturing] = useState(false);
   const [viewerSpaceId, setViewerSpaceId] = useState<string | null>(null);
@@ -170,54 +172,52 @@ function Shell(): JSX.Element {
     setCapturing(false);
     setTab('spaces');
   }, []);
+  const finishSplash = useCallback(() => setSplashDone(true), []);
 
   const busy = uploadsBusy || jobsBusy;
   const immersive = capturing || viewerSpaceId !== null;
 
-  if (!booted) {
-    return (
-      <View style={[styles.root, styles.splash]}>
-        <StatusBar style="dark" />
-        <Text style={type.display}>KeepSpace</Text>
-        <Text style={styles.splashSub}>3D 空间相册 · 本地优先</Text>
-      </View>
-    );
-  }
-
   return (
     <View style={styles.root}>
-      <StatusBar style={immersive ? 'light' : 'dark'} />
+      <StatusBar style={splashDone ? (immersive ? 'light' : 'dark') : 'dark'} />
 
-      <View style={[styles.fill, tab !== 'spaces' && styles.hidden]}>
-        <SpacesScreen
-          active={tab === 'spaces' && !immersive}
-          onOpenSpace={openSpace}
-          onOpenNode={openNode}
-          onPair={openPairing}
-          onCapture={startCapture}
-        />
-      </View>
-      <View style={[styles.fill, tab !== 'node' && styles.hidden]}>
-        <NodeSettingsScreen active={tab === 'node' && !immersive} scanRequest={scanRequest} />
-      </View>
+      {booted ? (
+        <>
+          <View style={[styles.fill, tab !== 'spaces' && styles.hidden]}>
+            <SpacesScreen
+              active={tab === 'spaces' && !immersive}
+              onOpenSpace={openSpace}
+              onOpenNode={openNode}
+              onPair={openPairing}
+              onCapture={startCapture}
+            />
+          </View>
+          <View style={[styles.fill, tab !== 'node' && styles.hidden]}>
+            <NodeSettingsScreen active={tab === 'node' && !immersive} scanRequest={scanRequest} />
+          </View>
 
-      {!immersive ? (
-        <FloatingTabBar
-          active={tab}
-          onChange={setTab}
-          onCapture={startCapture}
-          spacesBadge={busy && tab !== 'spaces'}
-          nodeBadge={node.ready && (node.connection === 'unpaired' || node.connection === 'offline')}
-        />
+          {!immersive ? (
+            <FloatingTabBar
+              active={tab}
+              onChange={setTab}
+              onCapture={startCapture}
+              spacesBadge={busy && tab !== 'spaces'}
+              nodeBadge={node.ready && (node.connection === 'unpaired' || node.connection === 'offline')}
+            />
+          ) : null}
+
+          <FadeOverlay visible={capturing}>
+            <CaptureScreen onClose={closeCapture} onQueued={queued} />
+          </FadeOverlay>
+
+          <FadeOverlay visible={viewerSpaceId !== null}>
+            {viewerSpaceId ? <SpaceViewerScreen key={viewerSpaceId} spaceId={viewerSpaceId} onClose={closeViewer} /> : null}
+          </FadeOverlay>
+        </>
       ) : null}
 
-      <FadeOverlay visible={capturing}>
-        <CaptureScreen onClose={closeCapture} onQueued={queued} />
-      </FadeOverlay>
-
-      <FadeOverlay visible={viewerSpaceId !== null}>
-        {viewerSpaceId ? <SpaceViewerScreen key={viewerSpaceId} spaceId={viewerSpaceId} onClose={closeViewer} /> : null}
-      </FadeOverlay>
+      {/* Top-most until it fades out; the tabs above mount underneath as soon as boot finishes. */}
+      {!splashDone ? <LaunchSplash ready={booted} onFinished={finishSplash} /> : null}
 
       <ToastHost />
     </View>
@@ -238,6 +238,4 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.paper },
   fill: { flex: 1 },
   hidden: { display: 'none' },
-  splash: { alignItems: 'center', justifyContent: 'center' },
-  splashSub: { ...mono, fontSize: 12, color: colors.stone, marginTop: 8 },
 });

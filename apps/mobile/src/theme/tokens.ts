@@ -39,6 +39,11 @@ export const colors = {
   glassTab: 'rgba(255, 255, 255, 0.86)',
   glassDarkStrong: 'rgba(18, 18, 18, 0.72)',
   inkSoft: 'rgba(28, 25, 23, 0.06)',
+  // --- brand mark (3-plane spatial K, assets/brand-k.svg) ---
+  brandPillar: '#141416',
+  brandWing: '#57534E',
+  brandFloor: '#E07A12',
+  splashGlow: '#F3E7D6',
 } as const;
 
 export const radius = {

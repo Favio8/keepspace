@@ -56,7 +56,11 @@ export function Sidebar(p: SidebarProps): JSX.Element {
     return (
       <aside class="ks-sidebar is-collapsed" aria-label="侧边栏（已收起）">
         <button type="button" class="ks-rail-btn ks-rail-logo" onClick={p.onToggle} aria-label="展开侧边栏" title="展开侧边栏">
-          <span class="ks-mark">K</span>
+          <svg class="ks-mark" width="22" height="22" viewBox="0 0 1024 1024" aria-hidden="true">
+            <path d="M 246.00 305.53 A 8.00 8.00 0 0 1 250.00 298.60 L 388.00 218.93 A 8.00 8.00 0 0 1 400.00 225.86 L 400.00 798.14 A 8.00 8.00 0 0 1 388.00 805.07 L 250.00 725.40 A 8.00 8.00 0 0 1 246.00 718.47 Z" fill="#141416" />
+            <path d="M 426.00 419.85 A 8.00 8.00 0 0 1 430.00 412.92 L 766.00 218.93 A 8.00 8.00 0 0 1 778.00 225.86 L 778.00 370.90 A 8.00 8.00 0 0 1 774.00 377.83 L 438.00 571.82 A 8.00 8.00 0 0 1 426.00 564.89 Z" fill="#57534E" />
+            <path d="M 433.15 615.80 A 8.00 8.00 0 0 1 433.22 601.86 L 563.65 529.22 A 8.00 8.00 0 0 1 571.54 529.28 L 774.00 646.17 A 8.00 8.00 0 0 1 778.00 653.10 L 778.00 798.24 A 8.00 8.00 0 0 1 766.04 805.20 Z" fill="#E07A12" />
+          </svg>
         </button>
         <span class={`ks-dot ks-dot--${online ? "online" : "offline"}`} title={online ? "节点在线" : "节点离线"} />
         <button type="button" class="ks-rail-btn" onClick={p.onOpenPairing} disabled={!p.pairing} aria-label="配对二维码" title="配对二维码">
