@@ -45,6 +45,11 @@ def count_ply_vertices(ply_path: Path) -> int:
 
 
 def compute_laplacian_variance(image_path: Path) -> float:
+    with Image.open(image_path) as img:
+        return _laplacian_variance(img.convert("L"))
+
+
+def _laplacian_variance(image: Image.Image) -> float:
     """Compute exact 2D discrete Laplacian variance Var(nabla^2 I) on grayscale image.
 
     Uses the 4-neighbor discrete Laplacian kernel:
@@ -52,8 +57,7 @@ def compute_laplacian_variance(image_path: Path) -> float:
          [ 1, -4,  1],
          [ 0,  1,  0]]
     """
-    with Image.open(image_path) as img:
-        gray = np.asarray(img.convert("L"), dtype=np.float32)
+    gray = np.asarray(image, dtype=np.float32)
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return 0.0
     laplacian = (
@@ -66,17 +70,25 @@ def compute_laplacian_variance(image_path: Path) -> float:
     return float(np.var(laplacian))
 
 
+def _score_frame(path: Path) -> tuple[float, np.ndarray]:
+    with Image.open(path) as img:
+        gray = img.convert("L")
+        thumb = gray.resize((48, 48), Image.Resampling.BILINEAR)
+        return _laplacian_variance(gray), np.asarray(thumb, dtype=np.int16)
+
+
 def select_sharp_frames(
     candidate_paths: list[Path],
     *,
     target_frames: int,
     min_sharp_frames: int = 20,
     blur_threshold: float = 45.0,
+    dedup_mad_threshold: float = 2.0,
 ) -> tuple[list[Path], list[tuple[Path, float]]]:
     """Score candidate frames with Laplacian variance and pick sharpest per time window."""
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
-        scores = pool.map(compute_laplacian_variance, candidate_paths)
-        scored = [(idx, candidate_paths[idx], score) for idx, score in enumerate(scores)]
+        scores = list(pool.map(_score_frame, candidate_paths))
+        scored = [(idx, candidate_paths[idx], score) for idx, (score, _) in enumerate(scores)]
     passing = [item for item in scored if item[2] >= blur_threshold]
 
     if len(passing) < min_sharp_frames:
@@ -97,30 +109,26 @@ def select_sharp_frames(
             },
         )
 
+    if dedup_mad_threshold > 0 and len(passing) > target_frames:
+        distinct = [passing[0]]
+        for item in passing[1:]:
+            # Compare with the last retained view so slow motion can accumulate.
+            previous = scores[distinct[-1][0]][1]
+            if np.mean(np.abs(scores[item[0]][1] - previous)) >= dedup_mad_threshold:
+                distinct.append(item)
+        if len(distinct) >= target_frames:
+            passing = distinct
+
     desired = min(target_frames, len(passing))
-    total = len(scored)
-    selected_indices: set[int] = set()
+    # Window uniformly over the surviving sequence so deduped pauses never
+    # starve pan transitions and force high-texture frame clustering.
+    n_passing = len(passing)
     chosen: list[tuple[int, Path, float]] = []
-
     for win in range(desired):
-        start = int(win * total / desired)
-        end = max(start + 1, int((win + 1) * total / desired))
-        window_passing = [item for item in scored[start:end] if item[2] >= blur_threshold]
-        if window_passing:
-            best = max(window_passing, key=lambda x: x[2])
-            if best[0] not in selected_indices:
-                selected_indices.add(best[0])
-                chosen.append(best)
-
-    if len(chosen) < desired:
-        remaining = sorted(
-            (item for item in passing if item[0] not in selected_indices),
-            key=lambda x: x[2],
-            reverse=True,
-        )
-        for item in remaining[: desired - len(chosen)]:
-            selected_indices.add(item[0])
-            chosen.append(item)
+        start = int(win * n_passing / desired)
+        end = max(start + 1, int((win + 1) * n_passing / desired))
+        best = max(passing[start:end], key=lambda x: x[2])
+        chosen.append(best)
 
     chosen.sort(key=lambda x: x[0])
     return [item[1] for item in chosen], [(item[1], item[2]) for item in chosen]

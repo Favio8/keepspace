@@ -77,6 +77,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     try {
       const list = await api.listJobs(20);
       const seeded = seededRef.current;
+      let stageChanged = false;
       for (const j of list) {
         const before = prevJobs.current.get(j.job_id);
         const finishedNow = before !== undefined && ACTIVE_JOB_STATES.includes(before) && !isActive(j);
@@ -84,9 +85,13 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
         // it active, but it is new since the last poll and already terminal.
         const finishedUnseen = seeded && before === undefined && !isActive(j);
         if (finishedNow || finishedUnseen) finishedRef.current(j);
+        else if (seeded && before !== j.status && isActive(j)) stageChanged = true;
         prevJobs.current.set(j.job_id, j.status);
       }
       seededRef.current = true;
+      // Stage transitions (e.g. TRAINING → EXPORTING) may come with a freshly published
+      // progressive preview: pick up the new / updated space right away.
+      if (stageChanged) void refreshSpaces();
       const snap = JSON.stringify(list);
       if (snap !== jobsSnap.current) {
         jobsSnap.current = snap;
@@ -95,7 +100,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     } catch (err) {
       handleErr(err);
     }
-  }, [api, handleErr]);
+  }, [api, handleErr, refreshSpaces]);
 
   const connect = useCallback(async () => {
     setConn("connecting");
@@ -162,12 +167,15 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => window.clearInterval(t);
   }, [conn, anyActive, refreshJobs]);
 
-  // Spaces: Vault is the source of truth and may change on disk; rescan every 20 s
+  // Spaces: Vault is the source of truth and may change on disk; rescan every 20 s.
+  // While a new space is still TRAINING without a listed space, rescan every 4 s so its
+  // progressive preview shows up as soon as the Worker publishes it.
+  const awaitingPreview = jobs.some((j) => j.status === "TRAINING" && !spaces.some((s) => s.id === j.space_id));
   useEffect(() => {
     if (conn !== "online") return;
-    const t = window.setInterval(() => !hidden() && void refreshSpaces(), 20_000);
+    const t = window.setInterval(() => !hidden() && void refreshSpaces(), awaitingPreview ? 4000 : 20_000);
     return () => window.clearInterval(t);
-  }, [conn, refreshSpaces]);
+  }, [conn, awaitingPreview, refreshSpaces]);
 
   // Auto-retry while offline (Worker might just be starting)
   useEffect(() => {

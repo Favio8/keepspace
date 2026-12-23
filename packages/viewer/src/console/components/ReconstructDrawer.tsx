@@ -9,10 +9,11 @@ import type { EngineName, PresetName, ReconstructRequest, SpaceDetail } from "..
 import { formatCount } from "../format";
 import { Icon } from "./Icon";
 
+// Mirrors the Worker's preset table (apps/worker/app/config.py `resolve_preset_params`).
 const PRESETS: Record<Exclude<PresetName, "custom">, { label: string; frames: number; splats: number; iters: number }> = {
-  fast: { label: "快速", frames: 50, splats: 300_000, iters: 4000 },
-  balanced: { label: "均衡", frames: 80, splats: 500_000, iters: 10_000 },
-  high: { label: "高清", frames: 150, splats: 1_000_000, iters: 20_000 },
+  fast: { label: "快速", frames: 45, splats: 250_000, iters: 3500 },
+  balanced: { label: "均衡", frames: 80, splats: 500_000, iters: 7000 },
+  high: { label: "高清", frames: 130, splats: 800_000, iters: 12_000 },
 };
 
 interface Props {

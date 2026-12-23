@@ -5,12 +5,15 @@ from __future__ import annotations
 import gzip
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from functools import lru_cache
+from pathlib import Path
 
 from app.engines.base import (
     DEFAULT_CAMERA,
@@ -18,6 +21,7 @@ from app.engines.base import (
     EngineError,
     ExportResult,
     FrameExtractionResult,
+    JobCancelledError,
     JobContext,
     PoseEstimationResult,
     TrainingResult,
@@ -53,6 +57,11 @@ __all__ = [
     "select_sharp_frames",
     "validate_colmap_registration",
 ]
+
+
+def _export_iteration(path: Path) -> int:
+    match = re.fullmatch(r"export_(\d+)", path.stem)
+    return int(match[1]) if match else -1
 
 
 class BrushEngine(BaseReconstructionEngine):
@@ -127,7 +136,7 @@ class BrushEngine(BaseReconstructionEngine):
                 "-vf",
                 scale_filter,
                 "-q:v",
-                "2",
+                "1",
                 str(candidates_dir / "cand_%05d.jpg"),
             ]
         )
@@ -206,6 +215,65 @@ class BrushEngine(BaseReconstructionEngine):
             pass
         return ("SiftExtraction", "SiftMatching", "SiftExtraction")
 
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _supports_global_mapper(colmap_bin: str) -> bool:
+        """Detect COLMAP 4.x built-in GLOMAP (`global_mapper`) solver."""
+        try:
+            res = subprocess.run(
+                [colmap_bin, "global_mapper", "-h"],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            return "--GlobalMapper.num_threads" in combined
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    def _undistort(
+        ctx: JobContext, colmap_bin: str, images: Path, sparse: Path
+    ) -> tuple[Path, Path]:
+        output = ctx.work_dir / "undistorted"
+        max_edge = ctx.params.get("max_image_edge", ctx.settings.max_image_edge)
+        try:
+            output.mkdir(exist_ok=True)
+            rc = ctx.run_subprocess([
+                colmap_bin, "image_undistorter",
+                "--image_path", str(images),
+                "--input_path", str(sparse),
+                "--output_path", str(output),
+                "--output_type", "COLMAP",
+                "--max_image_size", str(max_edge),
+            ])
+            if rc:
+                raise OSError(f"exit code {rc}")
+            root = output / "sparse"
+            model = root / "0"
+            if (root / "cameras.bin").is_file():
+                # COLMAP 4.x writes a flat model. Keep only one copy for Brush.
+                model.mkdir(exist_ok=True)
+                for path in root.glob("*.bin"):
+                    path.replace(model / path.name)
+            if not (output / "images").is_dir() or not all(
+                (model / name).is_file() for name in ("cameras.bin", "images.bin", "points3D.bin")
+            ):
+                raise OSError("incomplete undistorted dataset")
+            return output, model
+        except (OSError, subprocess.SubprocessError, EngineError) as exc:
+            ctx.check_cancelled()
+            ctx.log(f"WARNING: COLMAP image_undistorter failed ({exc}), using original images")
+            # Brush searches recursively. Do not leave partial models under its input.
+            if output.is_dir():
+                try:
+                    retry_locked(lambda: shutil.rmtree(output))
+                except OSError as cleanup_error:
+                    ctx.log(f"WARNING: Unable to clean partial undistortion: {cleanup_error}")
+            return ctx.work_dir, sparse
+
     def estimate_poses(
         self, ctx: JobContext, frames: FrameExtractionResult
     ) -> PoseEstimationResult:
@@ -217,12 +285,12 @@ class BrushEngine(BaseReconstructionEngine):
         ctx.report_stage("SFM", 5.0)
 
         ext_prefix, match_prefix, limit_prefix = self._detect_colmap_flag_prefixes(colmap_bin)
-        threads = str(ctx.settings.colmap_max_threads)
+        threads = str(ctx.settings.resolved_colmap_threads)
         db_path = ctx.work_dir / "colmap.db"
         sparse_root = ctx.work_dir / "sparse"
         sparse_root.mkdir(parents=True, exist_ok=True)
 
-        steps: list[tuple[str, float, list[str]]] = [
+        pre_steps: list[tuple[str, float, list[str]]] = [
             (
                 "feature_extractor",
                 35.0,
@@ -255,27 +323,13 @@ class BrushEngine(BaseReconstructionEngine):
                     "0",
                     f"--{match_prefix}.num_threads",
                     threads,
-                ],
-            ),
-            (
-                "mapper",
-                95.0,
-                [
-                    colmap_bin,
-                    "mapper",
-                    "--database_path",
-                    str(db_path),
-                    "--image_path",
-                    str(frames.frames_dir),
-                    "--output_path",
-                    str(sparse_root),
-                    "--Mapper.num_threads",
-                    threads,
+                    "--SequentialMatching.overlap",
+                    "15",
                 ],
             ),
         ]
 
-        for step_name, stage_pct, cmd in steps:
+        for step_name, stage_pct, cmd in pre_steps:
             rc = ctx.run_subprocess(cmd)
             if rc != 0:
                 raise EngineError(
@@ -285,10 +339,75 @@ class BrushEngine(BaseReconstructionEngine):
                 )
             ctx.report_stage("SFM", stage_pct)
 
-        sparse_model_dir, registered, points3d_count = select_and_promote_best_colmap_model(
-            sparse_root, log=ctx.log
-        )
         total = len(frames.selected_frames)
+        used_global = False
+        if self._supports_global_mapper(colmap_bin):
+            global_cmd = [
+                colmap_bin,
+                "global_mapper",
+                "--database_path",
+                str(db_path),
+                "--image_path",
+                str(frames.frames_dir),
+                "--output_path",
+                str(sparse_root),
+                "--GlobalMapper.num_threads",
+                threads,
+                "--GlobalMapper.gp_use_gpu",
+                "0",
+                "--GlobalMapper.ba_ceres_use_gpu",
+                "0",
+            ]
+            rc = ctx.run_subprocess(global_cmd)
+            if rc == 0:
+                try:
+                    sparse_model_dir, registered, points3d_count = select_and_promote_best_colmap_model(
+                        sparse_root, log=ctx.log
+                    )
+                    if total > 0 and (registered / total) >= ctx.settings.sfm_min_registration_ratio:
+                        used_global = True
+                    else:
+                        ctx.log(
+                            f"WARNING: COLMAP global_mapper registered only {registered}/{total} images; "
+                            "falling back to incremental mapper"
+                        )
+                except EngineError as exc:
+                    ctx.log(f"WARNING: COLMAP global_mapper produced no valid model ({exc}); falling back to mapper")
+            else:
+                ctx.log(f"WARNING: COLMAP global_mapper exited {rc}; falling back to incremental mapper")
+
+            if not used_global:
+                for child in list(sparse_root.iterdir()):
+                    if child.is_dir():
+                        retry_locked(lambda p=child: shutil.rmtree(p))
+                    else:
+                        retry_locked(lambda p=child: p.unlink())
+
+        if not used_global:
+            mapper_cmd = [
+                colmap_bin,
+                "mapper",
+                "--database_path",
+                str(db_path),
+                "--image_path",
+                str(frames.frames_dir),
+                "--output_path",
+                str(sparse_root),
+                "--Mapper.num_threads",
+                threads,
+            ]
+            rc = ctx.run_subprocess(mapper_cmd)
+            if rc != 0:
+                raise EngineError(
+                    code="ERR_RECONSTRUCTION_FAILED",
+                    message=f"COLMAP mapper failed with exit code {rc}",
+                    details={"stage": "SFM", "step": "mapper", "exit_code": rc},
+                )
+            sparse_model_dir, registered, points3d_count = select_and_promote_best_colmap_model(
+                sparse_root, log=ctx.log
+            )
+
+        ctx.report_stage("SFM", 95.0)
         ratio = validate_colmap_registration(
             registered, total, min_ratio=ctx.settings.sfm_min_registration_ratio
         )
@@ -297,6 +416,9 @@ class BrushEngine(BaseReconstructionEngine):
             f"({ratio * 100:.1f}%, {points3d_count} 3D points)"
         )
 
+        dataset_dir, sparse_model_dir = self._undistort(
+            ctx, colmap_bin, frames.frames_dir, sparse_model_dir
+        )
         alignment = compute_colmap_canonical_alignment(sparse_model_dir)
         if alignment is not None:
             initial_camera = alignment.initial_camera
@@ -310,13 +432,68 @@ class BrushEngine(BaseReconstructionEngine):
 
         ctx.report_stage("SFM", 100.0)
         return PoseEstimationResult(
-            dataset_dir=ctx.work_dir,
+            dataset_dir=dataset_dir,
             sparse_dir=sparse_model_dir,
             registered_images=registered,
             total_images=total,
             initial_camera=initial_camera,
             alignment=alignment,
         )
+
+    @staticmethod
+    def _watch_preview(
+        ctx: JobContext,
+        frames: FrameExtractionResult,
+        poses: PoseEstimationResult,
+        export_dir: Path,
+        step: int,
+        max_splats: int,
+        stop: threading.Event,
+    ) -> None:
+        """Publish one complete intermediate PLY while Brush continues training."""
+        previous_size = 0
+        attempted_size = 0
+        while not stop.wait(0.5) and not ctx.is_cancelled:
+            try:
+                # Brush pads iteration numbers to the width of total_steps.
+                ply = next(
+                    (p for p in export_dir.glob("export_*.ply") if _export_iteration(p) == step),
+                    None,
+                )
+                if ply is None:
+                    continue
+                size = ply.stat().st_size
+                if size != previous_size or size == attempted_size:
+                    previous_size = size
+                    continue
+                attempted_size = size
+                spz = ctx.work_dir / "preview" / "scene.spz"
+                stats, alignment = convert_ply_to_spz(
+                    ply, spz, alignment=poses.alignment, max_splats=max_splats, compresslevel=1
+                )
+                if stop.is_set() or ctx.is_cancelled:
+                    return
+                preview_poses = poses
+                if alignment is not None:
+                    preview_poses = replace(
+                        poses, alignment=alignment, initial_camera=alignment.initial_camera
+                    )
+                finalize_space_export(
+                    ctx, frames=frames, poses=preview_poses,
+                    training=TrainingResult(spz, stats.kept_splats),
+                    duration_sec=time.monotonic() - ctx.started_monotonic,
+                    is_preview=True,
+                )
+                # Only a published preview fixes the coordinate system for pins.
+                poses.alignment = preview_poses.alignment
+                poses.initial_camera = preview_poses.initial_camera
+                ctx.log(f"Published preview at step {step} ({stats.kept_splats} splats)")
+                return
+            except JobCancelledError:
+                return
+            except Exception as exc:
+                # A stalled writer can look stable. Retry only if the PLY grows.
+                ctx.log(f"WARNING: Could not publish training preview: {exc}")
 
     def train_splats(
         self,
@@ -334,6 +511,17 @@ class BrushEngine(BaseReconstructionEngine):
         iterations = int(ctx.params.get("iterations", ctx.settings.brush_iterations))
         max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
         max_edge = int(ctx.params.get("max_image_edge", ctx.settings.max_image_edge))
+        # Legacy dataset-only calls lack frame metadata and use DC color.
+        default_degree = 0 if ctx.preset == "fast" or frames is None else ctx.settings.sh_degree
+        sh_degree = ctx.params.get("sh_degree", default_degree)
+        frame_count = len(frames.selected_frames) if frames is not None else 0
+        refine_every = max(80, min(150, frame_count or 100))
+        preview = (
+            ctx.settings.progressive_preview and iterations >= 5_000
+            and not ctx.is_reconstruct and frames is not None
+        )
+        # Brush 0.3.0 also writes the last step for non-divisible custom totals.
+        export_every = min(2_000, iterations // 4) if preview else iterations
         export_dir = ctx.work_dir / "export"
         export_dir.mkdir(parents=True, exist_ok=True)
         last_psnr: list[float | None] = [None]
@@ -342,7 +530,7 @@ class BrushEngine(BaseReconstructionEngine):
         has_real_progress: list[bool] = [False]
         train_start = time.monotonic()
         expected_sec = max(60.0, float(iterations) * 0.08)
-        stop_heartbeat = threading.Event()
+        stop_training_helpers = threading.Event()
 
         def _on_line(line: str) -> None:
             pct, psnr = parse_brush_progress_line(line, iterations)
@@ -357,7 +545,7 @@ class BrushEngine(BaseReconstructionEngine):
                     ctx.report_stage("TRAINING", pct, eta_sec=eta_sec)
 
         def _heartbeat() -> None:
-            while not stop_heartbeat.wait(timeout=3.0):
+            while not stop_training_helpers.wait(timeout=3.0):
                 if ctx.is_cancelled:
                     return
                 with progress_lock:
@@ -393,6 +581,15 @@ class BrushEngine(BaseReconstructionEngine):
         brush_cache_dir = ctx.settings.resolved_data_dir / "brush_cache"
         brush_cache_dir.mkdir(parents=True, exist_ok=True)
 
+        preview_thread = None
+        if preview:
+            preview_thread = threading.Thread(
+                target=self._watch_preview,
+                args=(ctx, frames, poses, export_dir, export_every, max_splats, stop_training_helpers),
+                name=f"brush-preview-{ctx.job_id}",
+                daemon=True,
+            )
+            preview_thread.start()
         heartbeat_thread.start()
         try:
             rc = ctx.run_subprocess(
@@ -406,21 +603,31 @@ class BrushEngine(BaseReconstructionEngine):
                     "--max-resolution",
                     str(max_edge),
                     "--sh-degree",
-                    "0",
+                    str(sh_degree),
+                    "--refine-every",
+                    str(refine_every),
+                    "--growth-stop-iter",
+                    str(max(500, int(iterations * 0.62))),
+                    "--growth-select-fraction",
+                    "0.12",
+                    "--ssim-weight",
+                    "0.25",
                     "--export-every",
-                    str(iterations),
+                    str(export_every),
                     "--export-path",
                     str(export_dir),
                     "--export-name",
-                    "scene.ply",
+                    "export_{iter}.ply",
                 ],
                 cwd=brush_cache_dir,
                 on_line=_on_line,
                 env=brush_env,
             )
         finally:
-            stop_heartbeat.set()
+            stop_training_helpers.set()
             heartbeat_thread.join()
+            if preview_thread is not None:
+                preview_thread.join()
 
         if rc != 0:
             raise EngineError(
@@ -430,7 +637,9 @@ class BrushEngine(BaseReconstructionEngine):
             )
 
         # Prefer the requested PLY so the COLMAP transform is applied before quantization.
-        candidates = sorted(export_dir.glob("*.ply")) + sorted(export_dir.glob("*.spz"))
+        candidates = sorted(export_dir.glob("*.ply"), key=_export_iteration, reverse=True)
+        if not candidates:
+            candidates = sorted(export_dir.glob("*.spz"))
         if not candidates:
             raise EngineError(
                 code="ERR_RECONSTRUCTION_FAILED",

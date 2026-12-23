@@ -414,6 +414,15 @@ def compute_colmap_canonical_alignment(sparse_model_dir: Path) -> CanonicalAlign
     return compute_canonical_alignment(cameras, points_3d if len(points_3d) >= 3 else None)
 
 
+def rotate_sh1(sh1: np.ndarray, R_align: np.ndarray) -> np.ndarray:
+    """Rotate RGB first-order SH coefficients in the 3DGS (-y, z, -x) basis."""
+    # B maps each RGB column to v = (-c1, -c_minus1, c0). Conjugate
+    # once so (R d) dot (R v) = d dot v for every viewing direction d.
+    B = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], dtype=np.float32)
+    rotation = B.T @ np.asarray(R_align, dtype=np.float32) @ B
+    return rotation @ sh1
+
+
 def transform_gaussians(
     positions: np.ndarray,
     log_scales: np.ndarray,

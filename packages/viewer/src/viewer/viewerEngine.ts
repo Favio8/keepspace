@@ -197,7 +197,12 @@ export class ViewerEngine {
     return this.mesh?.data.count ?? 0;
   }
 
-  async loadSpace(p: LoadSpaceRequest): Promise<void> {
+  /**
+   * `keepView` (console): when the same space is reloaded with a new model (e.g. the final HD
+   * export replacing the progressive preview), keep the current splats and camera on screen
+   * until the new model is decoded, then swap without a fade. The bridge never sets it.
+   */
+  async loadSpace(p: LoadSpaceRequest, opts: { keepView?: boolean } = {}): Promise<void> {
     const freshBinary = Boolean(p.splatBase64) || Boolean(p.splatBytes);
     const same = this.mesh && this.current?.spaceId === p.spaceId && this.current.splatUrl === p.splatUrl && !freshBinary;
     this.initialCamera = p.initialCamera;
@@ -209,6 +214,7 @@ export class ViewerEngine {
       void this.loadAudio(p, audioKey);
     }
     if (same) return; // CONTRACTS §3.3.2 — in-place pin/camera update, geometry untouched
+    const hotSwap = opts.keepView === true && this.mesh !== null && this.current?.spaceId === p.spaceId;
 
     const token = ++this.loadToken;
     this.loadAbort?.abort();
@@ -216,11 +222,13 @@ export class ViewerEngine {
     this.loadAbort = abort;
     const started = performance.now();
     this.current = { spaceId: p.spaceId, splatUrl: p.splatUrl };
-    this.disposeMesh();
-    // Until the new bounds are known, drop the previous space's distance limits so the
-    // provisional pose is not clamped against the wrong radius.
-    this.rig.clearSceneBounds();
-    if (poseIsUsable(p.initialCamera, null)) this.rig.setPose(p.initialCamera);
+    if (!hotSwap) {
+      this.disposeMesh();
+      // Until the new bounds are known, drop the previous space's distance limits so the
+      // provisional pose is not clamped against the wrong radius.
+      this.rig.clearSceneBounds();
+      if (poseIsUsable(p.initialCamera, null)) this.rig.setPose(p.initialCamera);
+    }
     this.events.onLoadStart?.(p.spaceId);
     try {
       const source: SplatSource = { url: p.splatUrl };
@@ -235,18 +243,21 @@ export class ViewerEngine {
       if (token !== this.loadToken) return;
       if (!this.renderer) throw new Error("WebGL2 is not available on this device");
       const mesh = new SplatMesh(data);
+      if (hotSwap) this.disposeMesh();
       mesh.onSortApplied = () => this.invalidate();
-      mesh.opacity = 0;
+      mesh.opacity = hotSwap ? 1 : 0;
       this.mesh = mesh;
       this.scene.add(mesh);
       // Bounds first, then the pose: OrbitControls clamps distance on every update().
       this.rig.setSceneBounds(data.bounds);
       this.pins.sceneRadius = data.bounds.radius;
-      const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
-        ? this.initialCamera
-        : CameraRig.poseForBounds(data.bounds);
-      this.rig.setPose(pose);
-      this.fade = { start: performance.now(), ms: 450 };
+      if (!hotSwap) {
+        const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
+          ? this.initialCamera
+          : CameraRig.poseForBounds(data.bounds);
+        this.rig.setPose(pose);
+        this.fade = { start: performance.now(), ms: 450 };
+      }
       this.markMoved();
       // The pick index (~10 ms / 500k splats) is built lazily by the first pick(); warm it
       // up off the critical path when occlusion tests will need it right away.
@@ -255,6 +266,7 @@ export class ViewerEngine {
     } catch (err) {
       if (token !== this.loadToken || isAbortError(err)) return;
       this.current = null;
+      if (hotSwap) this.disposeMesh(); // same end state as a failed fresh load
       const message = err instanceof Error ? err.message : String(err);
       this.events.onError?.("ERR_LOAD_FAILED", message, true);
     } finally {

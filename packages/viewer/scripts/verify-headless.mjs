@@ -8,6 +8,8 @@
  *    → pixels rendered → PIN_PLACED on a surface tap → ERR_NO_SURFACE_HIT on an empty-sky tap
  *    → CAMERA_SAVE_DEFAULT round trip → ERR_INVALID_MESSAGE on a bad message.
  *    + unaligned-header PLY (64 KB scratch reader) renders.
+ *    + SH degree 1 view-dependent color: synthetic SPZ v3 (shDegree 1 and 3) and PLY f_rest
+ *      scenes render red from +Z and blue from −Z; an SH0 control looks identical from both.
  * 2. dist/ Desktop Console with no Worker: offline panel → "预览演示空间" → demo renders,
  *    stage stacking isolation, toasts inside the workspace, idle render loop sleeps,
  *    shortcuts (5 / M / Esc), drawer grid without gaps, narrow 900 px / 760 px layouts.
@@ -147,6 +149,15 @@ async function openPage(url, preload, { block = [] } = {}) {
     for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i]-11) + Math.abs(d[i+1]-11) + Math.abs(d[i+2]-12) > 30) lit++;
     return lit / (w * h);
   })()`);
+  const meanRgb = (png, rect) => evaluate(`(async () => {
+    const img = new Image(); img.src = "data:image/png;base64,${png}"; await img.decode();
+    const c = document.createElement("canvas"); c.width = img.width; c.height = img.height;
+    const g = c.getContext("2d"); g.drawImage(img, 0, 0);
+    const [x, y, w, h] = ${JSON.stringify(rect)};
+    const d = g.getImageData(x, y, w, h).data; const s = [0, 0, 0];
+    for (let i = 0; i < d.length; i += 4) { s[0] += d[i]; s[1] += d[i + 1]; s[2] += d[i + 2]; }
+    return s.map((v) => Math.round(v / (w * h)));
+  })()`);
   const setFiles = async (selector, files) => {
     const { root: doc } = await s("DOM.getDocument", { depth: 1 });
     const { nodeId } = await s("DOM.querySelector", { nodeId: doc.nodeId, selector });
@@ -156,7 +167,7 @@ async function openPage(url, preload, { block = [] } = {}) {
   const key = async (k, code = k) => {
     for (const type of ["keyDown", "keyUp"]) await s("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: k.length === 1 ? k.toUpperCase().charCodeAt(0) : k === "Escape" ? 27 : 0 });
   };
-  return { evaluate, waitFor, click, screenshot, litRatio, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
+  return { evaluate, waitFor, click, screenshot, litRatio, meanRgb, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
 }
 
 const results = [];
@@ -214,6 +225,89 @@ function encodeSpzV3(ply, { flags = 0, fractionalBits = 12 } = {}) {
     out.writeUInt32LE(comp >>> 0, rot + i * 4);
   }
   return gzipSync(out);
+}
+
+/**
+ * Synthetic SH test scene: GRID² gray isotropic splats in the z = 0 plane (identity rotation).
+ * Every 4th splat is dead (α = 0) and carries the inverted SH, so a misaligned `sh1` compaction
+ * would visibly pollute the live splats. `bands(dead)` returns degree-1 coefficients
+ * [[y_r, y_g, y_b], [z_r, z_g, z_b], [x_r, x_g, x_b]].
+ */
+const SH_GRID = 48;
+const SH_SIGMA = 0.035;
+function shScenePoints() {
+  const pts = [];
+  for (let gy = 0; gy < SH_GRID; gy++) {
+    for (let gx = 0; gx < SH_GRID; gx++) {
+      const i = gy * SH_GRID + gx;
+      pts.push({ p: [(gx / (SH_GRID - 1) - 0.5) * 2, (gy / (SH_GRID - 1) - 0.5) * 2, 0], dead: i % 4 === 3 });
+    }
+  }
+  return pts;
+}
+/** Live: red when seen from +Z (view dir −Z), blue when seen from −Z. Bands y / x hold decoys. */
+const shBands = (dead) => {
+  const z = [-1, 0.5, 1];
+  return [[0.9, -0.9, 0.9], dead ? z.map((v) => -v) : z, [-0.9, 0.9, -0.9]];
+};
+
+/** SPZ v3 of `shScenePoints()` with `shDegree` (0..3); degree ≥ 2 bands are filled with junk. */
+function encodeShSpz(shDegree) {
+  const pts = shScenePoints();
+  const n = pts.length;
+  const dim = [0, 3, 8, 15][shDegree];
+  const fractionalBits = 12;
+  const out = Buffer.alloc(16 + n * (9 + 1 + 3 + 3 + 4 + dim * 3));
+  out.writeUInt32LE(0x5053474e, 0);
+  out.writeUInt32LE(3, 4);
+  out.writeUInt32LE(n, 8);
+  out.writeUInt8(shDegree, 12);
+  out.writeUInt8(fractionalBits, 13);
+  out.writeUInt8(0, 14);
+  const pos = 16, alpha = pos + n * 9, color = alpha + n, scale = color + n * 3, rot = scale + n * 3, sh = rot + n * 4;
+  const q = (v) => Math.max(0, Math.min(255, Math.round(v * 128 + 128)));
+  const scaleByte = Math.round((Math.log(SH_SIGMA) + 10) * 16);
+  pts.forEach(({ p, dead }, i) => {
+    for (let a = 0; a < 3; a++) {
+      const v = Math.round(p[a] * (1 << fractionalBits)) & 0xffffff;
+      out[pos + (i * 3 + a) * 3] = v & 0xff;
+      out[pos + (i * 3 + a) * 3 + 1] = (v >> 8) & 0xff;
+      out[pos + (i * 3 + a) * 3 + 2] = (v >> 16) & 0xff;
+      out[color + i * 3 + a] = 128; // DC ≈ 0 → gray 0.5
+      out[scale + i * 3 + a] = scaleByte;
+    }
+    out[alpha + i] = dead ? 0 : 250;
+    out.writeUInt32LE((3 << 30) >>> 0, rot + i * 4); // identity: largest = w, others 0
+    const b = shBands(dead);
+    for (let k = 0; k < dim; k++) {
+      for (let c = 0; c < 3; c++) out[sh + (i * dim + k) * 3 + c] = k < 3 ? q(b[k][c]) : (k + c) % 2 ? 255 : 0;
+    }
+  });
+  return gzipSync(out);
+}
+
+/** Standard 3DGS PLY of `shScenePoints()` with 45 channel-major f_rest (degree 3, K = 15). */
+function encodeShPly() {
+  const pts = shScenePoints();
+  const K = 15;
+  const props = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", ...Array.from({ length: 3 * K }, (_, i) => `f_rest_${i}`),
+    "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+  const header = `ply\nformat binary_little_endian 1.0\nelement vertex ${pts.length}\n${props.map((p) => `property float ${p}`).join("\n")}\nend_header\n`;
+  const body = new Float32Array(pts.length * props.length);
+  pts.forEach(({ p, dead }, i) => {
+    const row = new Array(props.length).fill(0);
+    row[0] = p[0]; row[1] = p[1]; row[2] = p[2];
+    const b = shBands(dead);
+    for (let c = 0; c < 3; c++) {
+      for (let j = 0; j < K; j++) row[6 + c * K + j] = j < 3 ? b[j][c] : (j + c) % 2 ? 0.9 : -0.9;
+    }
+    const o = 6 + 3 * K;
+    row[o] = dead ? -30 : 4; // logit opacity
+    row[o + 1] = row[o + 2] = row[o + 3] = Math.log(SH_SIGMA);
+    row[o + 4] = 1; // rot_0 = w
+    body.set(row, i * props.length);
+  });
+  return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(body.buffer)]);
 }
 
 /** Re-emits `ply` with a header comment so the vertex block starts at offset ≡ 1 (mod 4). */
@@ -358,6 +452,51 @@ function tilePly(ply, times) {
   const oddLit = await p.litRatio(await p.screenshot("embed-unaligned-ply.png"), [0, 0, 1440, 900]);
   check("unaligned PLY (header % 4 = 1) decodes via aligned scratch chunks", oddHeader % 4 === 1 && !oddErr && oddLit > 0.15,
     `header ${oddHeader} B, lit ${(oddLit * 100).toFixed(1)}%${oddErr ? ` ERROR ${JSON.stringify(oddErr.payload)}` : ""}`);
+
+  // ---- SH degree 1: view-dependent color (+Z red vs −Z blue), SH0 control, PLY f_rest ----
+  const SH_RECT = [620, 350, 200, 200]; // screen center ≈ view axis, so dir ≈ ∓Z there
+  const viewSh = async (bytes, spaceId, format, z) => {
+    await p.evaluate("window.__out.length = 0; 0");
+    await p.evaluate(`window.__ksStreamStart(${bytes.length})`);
+    const b64 = bytes.toString("base64");
+    for (let o = 0; o < b64.length; o += 1 << 20) await p.evaluate(`window.__ksStreamChunk(${JSON.stringify(b64.slice(o, o + (1 << 20)))})`);
+    const cam = { position: [0, 0, z], target: [0, 0, 0], up: [0, 1, 0], fov: 50 };
+    await p.evaluate(`window.__ksStreamFinish(${JSON.stringify({ spaceId, splatUrl: "", splatFormat: format, initialCamera: cam, pins: [] })})`);
+    await new Promise((r) => setTimeout(r, 2000));
+    const err = await p.evaluate("window.__out.find(m=>m.type==='ERROR')");
+    const rgb = await p.meanRgb(await p.screenshot(`embed-${spaceId}.png`), SH_RECT);
+    return { rgb, err: err ? JSON.stringify(err.payload) : null };
+  };
+  const fmtRgb = (v) => `rgb(${v.rgb.join(",")})${v.err ? ` ERROR ${v.err}` : ""}`;
+  const redFront = (v) => !v.err && v.rgb[0] > 170 && v.rgb[0] - v.rgb[2] > 120 && v.rgb[0] - v.rgb[1] > 60;
+  const blueBack = (v) => !v.err && v.rgb[2] > 170 && v.rgb[2] - v.rgb[0] > 120 && v.rgb[2] > v.rgb[1];
+
+  const sh1Spz = encodeShSpz(1);
+  const spzFront = await viewSh(sh1Spz, "sh1_spz_front", "spz", 3);
+  const spzBack = await viewSh(sh1Spz, "sh1_spz_back", "spz", -3);
+  check("SH degree 1 (SPZ v3): +Z view red, −Z view blue (view-dependent color)",
+    redFront(spzFront) && blueBack(spzBack) && spzFront.rgb[0] - spzBack.rgb[0] > 120 && spzBack.rgb[2] - spzFront.rgb[2] > 120,
+    `+Z ${fmtRgb(spzFront)} → −Z ${fmtRgb(spzBack)}`);
+
+  const sh3Spz = encodeShSpz(3);
+  const spz3Front = await viewSh(sh3Spz, "sh3_spz_front", "spz", 3);
+  const spz3Back = await viewSh(sh3Spz, "sh3_spz_back", "spz", -3);
+  check("SPZ shDegree 3: degree-1 bands extracted from the 45-byte stride",
+    redFront(spz3Front) && blueBack(spz3Back), `+Z ${fmtRgb(spz3Front)} → −Z ${fmtRgb(spz3Back)}`);
+
+  const sh1Ply = encodeShPly();
+  const plyFront = await viewSh(sh1Ply, "sh_ply_front", "ply", 3);
+  const plyBack = await viewSh(sh1Ply, "sh_ply_back", "ply", -3);
+  check("PLY f_rest (K = 15, channel-major) → SH1 view-dependent color",
+    redFront(plyFront) && blueBack(plyBack), `+Z ${fmtRgb(plyFront)} → −Z ${fmtRgb(plyBack)}`);
+
+  const sh0Spz = encodeShSpz(0);
+  const sh0Front = await viewSh(sh0Spz, "sh0_spz_front", "spz", 3);
+  const sh0Back = await viewSh(sh0Spz, "sh0_spz_back", "spz", -3);
+  const sh0Delta = Math.max(...sh0Front.rgb.map((v, i) => Math.abs(v - sh0Back.rgb[i])));
+  const gray = (v) => Math.max(...v.rgb) - Math.min(...v.rgb) < 12 && v.rgb[0] > 90;
+  check("SH degree 0 control: identical gray from both sides (no SH path)",
+    !sh0Front.err && !sh0Back.err && sh0Delta <= 6 && gray(sh0Front) && gray(sh0Back), `+Z ${fmtRgb(sh0Front)} vs −Z ${fmtRgb(sh0Back)}`);
 
   // favicon.ico is requested by desktop Chrome itself (not by the bundle; WebViews never do).
   const external = p.requests.filter((u) => !u.startsWith(`${origin}/embed/embed.html`) && u !== `${origin}/favicon.ico` && !/^(data|blob):/.test(u));

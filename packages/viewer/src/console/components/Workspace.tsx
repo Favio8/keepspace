@@ -107,6 +107,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   });
 
   // Load / update space. Same spaceId + splatUrl ⇒ in-place pin & camera update (no reload).
+  // Same spaceId + new splatUrl (HD export replacing the training preview, re-reconstruction)
+  // ⇒ hot swap: the old model and camera stay on screen until the new one is decoded.
   // `reloadKey` forces a fresh download after a failed load ("重新加载").
   useEffect(() => {
     const e = engine.current;
@@ -117,7 +119,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
       ambientAudioUrl: p.audioUrl,
       initialCamera: space.initial_camera,
       pins: space.pins,
-    });
+    }, { keepView: true });
   }, [engine, space, p.splatUrl, p.audioUrl, reloadKey]);
 
   // Nothing selected (and nothing on its way): unload geometry, pins and audio.

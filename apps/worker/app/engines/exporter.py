@@ -51,8 +51,11 @@ def finalize_space_export(
     poses: PoseEstimationResult,
     training: TrainingResult,
     duration_sec: float,
+    is_preview: bool = False,
 ) -> ExportResult:
     """Atomically publish reconstruction outputs into vault/{space_id}/."""
+    if is_preview and ctx.is_reconstruct:
+        raise ValueError("A preview may only create a new space")
     root = ctx.vault_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     space_dir = root / ctx.space_id
@@ -91,7 +94,7 @@ def finalize_space_export(
                 assets=assets, reconstruction=meta, initial_camera=poses.initial_camera,
             )
             atomic_write_manifest(stage, manifest)
-            with storage_lock(space_dir), ctx.publishing():
+            with storage_lock(space_dir), ctx.publishing(is_preview=is_preview):
                 if space_dir.exists():
                     raise FileExistsError(space_dir)
                 retry_locked(lambda: stage.rename(space_dir))

@@ -17,7 +17,23 @@ export interface SplatData {
   bounds: SplatBounds;
   /** SPZ FLAG_ANTIALIASED: trained with a 2D Mip filter; renderer applies opacity compensation. */
   antialiased?: boolean;
+  /**
+   * Degree-1 spherical harmonics (view-dependent color), length 9n, quantized like SPZ:
+   * byte = clamp(round(coeff * 128 + 128)), coeff = (byte - 128) / 128. Per splat the order is
+   * [b0_r, b0_g, b0_b, b1_r, b1_g, b1_b, b2_r, b2_g, b2_b] (3DGS bands 1..3, i.e. the y, z, x
+   * basis functions). Absent for SH0 scenes so they pay no extra RAM / VRAM / shader work.
+   */
+  sh1?: Uint8Array;
 }
+
+/** Bytes of degree-1 SH per splat in `SplatData.sh1` (3 bands × RGB). */
+export const SH1_BYTES = 9;
+
+/** SPZ / KeepSpace SH quantization: coeff → byte (inverse of `(byte - 128) / 128`). */
+export const quantizeSh = (v: number): number => {
+  const q = Math.round(v * 128 + 128);
+  return q < 0 ? 0 : q > 255 ? 255 : q;
+};
 
 export interface SplatBounds {
   min: [number, number, number];
@@ -81,7 +97,7 @@ export const BOUNDS_SAMPLES = 16_384;
  */
 export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData, "bounds"> {
   const n = d.count;
-  const { centers: c, scales: s, rotations: r, colors: col } = d;
+  const { centers: c, scales: s, rotations: r, colors: col, sh1 } = d;
   let k = 0;
   for (let i = 0; i < n; i++) {
     if (col[i * 4 + 3] === 0) continue;
@@ -90,13 +106,16 @@ export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData,
       s[k * 3] = s[i * 3]!; s[k * 3 + 1] = s[i * 3 + 1]!; s[k * 3 + 2] = s[i * 3 + 2]!;
       r[k * 4] = r[i * 4]!; r[k * 4 + 1] = r[i * 4 + 1]!; r[k * 4 + 2] = r[i * 4 + 2]!; r[k * 4 + 3] = r[i * 4 + 3]!;
       col[k * 4] = col[i * 4]!; col[k * 4 + 1] = col[i * 4 + 1]!; col[k * 4 + 2] = col[i * 4 + 2]!; col[k * 4 + 3] = col[i * 4 + 3]!;
+      if (sh1) sh1.copyWithin(k * SH1_BYTES, i * SH1_BYTES, (i + 1) * SH1_BYTES);
     }
     k++;
   }
   if (k === n) return d; // nothing dead (k === 0 yields count 0 → "zero Gaussians" error upstream)
   const copy = n - k > n * 0.1;
   const cut = <T extends Float32Array | Uint8Array>(a: T, len: number): T => (copy ? a.slice(0, len) : a.subarray(0, len)) as T;
-  return { ...d, count: k, centers: cut(c, k * 3), scales: cut(s, k * 3), rotations: cut(r, k * 4), colors: cut(col, k * 4) };
+  const out = { ...d, count: k, centers: cut(c, k * 3), scales: cut(s, k * 3), rotations: cut(r, k * 4), colors: cut(col, k * 4) };
+  if (sh1) out.sh1 = cut(sh1, k * SH1_BYTES);
+  return out;
 }
 
 export function computeBounds(centers: Float32Array, count: number): SplatBounds {

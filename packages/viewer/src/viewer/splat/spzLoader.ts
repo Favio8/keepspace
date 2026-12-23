@@ -1,7 +1,9 @@
 /**
  * Niantic SPZ loader (gzipped, quantized Gaussians), versions 2 and 3.
  * Decompression uses fflate (pure JS) so it never depends on WASM or DecompressionStream.
- * Coordinates are taken as stored (no RUB→RDF flip), matching what the KeepSpace Worker writes.
+ * Coordinates are taken as stored (no RUB→RDF flip), matching what the KeepSpace Worker writes;
+ * SH coefficients are kept in that same frame. For shDegree ≥ 1 the degree-1 bands (first 9 SH
+ * bytes per splat) are kept for view-dependent color; degree 2/3 bands are skipped.
  * SPZ：gzip 压缩的量化高斯格式（v2/v3），纯 JS 解压，零 WASM 依赖。
  */
 import { gunzipSync } from "fflate";
@@ -12,6 +14,7 @@ import {
   computeBounds,
   normalizeQuat,
   SH_C0,
+  SH1_BYTES,
   type SplatData,
 } from "./splatData";
 
@@ -61,11 +64,20 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   const colorOff = o; o += n * 3;
   const scaleOff = o; o += n * 3;
   const rotOff = o; o += rotBytes;
-  o += n * shDim(shDegree) * 3;
+  const shOff = o;
+  const shStride = shDim(shDegree) * 3;
+  o += n * shStride;
   if (o > raw.byteLength) throw new Error(`SPZ truncated: need ${o} bytes, have ${raw.byteLength}`);
 
   const out = allocSplatData(n);
   const { centers, scales, rotations, colors } = out;
+  if (shDegree >= 1) {
+    // Keep only the degree-1 bands (first 9 bytes per splat); degree 2/3 bands are dropped.
+    const sh1 = new Uint8Array(n * SH1_BYTES);
+    if (shStride === SH1_BYTES) sh1.set(raw.subarray(shOff, shOff + n * SH1_BYTES));
+    else for (let i = 0; i < n; i++) sh1.set(raw.subarray(shOff + i * shStride, shOff + i * shStride + SH1_BYTES), i * SH1_BYTES);
+    out.sh1 = sh1;
+  }
   const posScale = 1 / (1 << fractionalBits);
   for (let i = 0; i < n; i++) {
     for (let a = 0; a < 3; a++) {

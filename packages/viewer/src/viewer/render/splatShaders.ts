@@ -36,6 +36,12 @@ precision highp sampler2D;
 uniform sampler2D uCenters;
 uniform sampler2D uCovariances;
 uniform sampler2D uColors;
+// Degree-1 SH: 3 RGBA8 texels per splat (bands y, z, x in .rgb), quantized (byte - 128) / 128.
+// SH0 scenes bind a 1×1 dummy and set uHasSh1 = 0, so they never sample it.
+uniform sampler2D uSh1;
+uniform float uHasSh1;
+// Camera position in the mesh's local (splat) frame.
+uniform vec3 uCameraPos;
 
 uniform vec2 uViewport;
 uniform vec2 uFocal;
@@ -141,7 +147,18 @@ void main() {
   float extent = min(${QUAD_SIGMA.toFixed(6)}, sqrt(2.0 * log(max(alpha * 255.0, 1.0))));
   vec2 corner = position.xy * (extent / ${QUAD_SIGMA.toFixed(6)});
 
-  vColor = vec4(color.rgb, alpha);
+  vec3 rgb = color.rgb;
+  if (uHasSh1 > 0.5) {
+    // View-dependent color (3DGS degree 1): c += C1 · (-y·sh0 + z·sh1 - x·sh2), dir = splat - eye.
+    const float SH_C1 = 0.4886025119029199;
+    vec3 dir = normalize(center - uCameraPos);
+    vec3 sh0 = (texelFetch(uSh1, texCoord(idx * 3), 0).rgb * 255.0 - 128.0) / 128.0;
+    vec3 sh1 = (texelFetch(uSh1, texCoord(idx * 3 + 1), 0).rgb * 255.0 - 128.0) / 128.0;
+    vec3 sh2 = (texelFetch(uSh1, texCoord(idx * 3 + 2), 0).rgb * 255.0 - 128.0) / 128.0;
+    rgb = clamp(rgb + SH_C1 * (-dir.y * sh0 + dir.z * sh1 - dir.x * sh2), 0.0, 1.0);
+  }
+
+  vColor = vec4(rgb, alpha);
   vPosition = corner;
 
   vec2 offsetPx = corner.x * r1 * axis1 + corner.y * r2 * axis2;

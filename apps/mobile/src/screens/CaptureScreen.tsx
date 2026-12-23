@@ -7,6 +7,8 @@
  * Render budget: the recording clock lives in a tiny local store; only the timer pill, the hint
  * line and the ring colour subscribe to it (whole seconds), so <CameraView> never re-renders
  * while recording. Background heartbeat / job polling pause during a take.
+ * Ambient audio: a top-bar toggle (persisted as `capture_record_audio`) chooses between recording
+ * room sound and silent capture; it is locked during a take and also reflects a denied mic.
  * Compact landscape (phone on its side): shutter + controls dock to the right edge and the guide
  * scrolls, so nothing overlaps.
  */
@@ -16,6 +18,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Animated,
   AppState,
   BackHandler,
@@ -54,6 +57,8 @@ const MIN_RECORD_MS = 1000;
 const GUIDE_MAX_W = 520;
 /** SQLite `settings` key: the guide was dismissed once, so it starts collapsed afterwards. */
 const GUIDE_DISMISSED_KEY = 'capture_guide_dismissed';
+/** SQLite `settings` key: record room ambient audio ('1', default) or shoot silently ('0'). */
+const RECORD_AUDIO_KEY = 'capture_record_audio';
 /** Width reserved for the right-docked controls in compact landscape. */
 const SIDE_DOCK_W = 132;
 
@@ -137,6 +142,39 @@ function Shutter({
   );
 }
 
+/** Top-bar ambient-audio toggle. Label hides while recording so the timer pill keeps its room. */
+function AudioPill({
+  on,
+  recording,
+  onPress,
+}: {
+  on: boolean;
+  recording: boolean;
+  onPress: () => void;
+}): JSX.Element {
+  const label = on ? '录环境声' : '静音拍摄';
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={recording}
+      style={({ pressed }) => [
+        styles.audioPill,
+        on ? styles.audioPillOn : styles.audioPillOff,
+        recording && styles.audioPillCompact,
+        recording && { opacity: 0.45 },
+        pressed && styles.pressed,
+      ]}
+      hitSlop={4}
+      accessibilityRole="switch"
+      accessibilityLabel={on ? '录制环境声，点击切换为静音拍摄' : '静音拍摄，点击开启环境声录制'}
+      accessibilityState={{ checked: on, disabled: recording }}
+    >
+      <Ionicons name={on ? 'volume-high-outline' : 'volume-mute-outline'} size={18} color={on ? colors.warn : colors.onDarkMuted} />
+      {recording ? null : <Text style={[styles.audioPillText, { color: on ? colors.warn : colors.onDarkMuted }]}>{label}</Text>}
+    </Pressable>
+  );
+}
+
 function PermissionGate({
   needCamera,
   needMic,
@@ -200,6 +238,8 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   const [recording, setRecording] = useState(false);
   // Collapsed until the persisted "dismissed" flag is read, so returning users never see a flash.
   const [guideOpen, setGuideOpen] = useState(false);
+  /** User preference (persisted); the effective state also needs the mic permission. */
+  const [recordAudio, setRecordAudio] = useState(true);
   const [result, setResult] = useState<CaptureResult | null>(null);
   const startRef = useRef<{ at: Date; ms: number } | null>(null);
   const stopRequested = useRef(false);
@@ -227,6 +267,18 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       .catch(() => {
         if (alive && !recordingRef.current) setGuideOpen(true);
       });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    getSetting(RECORD_AUDIO_KEY)
+      .then((v) => {
+        if (alive && v === '0' && !recordingRef.current) setRecordAudio(false);
+      })
+      .catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -305,7 +357,10 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     stopRequested.current = false;
     const at = new Date();
     startRef.current = { at, ms: Date.now() };
-    const muted = !(micPerm?.granted ?? false);
+    const micOk = micPerm?.granted ?? false;
+    // The CameraView `mute` prop (same value) is what the native recorder reads at record() time.
+    const muted = !(recordAudio && micOk);
+    const mutedReason: CaptureResult['mutedReason'] = muted ? (!micOk ? 'permission' : 'user') : undefined;
     clock.set({ sec: 0 });
     setGuideOpen(false);
     rememberGuideDismissed();
@@ -315,7 +370,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       const s = startRef.current;
       const durationSec = s ? Math.min(MAX_SEC, (Date.now() - s.ms) / 1000) : 0;
       if (video?.uri) {
-        setResult({ uri: video.uri, durationSec, startedAt: s?.at ?? at, muted });
+        setResult({ uri: video.uri, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
       } else {
         showToast('未能保存录像，请重试', { tone: 'warn' });
       }
@@ -328,7 +383,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       setRecording(false);
       startRef.current = null;
     }
-  }, [clock, micPerm?.granted, ready, rememberGuideDismissed]);
+  }, [clock, micPerm?.granted, ready, recordAudio, rememberGuideDismissed]);
 
   /** Stops the take, but never earlier than MIN_RECORD_MS after it started. */
   const stop = useCallback(() => {
@@ -373,6 +428,40 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   }, [camGranted, micPerm, requestMic]);
 
   const onShutter = useCallback(() => (recordingRef.current ? stop() : void start()), [start, stop]);
+  const effectiveRecordAudio = recordAudio && micGranted;
+
+  const saveRecordAudio = useCallback((on: boolean) => {
+    setRecordAudio(on);
+    void setSetting(RECORD_AUDIO_KEY, on ? '1' : '0').catch(() => undefined);
+  }, []);
+
+  const onToggleAudio = useCallback(() => {
+    if (recordingRef.current) return; // never flip audio mid-take (CameraX)
+    if (effectiveRecordAudio) {
+      saveRecordAudio(false);
+      showToast('已关闭环境声（静音拍摄）', { tone: 'info' });
+      return;
+    }
+    if (micGranted) {
+      saveRecordAudio(true);
+      showToast('已开启环境声录制', { tone: 'info' });
+      return;
+    }
+    void (async () => {
+      micAsked.current = true;
+      const res = await requestMic().catch(() => null);
+      if (recordingRef.current) return;
+      if (res?.granted) {
+        saveRecordAudio(true);
+        showToast('已开启环境声录制', { tone: 'info' });
+        return;
+      }
+      Alert.alert('需要麦克风权限', '录制现场环境声需要麦克风权限。可前往系统设置开启，或继续静音拍摄。', [
+        { text: '继续静音拍摄', style: 'cancel' },
+        { text: '前往设置', onPress: () => void Linking.openSettings() },
+      ]);
+    })();
+  }, [effectiveRecordAudio, micGranted, requestMic, saveRecordAudio]);
   const onCameraReady = useCallback(() => setReady(true), []);
   const onMountError = useCallback((e: { message: string }) => showToast('相机启动失败', { tone: 'error', detail: e.message }), []);
 
@@ -413,22 +502,6 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     ? winH - guideTop - Math.max(insets.bottom, spacing.md) - spacing.sm
     : winH - guideTop - insets.bottom - 260;
 
-  const mutePill = !micGranted ? (
-    <Pressable
-      onPress={() => {
-        if (micPerm.canAskAgain) void requestMic();
-        else void Linking.openSettings();
-      }}
-      style={({ pressed }) => [styles.mutePill, pressed && styles.pressed]}
-      hitSlop={{ top: 7, bottom: 7 }}
-      accessibilityRole="button"
-      accessibilityLabel="静音录制，点击开启麦克风"
-    >
-      <Ionicons name="mic-off-outline" size={13} color={colors.onDarkMuted} />
-      <Text style={styles.mutePillText}>静音录制</Text>
-    </Pressable>
-  ) : null;
-
   return (
     <View style={styles.root}>
       <StatusBar style="light" />
@@ -438,7 +511,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
         facing="back"
         mode="video"
         videoQuality="1080p"
-        mute={!micGranted}
+        mute={!effectiveRecordAudio}
         zoom={0}
         onCameraReady={onCameraReady}
         onMountError={onMountError}
@@ -482,16 +555,19 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
         >
           <Ionicons name="close" size={22} color={colors.onDark} />
         </Pressable>
-        {recording ? <TimerPill clock={clock} /> : <Text style={styles.topTitle}>环绕录制空间</Text>}
-        <Pressable
-          onPress={() => (guideOpen ? closeGuide() : setGuideOpen(true))}
-          style={[styles.roundBtn, guideOpen && { backgroundColor: colors.amberSoft }]}
-          hitSlop={8}
-          accessibilityLabel="拍摄要点"
-          accessibilityState={{ expanded: guideOpen }}
-        >
-          <Ionicons name="bulb-outline" size={20} color={guideOpen ? colors.amber : colors.onDark} />
-        </Pressable>
+        {recording ? <TimerPill clock={clock} /> : <Text style={styles.topTitle} numberOfLines={1}>环绕录制空间</Text>}
+        <View style={styles.topRight}>
+          <AudioPill on={effectiveRecordAudio} recording={recording} onPress={onToggleAudio} />
+          <Pressable
+            onPress={() => (guideOpen ? closeGuide() : setGuideOpen(true))}
+            style={[styles.roundBtn, guideOpen && { backgroundColor: colors.amberSoft }]}
+            hitSlop={8}
+            accessibilityLabel="拍摄要点"
+            accessibilityState={{ expanded: guideOpen }}
+          >
+            <Ionicons name="bulb-outline" size={20} color={guideOpen ? colors.amber : colors.onDark} />
+          </Pressable>
+        </View>
       </View>
 
       {/* Collapsible scanning guide (scrolls when the window is short) */}
@@ -558,13 +634,11 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
             },
           ]}
         >
-          {mutePill}
           <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready} onPress={onShutter} />
           <HintLine clock={clock} recording={recording} ready={ready} />
         </View>
       ) : (
         <View style={[styles.bottom, { paddingBottom: insets.bottom + spacing.xl }]}>
-          {mutePill}
           <HintLine clock={clock} recording={recording} ready={ready} />
           <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready} onPress={onShutter} />
         </View>
@@ -612,7 +686,8 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.hairlineDark,
   },
-  topTitle: { fontSize: 15, fontWeight: '600', color: colors.onDark },
+  topTitle: { flexShrink: 1, marginHorizontal: spacing.sm, fontSize: 15, fontWeight: '600', color: colors.onDark },
+  topRight: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   timerPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -683,18 +758,21 @@ const styles = StyleSheet.create({
     gap: spacing.md,
   },
   hint: { fontSize: 13, lineHeight: 18, fontWeight: '600', textAlign: 'center', paddingHorizontal: spacing.sm },
-  mutePill: {
+  audioPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    justifyContent: 'center',
+    gap: 6,
+    minWidth: TOUCH_MIN,
+    height: TOUCH_MIN,
     paddingHorizontal: spacing.md,
-    height: 30,
     borderRadius: radius.pill,
-    backgroundColor: colors.glassDark,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.hairlineDark,
   },
-  mutePillText: { fontSize: 12, fontWeight: '600', color: colors.onDarkMuted },
+  audioPillOn: { backgroundColor: colors.amberGlass, borderColor: colors.amberMuted },
+  audioPillOff: { backgroundColor: colors.glassDarkStrong, borderColor: colors.hairlineDark },
+  audioPillCompact: { paddingHorizontal: 0, width: TOUCH_MIN },
+  audioPillText: { fontSize: 13, fontWeight: '600' },
   permRoot: { alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xxl },
   permClose: { position: 'absolute' },
   permIcon: {

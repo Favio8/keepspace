@@ -49,6 +49,8 @@ export function App(): JSX.Element {
     const w = workerRef.current;
     if (!w) return;
     void w.refreshSpaces();
+    // The viewed space may still be showing its progressive training preview (or the previous
+    // model): refetch so the new reconstruction hot-swaps into the viewport.
     if (job.status === "COMPLETED" && job.space_id === selectedRef.current) {
       w.api.getSpace(job.space_id).then(setDetail, () => undefined);
     }
@@ -192,8 +194,8 @@ export function App(): JSX.Element {
     if (!space) return null;
     const url = demoActive ? space.urls.splat : api.url(space.urls.splat);
     if (!url) return null;
-    // Cache-bust after re-reconstruction (same path, new content).
-    const v = encodeURIComponent(space.reconstruction.created_at);
+    // Cache-bust after re-reconstruction / preview → HD export (same path, new content).
+    const v = encodeURIComponent(`${space.reconstruction.created_at}~${space.reconstruction.splat_count}`);
     return `${url}${url.includes("?") ? "&" : "?"}v=${v}`;
   })();
   const audioUrl = space ? (demoActive ? space.urls.ambient_audio : api.url(space.urls.ambient_audio)) : null;

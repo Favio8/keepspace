@@ -33,8 +33,10 @@ export interface CaptureResult {
   uri: string;
   durationSec: number;
   startedAt: Date;
-  /** Recorded without audio (microphone permission denied). */
+  /** Recorded without audio (user chose silent capture, or microphone permission denied). */
   muted?: boolean;
+  /** Why the take is silent: 'user' = toggled off on the capture screen, 'permission' = mic not granted. */
+  mutedReason?: 'permission' | 'user';
 }
 
 export interface PostCaptureModalProps {
@@ -44,9 +46,9 @@ export interface PostCaptureModalProps {
 }
 
 const PRESETS: Array<{ key: CapturePreset; label: string; hint: string }> = [
-  { key: 'fast', label: '快速', hint: '更快出预览' },
-  { key: 'balanced', label: '均衡', hint: '80 帧 · 推荐' },
-  { key: 'high', label: '高清', hint: '150 帧 · 更细腻' },
+  { key: 'fast', label: '快速', hint: '45 帧 · ~2 分钟预览' },
+  { key: 'balanced', label: '均衡', hint: '80 帧 · 光影推荐' },
+  { key: 'high', label: '高清', hint: '130 帧 · 极致细腻' },
 ];
 
 const ENGINE_HINT: Record<EngineName, string> = {
@@ -336,7 +338,11 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               <View style={styles.rowText}>
                 <Text style={styles.rowTitle}>同步提取现场环境音</Text>
                 <Text style={styles.rowSub}>
-                  {capture?.muted ? '本段为静音录制（未授予麦克风权限），没有可提取的环境音' : '回顾空间时循环播放，营造沉浸感'}
+                  {capture?.muted
+                    ? capture.mutedReason === 'user'
+                      ? '拍摄时已选择静音录制，未包含现场环境音'
+                      : '本段为静音录制（未授予麦克风权限），没有可提取的环境音'
+                    : '回顾空间时循环播放，营造沉浸感'}
                 </Text>
               </View>
               <Switch

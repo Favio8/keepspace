@@ -36,6 +36,7 @@ export const colors = {
   warnClear: 'rgba(245, 158, 11, 0)',
   errorSoft: 'rgba(239, 68, 68, 0.10)',
   amberMuted: 'rgba(217, 119, 6, 0.45)',
+  amberGlass: 'rgba(217, 119, 6, 0.30)',
   glassTab: 'rgba(255, 255, 255, 0.86)',
   glassDarkStrong: 'rgba(18, 18, 18, 0.72)',
   inkSoft: 'rgba(28, 25, 23, 0.06)',

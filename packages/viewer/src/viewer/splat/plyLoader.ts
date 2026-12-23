@@ -1,6 +1,7 @@
 /**
  * Binary PLY loader for standard 3DGS exports (INRIA / Brush / gsplat / KeepSpace MockEngine).
- * Handles any property order, extra properties (f_rest_*, normals) and both endiannesses.
+ * Handles any property order, extra properties (normals, …) and both endiannesses.
+ * f_rest_* (≥ 9, channel-major) keeps the degree-1 SH bands for view-dependent color.
  * Plain colored point clouds (red/green/blue, no scales) get isotropic splats.
  * 解析标准 3DGS 二进制 PLY：x,y,z,f_dc_0..2,opacity,scale_0..2,rot_0..3（其它属性自动跳过）。
  */
@@ -11,6 +12,8 @@ import {
   computeBounds,
   normalizeQuat,
   SH_C0,
+  SH1_BYTES,
+  quantizeSh,
   sigmoid,
   type SplatData,
 } from "./splatData";
@@ -90,6 +93,26 @@ function readValue(view: DataView, type: PlyType, o: number, le: boolean): numbe
   }
 }
 
+/**
+ * Degree-1 SH properties in `SplatData.sh1` order, or null when the PLY has no usable f_rest_*.
+ * 3DGS stores f_rest channel-major: K = restCount / 3 coefficients per channel, so band j of
+ * channel c is f_rest_{c·K + j}. Higher bands (j ≥ 3) are ignored.
+ */
+function degree1ShProps(props: PlyProperty[]): PlyProperty[] | null {
+  const rest = new Map<number, PlyProperty>();
+  for (const p of props) {
+    const m = /^f_rest_(\d+)$/.exec(p.name);
+    if (m) rest.set(Number(m[1]), p);
+  }
+  const count = rest.size;
+  if (count < SH1_BYTES || count % 3 !== 0) return null;
+  for (let i = 0; i < count; i++) if (!rest.has(i)) return null; // gaps: not a 3DGS SH layout
+  const K = count / 3;
+  const out: PlyProperty[] = [];
+  for (let j = 0; j < 3; j++) for (let c = 0; c < 3; c++) out.push(rest.get(c * K + j)!);
+  return out;
+}
+
 /** Accepts an ArrayBuffer or any Uint8Array view (e.g. a streamed buffer) without copying. */
 export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -130,9 +153,12 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const isGaussian = sc.every(Boolean) && rot.every(Boolean);
   const hasDc = dc.every(Boolean);
   const hasRgb = rgb.every(Boolean);
+  const shProps = degree1ShProps(props);
 
   const out = allocSplatData(n);
   const { centers, scales, rotations, colors } = out;
+  const sh1 = shProps && hasDc ? new Uint8Array(n * SH1_BYTES) : undefined;
+  if (sh1) out.sh1 = sh1;
   const le = header.littleEndian;
   const absOffset = bytes.byteOffset + offset;
 
@@ -147,6 +173,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
     const ko = k(op);
     const ks0 = k(sc[0]!), ks1 = k(sc[1]!), ks2 = k(sc[2]!);
     const kr0 = k(rot[0]!), kr1 = k(rot[1]!), kr2 = k(rot[2]!), kr3 = k(rot[3]!);
+    const kSh = sh1 && shProps ? shProps.map(k) : null;
     /** Decodes rows [i0, i1) from `floats`, where row i starts at float index i * strideF + base. */
     const decodeRows = (floats: Float32Array, i0: number, i1: number, base: number): void => {
       for (let i = i0; i < i1; i++) {
@@ -154,6 +181,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
         centers[i * 3] = floats[b + kx]!;
         centers[i * 3 + 1] = floats[b + ky]!;
         centers[i * 3 + 2] = floats[b + kz]!;
+        if (kSh) for (let j = 0; j < SH1_BYTES; j++) sh1![i * SH1_BYTES + j] = quantizeSh(floats[b + kSh[j]!]!);
         if (hasDc) {
           colors[i * 4] = Math.round(clamp01(0.5 + SH_C0 * floats[b + kd0]!) * 255);
           colors[i * 4 + 1] = Math.round(clamp01(0.5 + SH_C0 * floats[b + kd1]!) * 255);
@@ -201,6 +229,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
       centers[i * 3] = get(pos[0]!, base);
       centers[i * 3 + 1] = get(pos[1]!, base);
       centers[i * 3 + 2] = get(pos[2]!, base);
+      if (sh1 && shProps) for (let j = 0; j < SH1_BYTES; j++) sh1[i * SH1_BYTES + j] = quantizeSh(get(shProps[j]!, base));
       for (let c = 0; c < 3; c++) {
         const f = dc[c];
         const r = rgb[c];

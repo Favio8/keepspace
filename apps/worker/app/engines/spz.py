@@ -17,6 +17,7 @@ from app.engines.geometry import (
     CanonicalAlignment,
     compute_robust_bounds,
     finalize_alignment_with_points,
+    rotate_sh1,
     transform_gaussians,
 )
 
@@ -59,13 +60,14 @@ _PLY_TYPE_MAP: dict[str, str] = {
 
 @dataclass
 class GaussianCloud:
-    """In-memory 3DGS arrays (SH degree 0 DC color, logit opacity, log scales, wxyz quats)."""
+    """In-memory 3DGS arrays with DC color and optional view-dependent color."""
 
     positions: np.ndarray  # (N, 3) float32
     f_dc: np.ndarray  # (N, 3) float32
     opacity: np.ndarray  # (N,) float32 (logit)
     log_scales: np.ndarray  # (N, 3) float32
     quats_wxyz: np.ndarray  # (N, 4) float32 (w, x, y, z)
+    sh1: np.ndarray | None = None  # (N, 3, 3) float32 [splat, basis, RGB]
 
     @property
     def count(self) -> int:
@@ -164,6 +166,16 @@ def read_gaussian_ply(ply_path: Path) -> GaussianCloud:
     else:
         f_dc = np.zeros((num_vertices, 3), dtype=np.float32)
 
+    sh1 = None
+    rest_count = sum(bool(re.fullmatch(r"f_rest_\d+", name)) for name in names)
+    if rest_count >= 9 and rest_count % 3 == 0:
+        # PLY stores all orders of a single channel together. SPZ interleaves RGB.
+        stride = rest_count // 3
+        sh1 = np.empty((num_vertices, 3, 3), dtype=np.float32)
+        for channel in range(3):
+            for basis in range(3):
+                sh1[:, basis, channel] = arr[f"f_rest_{channel * stride + basis}"]
+
     if "opacity" in names:
         opacity = arr["opacity"].astype(np.float32, copy=True)
     else:
@@ -190,6 +202,7 @@ def read_gaussian_ply(ply_path: Path) -> GaussianCloud:
         opacity=opacity,
         log_scales=log_scales,
         quats_wxyz=quats_wxyz,
+        sh1=sh1,
     )
 
 
@@ -200,6 +213,7 @@ def _slice_cloud(cloud: GaussianCloud, mask_or_idx: np.ndarray) -> GaussianCloud
         opacity=cloud.opacity[mask_or_idx],
         log_scales=cloud.log_scales[mask_or_idx],
         quats_wxyz=cloud.quats_wxyz[mask_or_idx],
+        sh1=cloud.sh1[mask_or_idx] if cloud.sh1 is not None else None,
     )
 
 
@@ -231,6 +245,8 @@ def prune_and_canonicalize(
         & np.all(np.isfinite(cloud.log_scales), axis=1)
         & np.all(np.isfinite(cloud.quats_wxyz), axis=1)
     )
+    if cloud.sh1 is not None:
+        finite_mask &= np.all(np.isfinite(cloud.sh1), axis=(1, 2))
     counts["pruned_nonfinite"] = int(cloud.count - np.count_nonzero(finite_mask))
     work = _slice_cloud(cloud, finite_mask)
     if work.count == 0:
@@ -267,6 +283,7 @@ def prune_and_canonicalize(
             opacity=work.opacity,
             log_scales=new_ls,
             quats_wxyz=new_q,
+            sh1=rotate_sh1(work.sh1, effective_alignment.R_align) if work.sh1 is not None else None,
         )
         scene_center = np.zeros(3, dtype=np.float64)
         r_core_eval = max(effective_alignment.r_core * effective_alignment.scale, 0.25)
@@ -383,12 +400,14 @@ def encode_spz_v3(
         raise ValueError("SPZ fractional_bits must be an integer from 0 to 24")
     fractional_bits = int(fractional_bits)
     n = cloud.count
+    if cloud.sh1 is not None and cloud.sh1.shape != (n, 3, 3):
+        raise ValueError("Expected SH1 shape (N, 3, 3)")
     header = struct.pack(
         "<IIIBBBB",
         SPZ_MAGIC,
         SPZ_VERSION,
         n,
-        0,  # shDegree = 0
+        int(cloud.sh1 is not None),
         int(fractional_bits),
         0,  # flags
         0,  # reserved
@@ -430,6 +449,12 @@ def encode_spz_v3(
     # 5. Rotations: SPZ v3 smallest-three uint32
     rot_raw = _pack_spz_v3_rotations(cloud.quats_wxyz)
 
+    # 6. Degree-one coefficients, five-bit buckets in basis-major RGB order.
+    sh_raw = b""
+    if cloud.sh1 is not None:
+        q = np.rint(np.clip(cloud.sh1, -1.0, 1.0) * 128.0 + 128.0)
+        sh_raw = np.clip(((q + 4.0) // 8.0) * 8.0, 0, 255).astype(np.uint8).tobytes()
+
     raw_payload = b"".join(
         [
             header,
@@ -438,6 +463,7 @@ def encode_spz_v3(
             color_bytes.tobytes(),
             scale_bytes.tobytes(),
             rot_raw,
+            sh_raw,
         ]
     )
     return gzip.compress(raw_payload, compresslevel=compresslevel)

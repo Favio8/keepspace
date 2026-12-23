@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -61,8 +62,10 @@ class Settings(BaseSettings):
     target_frames: int = Field(default=80, ge=30, le=200)
     max_image_edge: int = Field(default=1280, ge=320, le=4096)
     max_splats: int = Field(default=500_000, ge=100_000, le=1_500_000)
-    brush_iterations: int = Field(default=10_000, ge=1_000, le=50_000)
-    colmap_max_threads: int = Field(default=4, ge=1, le=64)
+    brush_iterations: int = Field(default=7_000, ge=1_000, le=50_000)
+    colmap_max_threads: int = Field(default=0, ge=0, le=64)
+    sh_degree: int = Field(default=1, ge=0, le=3)
+    progressive_preview: bool = Field(default=True)
 
     # Quality gate thresholds
     min_sharp_frames: int = Field(default=20, ge=1, le=200)
@@ -73,6 +76,10 @@ class Settings(BaseSettings):
     mock_stage_delay_sec: float = Field(default=0.08, ge=0.0, le=10.0)
     upload_ttl_hours: int = Field(default=24, ge=1, le=168)
     print_qr_on_startup: bool = Field(default=True)
+
+    @property
+    def resolved_colmap_threads(self) -> int:
+        return self.colmap_max_threads or max(4, min((os.cpu_count() or 4) - 2, 12))
 
     @property
     def resolved_vault_dir(self) -> Path:
@@ -106,28 +113,32 @@ class Settings(BaseSettings):
         chosen = (preset or self.default_preset).lower()
         presets: dict[str, dict[str, int]] = {
             "fast": {
-                "target_frames": 50,
+                "target_frames": 45,
                 "max_image_edge": 960,
                 "max_splats": 250_000,
-                "iterations": 6_000,
+                "iterations": 3_500,
+                "sh_degree": 0,
             },
             "balanced": {
                 "target_frames": self.target_frames,
                 "max_image_edge": self.max_image_edge,
                 "max_splats": self.max_splats,
                 "iterations": self.brush_iterations,
+                "sh_degree": self.sh_degree,
             },
             "high": {
-                "target_frames": 150,
+                "target_frames": 130,
                 "max_image_edge": 1600,
-                "max_splats": 1_000_000,
-                "iterations": 15_000,
+                "max_splats": 800_000,
+                "iterations": 12_000,
+                "sh_degree": self.sh_degree,
             },
             "custom": {
                 "target_frames": self.target_frames,
                 "max_image_edge": self.max_image_edge,
                 "max_splats": self.max_splats,
                 "iterations": self.brush_iterations,
+                "sh_degree": self.sh_degree,
             },
         }
         params = dict(presets.get(chosen, presets["balanced"]))

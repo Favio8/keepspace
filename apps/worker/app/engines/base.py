@@ -199,12 +199,15 @@ class JobContext:
             raise JobCancelledError(f"Job {self.job_id} was cancelled")
 
     @contextmanager
-    def publishing(self) -> Iterator[None]:
-        """Serialize the final filesystem commit against DELETE and shutdown."""
+    def publishing(self, *, is_preview: bool = False) -> Iterator[None]:
+        """Serialize commits with cancellation. Only the final commit ends the job."""
         with self._publish_lock:
             self.check_cancelled()
             yield
-            self._published = True
+            if is_preview:
+                self.is_reconstruct = True
+            else:
+                self._published = True
 
     def cancel(self) -> bool:
         """Return False if the export has already committed."""
