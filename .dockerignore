@@ -1,0 +1,44 @@
+# KeepSpace Docker build context exclusions
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Personal memories & local tools
+vault/
+tools/
+
+# Runtime & volatile caches
+data/
+apps/worker/data/
+apps/worker/target/
+target/
+tmp/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+*.log
+
+# Python virtualenvs & caches
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.py[cod]
+
+# Node / Viewer / Mobile build artifacts & dependencies
+**/node_modules/
+packages/viewer/dist/
+packages/viewer/dist-embed/
+packages/viewer/.verify/
+apps/mobile/
+
+# Docs & OS junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

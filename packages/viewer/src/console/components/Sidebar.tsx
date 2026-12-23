@@ -1,0 +1,149 @@
+/**
+ * Left sidebar (280 px, collapsible): wordmark + [MOCK MODE] pill + pairing QR button,
+ * node telemetry, space list, drag-and-drop upload, live job queue.
+ * 左侧栏：品牌 / 配对 / 遥测 → 空间列表 / 上传 → 后台任务。
+ */
+import type { JSX } from "preact";
+import { useRef } from "preact/hooks";
+import type { JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
+import type { UploadMeta } from "../../api/uploader";
+import type { UploadItem } from "../useUploads";
+import type { ConnState } from "../useWorker";
+import { Icon } from "./Icon";
+import { JobQueue } from "./JobQueue";
+import { SpaceList } from "./SpaceList";
+import { Telemetry } from "./Telemetry";
+import { UploadZone } from "./UploadZone";
+
+export interface SidebarProps {
+  collapsed: boolean;
+  onToggle(): void;
+  conn: ConnState;
+  demo: boolean;
+  mockMode: boolean;
+  pairing: PairingInfo | null;
+  spaces: SpaceSummary[];
+  spacesLoaded: boolean;
+  selectedId: string | null;
+  jobs: JobStatus[];
+  uploads: UploadItem[];
+  resolveUrl(path: string | null): string | null;
+  onSelect(id: string): void;
+  onOpenPairing(): void;
+  onUpload(file: File, meta: UploadMeta): void;
+  onCancelJob(id: string): Promise<void>;
+  onCancelUpload(key: string): void;
+  onDismissUpload(key: string): void;
+  /** Video handed over by the window-wide drop veil or the "+ 上传视频" button. */
+  incoming: { file: File; seq: number } | null;
+  onIncomingConsumed(): void;
+  onPickVideo(file: File): void;
+}
+
+export function Sidebar(p: SidebarProps): JSX.Element {
+  const online = p.conn === "online";
+  const railFile = useRef<HTMLInputElement>(null);
+  const uploadProps = {
+    disabled: !online,
+    disabledReason: p.demo ? "演示模式下无法上传" : "节点离线，无法上传",
+    engines: p.pairing?.available_engines ?? [],
+    defaultEngine: p.pairing?.engine ?? null,
+    onSubmit: p.onUpload,
+    incoming: p.incoming,
+    onIncomingConsumed: p.onIncomingConsumed,
+  };
+  if (p.collapsed) {
+    return (
+      <aside class="ks-sidebar is-collapsed" aria-label="侧边栏（已收起）">
+        <button type="button" class="ks-rail-btn ks-rail-logo" onClick={p.onToggle} aria-label="展开侧边栏" title="展开侧边栏">
+          <span class="ks-mark">K</span>
+        </button>
+        <span class={`ks-dot ks-dot--${online ? "online" : "offline"}`} title={online ? "节点在线" : "节点离线"} />
+        <button type="button" class="ks-rail-btn" onClick={p.onOpenPairing} disabled={!p.pairing} aria-label="配对二维码" title="配对二维码">
+          <Icon name="qr" />
+        </button>
+        <button
+          type="button"
+          class="ks-rail-btn"
+          onClick={() => railFile.current?.click()}
+          disabled={!online}
+          aria-label="上传视频"
+          title={online ? "上传视频（也可拖入窗口任意位置）" : uploadProps.disabledReason}
+        >
+          <Icon name="upload" />
+        </button>
+        <input
+          ref={railFile}
+          type="file"
+          accept="video/*,.mp4,.mov,.m4v"
+          hidden
+          onChange={(e) => {
+            const el = e.target as HTMLInputElement;
+            const f = el.files?.[0];
+            el.value = "";
+            if (f) p.onPickVideo(f);
+          }}
+        />
+        <button type="button" class="ks-rail-btn ks-rail-expand" onClick={p.onToggle} aria-label="展开侧边栏">
+          <Icon name="chevronRight" />
+        </button>
+        <UploadZone {...uploadProps} bare />
+      </aside>
+    );
+  }
+  return (
+    <aside class="ks-sidebar" aria-label="侧边栏">
+      <header class="ks-brand">
+        <div class="ks-brand__row">
+          <h1 class="ks-wordmark">
+            Keep<span>Space</span>
+          </h1>
+          <span class="ks-brand__spacer" />
+          <button
+            type="button"
+            class="ks-iconbtn"
+            onClick={p.onOpenPairing}
+            disabled={!p.pairing}
+            aria-label="配对二维码"
+            title={p.pairing ? "配对手机" : "节点在线后可配对"}
+          >
+            <Icon name="qr" />
+          </button>
+          <button type="button" class="ks-iconbtn" onClick={p.onToggle} aria-label="收起侧边栏" title="收起侧边栏">
+            <Icon name="sidebar" />
+          </button>
+        </div>
+        <p class="ks-brand__tagline">
+          <span>本地优先的 3D 空间相册</span>
+          {p.mockMode && <span class="ks-pill ks-pill--mock" title="Worker 正在使用 MockEngine，场景不是真实重建">MOCK MODE</span>}
+          {p.demo && !online && <span class="ks-pill ks-pill--demo">DEMO</span>}
+        </p>
+        <Telemetry conn={p.conn} info={p.pairing} demo={p.demo} />
+      </header>
+
+      <div class="ks-sidebar__scroll">
+        <SpaceList
+          spaces={p.spaces}
+          loaded={p.spacesLoaded}
+          offline={!online && !p.demo}
+          selectedId={p.selectedId}
+          resolveUrl={p.resolveUrl}
+          onSelect={p.onSelect}
+          onPickVideo={online ? p.onPickVideo : null}
+        />
+        <UploadZone {...uploadProps} />
+      </div>
+
+      <footer class="ks-sidebar__queue">
+        <JobQueue
+          jobs={p.jobs}
+          uploads={p.uploads}
+          onCancelJob={p.onCancelJob}
+          onCancelUpload={p.onCancelUpload}
+          onDismissUpload={p.onDismissUpload}
+          onOpenSpace={p.onSelect}
+        />
+      </footer>
+    </aside>
+  );
+}

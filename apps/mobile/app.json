@@ -1,0 +1,75 @@
+{
+  "expo": {
+    "name": "KeepSpace",
+    "slug": "keepspace",
+    "scheme": "keepspace",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FAF9F6",
+    "newArchEnabled": false,
+    "splash": {
+      "backgroundColor": "#FAF9F6",
+      "resizeMode": "contain"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "android": {
+      "package": "app.keepspace.mobile",
+      "versionCode": 1,
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "backgroundColor": "#FAF9F6"
+      },
+      "permissions": [
+        "CAMERA",
+        "RECORD_AUDIO",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "READ_MEDIA_IMAGES",
+        "INTERNET",
+        "ACCESS_NETWORK_STATE"
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "app.keepspace.mobile",
+      "supportsTablet": true
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "KeepSpace 需要使用相机录制环绕视频以重建 3D 空间记忆。",
+          "microphonePermission": "KeepSpace 需要使用麦克风记录现场环境音。",
+          "recordAudioAndroid": true
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "KeepSpace 会在拍摄时记录地点，方便按地点回顾空间记忆。"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "KeepSpace 需要访问相册以便为记忆锚点挂载照片。",
+          "cameraPermission": "KeepSpace 需要使用相机录制环绕视频以重建 3D 空间记忆。",
+          "microphonePermission": "KeepSpace 需要使用麦克风记录现场环境音。"
+        }
+      ],
+      "expo-sqlite",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      "expo-asset",
+      "expo-font"
+    ]
+  }
+}

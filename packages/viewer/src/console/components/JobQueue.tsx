@@ -1,0 +1,215 @@
+/**
+ * Live background job queue: deterministic staged progress (10% 抽帧 / 30% 位姿 / 55% 训练 /
+ * 5% 导出), ETA, cancel (DELETE /api/jobs/{id}) and an expandable monospace log tail.
+ * Active uploads are listed on top with their own chunk progress. With nothing running the
+ * panel folds into a 38 px summary bar (click to expand) so the space list keeps the height.
+ * 后台任务队列：分阶段确定性进度条，拒绝假加载圈。
+ */
+import type { JSX } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { ACTIVE_JOB_STATES, type JobStatus } from "../../api/types";
+import { formatBytes, formatEta } from "../format";
+import type { UploadItem } from "../useUploads";
+import { Icon } from "./Icon";
+
+const STAGES = [
+  { key: "EXTRACTING", label: "抽帧", from: 0, to: 10 },
+  { key: "SFM", label: "位姿", from: 10, to: 40 },
+  { key: "TRAINING", label: "训练", from: 40, to: 95 },
+  { key: "EXPORTING", label: "导出", from: 95, to: 100 },
+] as const;
+
+const STATE_LABEL: Record<JobStatus["status"], string> = {
+  QUEUED: "排队中",
+  EXTRACTING: "抽帧清洗",
+  SFM: "相机位姿解算",
+  TRAINING: "3D 高斯训练",
+  EXPORTING: "模型压缩导出",
+  COMPLETED: "已完成",
+  FAILED: "失败",
+  CANCELLED: "已取消",
+};
+
+function StagedBar({ progress, status }: { progress: number; status: JobStatus["status"] }): JSX.Element {
+  const p = status === "COMPLETED" ? 100 : Math.max(0, Math.min(100, progress));
+  return (
+    <div class={`ks-staged ks-staged--${status.toLowerCase()}`} role="progressbar" aria-valuenow={Math.round(p)} aria-valuemin={0} aria-valuemax={100}>
+      {STAGES.map((s) => {
+        const fill = Math.max(0, Math.min(1, (p - s.from) / (s.to - s.from)));
+        const current = status === s.key;
+        return (
+          <div key={s.key} class={`ks-staged__seg${current ? " is-current" : ""}`} style={{ flexGrow: s.to - s.from }} title={`${s.label} ${s.to - s.from}%`}>
+            <span style={{ transform: `scaleX(${fill})` }} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: string): Promise<void>; onOpen(spaceId: string): void }): JSX.Element {
+  const [logs, setLogs] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const logRef = useRef<HTMLPreElement>(null);
+  const active = ACTIVE_JOB_STATES.includes(job.status);
+
+  useEffect(() => {
+    if (!confirm) return;
+    const t = window.setTimeout(() => setConfirm(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirm]);
+
+  useEffect(() => {
+    if (logs && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [logs, job.log_tail.length]);
+
+  return (
+    <article class={`ks-job ks-job--${job.status.toLowerCase()}`}>
+      <header class="ks-job__head">
+        <span class="ks-job__title" title={job.title}>{job.title}</span>
+        <span class="ks-job__pct num">{Math.round(job.status === "COMPLETED" ? 100 : job.progress)}%</span>
+      </header>
+      <StagedBar progress={job.progress} status={job.status} />
+      <div class="ks-job__meta">
+        <span class={`ks-job__state ks-job__state--${job.status.toLowerCase()}`}>{job.stage_label || STATE_LABEL[job.status]}</span>
+        {active && job.eta_sec !== null && <span class="num">剩余 {formatEta(job.eta_sec)}</span>}
+        <span class="ks-job__engine mono">{job.engine}·{job.preset}</span>
+      </div>
+      {job.status === "FAILED" && (
+        <p class="ks-job__error"><b class="mono">{job.error_code}</b> {job.error_message}</p>
+      )}
+      <div class="ks-job__actions">
+        <button type="button" class="ks-link" onClick={() => setLogs(!logs)} aria-expanded={logs}>
+          <Icon name={logs ? "chevronUp" : "chevronDown"} size={13} />日志
+        </button>
+        {job.status === "COMPLETED" && (
+          <button type="button" class="ks-link ks-link--accent" onClick={() => onOpen(job.space_id)}>打开空间</button>
+        )}
+        {active && (
+          <button
+            type="button"
+            class={`ks-link ks-link--danger${confirm ? " is-confirm" : ""}`}
+            disabled={busy}
+            onClick={async () => {
+              if (!confirm) return setConfirm(true);
+              setBusy(true);
+              await onCancel(job.job_id);
+              setBusy(false);
+              setConfirm(false);
+            }}
+          >
+            {confirm ? "确认终止？" : "取消"}
+          </button>
+        )}
+      </div>
+      {logs && (
+        <pre class="ks-job__log mono" ref={logRef}>{job.log_tail.length ? job.log_tail.join("\n") : "（暂无日志）"}</pre>
+      )}
+    </article>
+  );
+}
+
+function UploadCard({ item, onCancel, onDismiss }: { item: UploadItem; onCancel(): void; onDismiss(): void }): JSX.Element {
+  const p = item.progress;
+  const pct = p.totalBytes > 0 ? (p.sentBytes / p.totalBytes) * 100 : 0;
+  const label: Record<typeof p.phase, string> = {
+    preparing: "准备分片…",
+    uploading: p.resumed ? "断点续传中" : "上传中",
+    paused: "已暂停（等待网络）",
+    finalizing: "校验合并中",
+    done: "上传完成",
+    error: "上传失败",
+    cancelled: "已取消",
+  };
+  return (
+    <article class={`ks-job ks-job--upload ks-job--${p.phase}`}>
+      <header class="ks-job__head">
+        <span class="ks-job__title" title={item.filename}>{item.title}</span>
+        <span class="ks-job__pct num">{Math.round(pct)}%</span>
+      </header>
+      <div class="ks-bar"><span style={{ transform: `scaleX(${pct / 100})` }} /></div>
+      <div class="ks-job__meta">
+        <span class={`ks-job__state ks-job__state--${p.phase}`}>{label[p.phase]}</span>
+        <span class="num">{formatBytes(p.sentBytes)} / {formatBytes(p.totalBytes)}</span>
+        <span class="num">{p.chunk}/{p.totalChunks}</span>
+      </div>
+      {p.phase === "error" && <p class="ks-job__error">{p.message}</p>}
+      <div class="ks-job__actions">
+        {(p.phase === "uploading" || p.phase === "paused" || p.phase === "preparing") && (
+          <button type="button" class="ks-link ks-link--danger" onClick={onCancel}>取消上传</button>
+        )}
+        {p.phase === "error" && <button type="button" class="ks-link" onClick={onDismiss}>移除</button>}
+      </div>
+    </article>
+  );
+}
+
+interface Props {
+  jobs: JobStatus[];
+  uploads: UploadItem[];
+  onCancelJob(id: string): Promise<void>;
+  onCancelUpload(key: string): void;
+  onDismissUpload(key: string): void;
+  onOpenSpace(id: string): void;
+}
+
+const HISTORY_COLLAPSED = 2;
+const HISTORY_EXPANDED = 8;
+
+export function JobQueue({ jobs, uploads, onCancelJob, onCancelUpload, onDismissUpload, onOpenSpace }: Props): JSX.Element {
+  const [showDone, setShowDone] = useState(false);
+  const [open, setOpen] = useState(false);
+  const active = jobs.filter((j) => ACTIVE_JOB_STATES.includes(j.status));
+  const finished = jobs.filter((j) => !ACTIVE_JOB_STATES.includes(j.status));
+  const recent = finished.slice(0, showDone ? HISTORY_EXPANDED : HISTORY_COLLAPSED);
+  // "查看更多" reveals exactly this many additional cards (the list is capped at 8).
+  const moreCount = Math.min(finished.length, HISTORY_EXPANDED) - HISTORY_COLLAPSED;
+  const running = active.length + uploads.length;
+  const idle = running === 0;
+  // Once something ran, stay expanded afterwards so its result ("打开空间" / error) stays visible
+  // until the user folds the panel again.
+  const busy = running > 0;
+  useEffect(() => {
+    if (busy) setOpen(true);
+  }, [busy]);
+
+  if (idle && !open) {
+    return (
+      <section class="ks-queue is-folded" aria-label="后台任务">
+        <button type="button" class="ks-queue__summary" onClick={() => setOpen(true)} aria-expanded={false}>
+          <h3>后台任务</h3>
+          <span class="ks-queue__summary-text">{finished.length > 0 ? `空闲 · ${finished.length} 条历史` : "空闲"}</span>
+          <Icon name="chevronUp" size={14} />
+        </button>
+      </section>
+    );
+  }
+
+  return (
+    <section class="ks-queue" aria-label="后台任务">
+      <div class="ks-section-head">
+        <h3>后台任务</h3>
+        {running > 0 && <span class="ks-section-count ks-section-count--live num">{running}</span>}
+        {idle && (
+          <button type="button" class="ks-link ks-queue__fold" onClick={() => setOpen(false)} aria-expanded={true}>
+            收起<Icon name="chevronDown" size={13} />
+          </button>
+        )}
+      </div>
+      <div class="ks-queue__list">
+        {uploads.map((u) => (
+          <UploadCard key={u.key} item={u} onCancel={() => onCancelUpload(u.key)} onDismiss={() => onDismissUpload(u.key)} />
+        ))}
+        {active.map((j) => <JobCard key={j.job_id} job={j} onCancel={onCancelJob} onOpen={onOpenSpace} />)}
+        {idle && finished.length === 0 && <p class="ks-empty-note">没有正在运行的重建任务</p>}
+        {recent.map((j) => <JobCard key={j.job_id} job={j} onCancel={onCancelJob} onOpen={onOpenSpace} />)}
+        {moreCount > 0 && (
+          <button type="button" class="ks-link ks-queue__more" onClick={() => setShowDone(!showDone)}>
+            {showDone ? "收起历史" : `查看更多历史（${moreCount}）`}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}

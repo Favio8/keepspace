@@ -1,0 +1,256 @@
+/**
+ * Embedded pure-canvas mode (`?embed=1` and the offline single-file `embed.html`).
+ * Full-bleed #0B0B0C canvas, zero chrome, driven entirely by keepspace-bridge/v1.
+ * 嵌入式纯画布模式：无任何桌面 UI，完全由 bridge 消息驱动。
+ */
+import { HostBridge } from "../bridge/hostBridge";
+import { BRIDGE_PROTOCOL, type HostToViewerMessage, type LoadSpacePayload } from "../bridge/protocol";
+import { parseHostMessage } from "../bridge/validate";
+import { SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
+import { ViewerEngine } from "../viewer/viewerEngine";
+import "../styles/viewer.css";
+import "../styles/embed.css";
+
+export const VIEWER_VERSION = "1.0.0";
+
+declare global {
+  interface Window {
+    /** Convenience hook for `injectJavaScript`: `window.KeepSpaceViewer.receive(raw)`. */
+    KeepSpaceViewer?: { receive(raw: string | object): void; version: string };
+    /**
+     * Chunked binary receiver (offline Android WebView): avoids one giant postMessage string.
+     *   __ksStreamStart(totalBytes)            → allocate one Uint8Array of the decoded size
+     *   __ksStreamChunk(base64Slice)           → decode & append (any length; returns bytes so far)
+     *   __ksStreamFinish(loadSpaceMsg)         → LOAD_SPACE (full bridge message or bare payload,
+     *                                            JSON string or object, no splatBase64) using
+     *                                            the assembled bytes as the splat binary
+     *   __ksStreamAbort()                      → drop a partial stream
+     */
+    __ksStreamStart?: (totalBytes: number) => boolean;
+    __ksStreamChunk?: (base64Slice: string) => number;
+    __ksStreamFinish?: (loadSpaceMsg: string | object) => boolean;
+    __ksStreamAbort?: () => void;
+  }
+}
+
+/** Stream assembler: base64 slices → one pre-sized Uint8Array (grows only if the host lied). */
+export class ChunkedReceiver {
+  private buf: Uint8Array | null = null;
+  private length = 0;
+  /** Base64 chars left over when a slice length is not a multiple of 4. */
+  private carry = "";
+
+  get active(): boolean {
+    return this.buf !== null;
+  }
+
+  get received(): number {
+    return this.length;
+  }
+
+  start(totalBytes: number): void {
+    const size = Number.isFinite(totalBytes) && totalBytes > 0 ? Math.floor(totalBytes) : 1 << 20;
+    this.buf = new Uint8Array(size);
+    this.length = 0;
+    this.carry = "";
+  }
+
+  push(slice: string): number {
+    if (!this.buf) throw new Error("__ksStreamChunk called before __ksStreamStart");
+    let s = this.carry + (/[\s]/.test(slice) ? slice.replace(/\s+/g, "") : slice);
+    const pad = s.indexOf("=");
+    const usable = pad >= 0 ? s.length : s.length - (s.length % 4);
+    this.carry = s.slice(usable);
+    s = s.slice(0, usable);
+    if (s.length === 0) return this.length;
+    const bin = atob(s);
+    this.ensure(this.length + bin.length);
+    const buf = this.buf!;
+    let o = this.length;
+    for (let i = 0; i < bin.length; i++) buf[o++] = bin.charCodeAt(i);
+    this.length = o;
+    if (pad >= 0) this.carry = ""; // padding ends this slice's base64 run
+    return this.length;
+  }
+
+  /** Returns the assembled bytes (zero-copy when the declared size was exact) and resets. */
+  finish(): Uint8Array {
+    if (!this.buf) throw new Error("__ksStreamFinish called before __ksStreamStart");
+    if (this.carry.length > 0) throw new Error(`base64 stream ended with ${this.carry.length} dangling chars`);
+    const out = this.length === this.buf.byteLength ? this.buf : this.buf.subarray(0, this.length);
+    this.reset();
+    return out;
+  }
+
+  reset(): void {
+    this.buf = null;
+    this.length = 0;
+    this.carry = "";
+  }
+
+  private ensure(size: number): void {
+    const buf = this.buf!;
+    if (size <= buf.byteLength) return;
+    const grown = new Uint8Array(Math.max(size, buf.byteLength * 2));
+    grown.set(buf.subarray(0, this.length));
+    this.buf = grown;
+  }
+}
+
+export function startEmbed(root: HTMLElement): void {
+  document.documentElement.classList.add("ks-embed");
+  root.innerHTML = "";
+  const stage = document.createElement("div");
+  stage.className = "ks-embed-stage";
+  const loader = document.createElement("div");
+  loader.className = "ks-embed-loader";
+  loader.innerHTML = '<div class="ks-embed-loader__bar"></div>';
+  root.append(stage, loader);
+  const bar = loader.firstElementChild as HTMLDivElement;
+
+  let spaceId = "";
+  const engine = new ViewerEngine(stage, {
+    onLoadStart: () => {
+      loader.classList.add("is-active");
+      loader.classList.remove("is-indeterminate");
+      bar.style.transform = "scaleX(0.04)";
+    },
+    onLoadProgress: (f) => {
+      // Unknown total (no Content-Length / chunked stream): sweep instead of a frozen bar.
+      loader.classList.toggle("is-indeterminate", f === null);
+      if (f !== null) bar.style.transform = `scaleX(${Math.max(0.04, f * 0.9)})`;
+    },
+    onLoaded: () => {
+      loader.classList.remove("is-indeterminate");
+      bar.style.transform = "scaleX(1)";
+      window.setTimeout(() => loader.classList.remove("is-active"), 350);
+    },
+    onPinPlaced: (position, screenPoint) => bridge.post("PIN_PLACED", { spaceId, position, screenPoint }),
+    onPinSelected: (pin) => bridge.post("PIN_SELECTED", { spaceId, pinId: pin.id, pin }),
+    onError: (code, message, recoverable) => {
+      if (code === "ERR_LOAD_FAILED") loader.classList.remove("is-active", "is-indeterminate");
+      bridge.post("ERROR", { code, message, recoverable });
+    },
+  });
+
+  const handle = (msg: HostToViewerMessage): void => {
+    switch (msg.type) {
+      case "LOAD_SPACE":
+        spaceId = msg.payload.spaceId;
+        void engine.loadSpace(msg.payload);
+        break;
+      case "TOGGLE_AUDIO":
+        void engine.toggleAudio(msg.payload.muted, msg.payload.volume);
+        break;
+      case "SET_MODE":
+        engine.setMode(msg.payload.mode, msg.payload.resetCamera === true);
+        break;
+      case "CAMERA_SAVE_DEFAULT": {
+        const camera = engine.getCameraPose();
+        engine.setInitialCamera(camera);
+        const payload = msg.payload.requestId !== undefined
+          ? { spaceId, camera, requestId: msg.payload.requestId }
+          : { spaceId, camera };
+        bridge.post("CAMERA_SAVE_DEFAULT", payload);
+        break;
+      }
+    }
+  };
+
+  const bridge = new HostBridge(handle, (reason) =>
+    bridge.post("ERROR", { code: "ERR_INVALID_MESSAGE", message: reason, recoverable: true }),
+  );
+
+  window.KeepSpaceViewer = {
+    version: VIEWER_VERSION,
+    receive: (raw) => window.dispatchEvent(new MessageEvent("message", { data: raw })),
+  };
+
+  // ---- chunked binary receiver (in addition to the standard LOAD_SPACE path) ----
+  const stream = new ChunkedReceiver();
+  const streamError = (message: string): false => {
+    stream.reset();
+    bridge.post("ERROR", { code: "ERR_INVALID_MESSAGE", message, recoverable: true });
+    return false;
+  };
+  window.__ksStreamStart = (totalBytes) => {
+    stream.start(totalBytes);
+    return true;
+  };
+  window.__ksStreamChunk = (slice) => {
+    try {
+      return stream.push(String(slice));
+    } catch (err) {
+      streamError(`__ksStreamChunk: ${err instanceof Error ? err.message : String(err)}`);
+      return -1;
+    }
+  };
+  window.__ksStreamAbort = () => stream.reset();
+  window.__ksStreamFinish = (loadSpaceMsg) => {
+    if (!stream.active) return streamError("__ksStreamFinish called before __ksStreamStart");
+    let raw: unknown = loadSpaceMsg;
+    if (typeof raw === "string") {
+      try {
+        raw = JSON.parse(raw);
+      } catch {
+        return streamError("__ksStreamFinish: loadSpaceMsg is not valid JSON");
+      }
+    }
+    // Accept a full bridge message or a bare LoadSpacePayload.
+    const obj = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    const envelope = "payload" in obj && "type" in obj ? obj : { protocol: BRIDGE_PROTOCOL, type: "LOAD_SPACE", payload: obj, timestamp: Date.now() };
+    const payload = { ...((envelope.payload ?? {}) as Record<string, unknown>) };
+    delete payload.splatBase64;
+    if (typeof payload.splatUrl !== "string" || payload.splatUrl.length === 0) {
+      payload.splatUrl = `stream://${typeof payload.spaceId === "string" ? payload.spaceId : "space"}`;
+    }
+    const parsed = parseHostMessage({ ...envelope, payload });
+    if (!parsed.ok) return streamError(`__ksStreamFinish: ${parsed.reason}`);
+    if (parsed.message.type !== "LOAD_SPACE") return streamError("__ksStreamFinish expects a LOAD_SPACE message");
+    let bytes: Uint8Array;
+    try {
+      bytes = stream.finish();
+    } catch (err) {
+      return streamError(`__ksStreamFinish: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (bytes.byteLength === 0) return streamError("__ksStreamFinish: no bytes received");
+    spaceId = parsed.message.payload.spaceId;
+    void engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes });
+    return true;
+  };
+
+  bridge.post("READY", { version: VIEWER_VERSION, embed: true, webgl2: engine.webgl2, formats: SUPPORTED_FORMATS });
+
+  // Standalone QA: `embed.html?splat=<url>` or `index.html?embed=1&demo=1` when no host is attached.
+  void standaloneBoot(engine);
+}
+
+async function standaloneBoot(engine: ViewerEngine): Promise<void> {
+  const params = new URLSearchParams(window.location.search);
+  const splat = params.get("splat");
+  const demo = params.has("demo");
+  if (!splat && !demo) return;
+  const payload: LoadSpacePayload = {
+    spaceId: "standalone",
+    splatUrl: splat ?? "./demo/scene.ply",
+    initialCamera: { position: [0, 0, 0], target: [0, 0, 0], up: [0, 1, 0], fov: 50 },
+    pins: [],
+  };
+  if (demo) {
+    try {
+      const m = (await (await fetch("./demo/manifest.json")).json()) as {
+        id: string;
+        initial_camera: LoadSpacePayload["initialCamera"];
+        pins: LoadSpacePayload["pins"];
+      };
+      payload.spaceId = m.id;
+      payload.initialCamera = m.initial_camera;
+      payload.pins = m.pins;
+    } catch {
+      /* fall back to auto-framed camera */
+    }
+  }
+  const mode = params.get("mode");
+  await engine.loadSpace(payload);
+  if (mode === "pin" || mode === "clean" || mode === "orbit") engine.setMode(mode);
+}

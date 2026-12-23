@@ -1,0 +1,140 @@
+"""Application configuration powered by pydantic-settings."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+WORKER_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = WORKER_ROOT.parent.parent
+
+EngineName = Literal["mock", "brush"]
+PresetName = Literal["fast", "balanced", "high", "custom"]
+
+
+def _resolve_worker_path(raw: str | Path) -> Path:
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    return (WORKER_ROOT / path).resolve()
+
+
+class Settings(BaseSettings):
+    """Runtime settings read from repo-root .env, apps/worker/.env, and env vars."""
+
+    model_config = SettingsConfigDict(
+        env_file=(str(REPO_ROOT / ".env"), str(WORKER_ROOT / ".env")),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Storage & static directories
+    vault_dir: Path = Field(default=Path("../../vault"))
+    data_dir: Path = Field(default=Path("./data"))
+    samples_dir: Path = Field(default=Path("../../samples"))
+    viewer_dist_dir: Path = Field(default=Path("../../packages/viewer/dist"))
+
+    # Network & server
+    host: str = Field(default="0.0.0.0")
+    port: int = Field(default=8787, ge=1, le=65535)
+    node_name: str | None = Field(default=None)
+
+    # Security & pairing
+    require_auth: bool = Field(default=True)
+    pairing_token: str | None = Field(default=None)
+
+    # Demo seeding
+    seed_demo_scene: bool = Field(default=True)
+
+    # Reconstruction engine & external binaries
+    reconstruction_engine: EngineName = Field(default="mock")
+    ffmpeg_path: str = Field(default="ffmpeg")
+    colmap_path: str = Field(default="colmap")
+    brush_path: str = Field(default="brush")
+
+    # Intel iGPU-friendly balanced defaults (PRD Section 3.3 & 5.4)
+    default_preset: PresetName = Field(default="balanced")
+    target_frames: int = Field(default=80, ge=30, le=200)
+    max_image_edge: int = Field(default=1280, ge=320, le=4096)
+    max_splats: int = Field(default=500_000, ge=100_000, le=1_500_000)
+    brush_iterations: int = Field(default=10_000, ge=1_000, le=50_000)
+    colmap_max_threads: int = Field(default=4, ge=1, le=64)
+
+    # Quality gate thresholds
+    min_sharp_frames: int = Field(default=20, ge=1, le=200)
+    blur_variance_threshold: float = Field(default=45.0, ge=0.0)
+    sfm_min_registration_ratio: float = Field(default=0.60, ge=0.0, le=1.0)
+
+    # Execution & mock timing
+    mock_stage_delay_sec: float = Field(default=0.08, ge=0.0, le=10.0)
+    upload_ttl_hours: int = Field(default=24, ge=1, le=168)
+    print_qr_on_startup: bool = Field(default=True)
+
+    @property
+    def resolved_vault_dir(self) -> Path:
+        return _resolve_worker_path(self.vault_dir)
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        return _resolve_worker_path(self.data_dir)
+
+    @property
+    def resolved_samples_dir(self) -> Path:
+        return _resolve_worker_path(self.samples_dir)
+
+    @property
+    def resolved_viewer_dist_dir(self) -> Path:
+        return _resolve_worker_path(self.viewer_dist_dir)
+
+    @property
+    def db_path(self) -> Path:
+        return self.resolved_data_dir / "keepspace.db"
+
+    def resolve_preset_params(
+        self,
+        preset: str | None = None,
+        *,
+        target_frames: int | None = None,
+        max_splats: int | None = None,
+        iterations: int | None = None,
+    ) -> dict[str, int]:
+        """Resolve concrete reconstruction hyperparameters for a preset."""
+        chosen = (preset or self.default_preset).lower()
+        presets: dict[str, dict[str, int]] = {
+            "fast": {
+                "target_frames": 50,
+                "max_image_edge": 960,
+                "max_splats": 250_000,
+                "iterations": 6_000,
+            },
+            "balanced": {
+                "target_frames": self.target_frames,
+                "max_image_edge": self.max_image_edge,
+                "max_splats": self.max_splats,
+                "iterations": self.brush_iterations,
+            },
+            "high": {
+                "target_frames": 150,
+                "max_image_edge": 1600,
+                "max_splats": 1_000_000,
+                "iterations": 15_000,
+            },
+            "custom": {
+                "target_frames": self.target_frames,
+                "max_image_edge": self.max_image_edge,
+                "max_splats": self.max_splats,
+                "iterations": self.brush_iterations,
+            },
+        }
+        params = dict(presets.get(chosen, presets["balanced"]))
+        if target_frames is not None:
+            params["target_frames"] = max(30, min(200, target_frames))
+        if max_splats is not None:
+            params["max_splats"] = max(100_000, min(1_500_000, max_splats))
+        if iterations is not None:
+            params["iterations"] = max(1_000, min(50_000, iterations))
+        return params

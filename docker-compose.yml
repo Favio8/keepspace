@@ -1,0 +1,36 @@
+services:
+  keepspace-worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    container_name: keepspace-worker
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      # Docker image ships Python + FFmpeg (MockEngine ready out of the box).
+      # Avoid inheriting host Windows paths (e.g. C:\...\COLMAP.bat) from root .env.
+      RECONSTRUCTION_ENGINE: "${DOCKER_RECONSTRUCTION_ENGINE:-mock}"
+      REQUIRE_AUTH: "${REQUIRE_AUTH:-true}"
+      PAIRING_TOKEN: "${PAIRING_TOKEN:-}"
+      SEED_DEMO_SCENE: "${SEED_DEMO_SCENE:-true}"
+      DEFAULT_PRESET: "${DEFAULT_PRESET:-balanced}"
+      TARGET_FRAMES: "${TARGET_FRAMES:-80}"
+      MAX_IMAGE_EDGE: "${MAX_IMAGE_EDGE:-1280}"
+      MAX_SPLATS: "${MAX_SPLATS:-500000}"
+      BRUSH_ITERATIONS: "${BRUSH_ITERATIONS:-10000}"
+      COLMAP_MAX_THREADS: "${COLMAP_MAX_THREADS:-4}"
+      FFMPEG_PATH: "ffmpeg"
+      COLMAP_PATH: "colmap"
+      BRUSH_PATH: "brush"
+    volumes:
+      - ./vault:/repo/vault
+      - ./apps/worker/data:/repo/data
+      - ./samples:/repo/samples:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

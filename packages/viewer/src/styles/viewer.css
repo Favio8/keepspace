@@ -1,0 +1,205 @@
+/* 3D viewport, Memory Pin markers and tap ripples (shared by console and embed). */
+.ks-viewport {
+  position: relative;
+  /* Own stacking context: per-pin z-index (up to 9999, nearer pins on top) can never
+     escape the viewport and paint over HUD, sheets, drawers, modals or toasts. */
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--bg-viewport, #0b0b0c);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ks-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  outline: none;
+}
+
+.ks-canvas:active {
+  cursor: grabbing;
+}
+
+.ks-viewport[data-mode="pin"] .ks-canvas {
+  cursor: crosshair;
+}
+
+.ks-pin-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 260ms ease;
+}
+
+.ks-pin-layer.is-hidden {
+  opacity: 0;
+}
+
+.ks-pin-layer.is-hidden .ks-pin {
+  pointer-events: none !important;
+}
+
+/* Frosted amber-gold memory pin */
+.ks-pin {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+.ks-pin__dot {
+  position: absolute;
+  left: -9px;
+  top: -9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 236, 200, 0.95), rgba(217, 119, 6, 0.92) 55%, rgba(180, 83, 9, 0.9));
+  border: 1.5px solid rgba(255, 248, 235, 0.85);
+  box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.22), 0 0 18px 4px rgba(217, 119, 6, 0.55), 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: transform 220ms var(--ease, ease);
+}
+
+.ks-pin__halo {
+  position: absolute;
+  left: -18px;
+  top: -18px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  animation: ks-pin-breathe 2.8s ease-in-out infinite;
+}
+
+.ks-pin__label {
+  position: absolute;
+  left: 16px;
+  top: -13px;
+  max-width: 180px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(22, 21, 20, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #fdf6ea;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transform: translateX(-4px);
+  transition: opacity 180ms ease, transform 180ms ease;
+  pointer-events: none;
+}
+
+.ks-pin__label:empty {
+  display: none;
+}
+
+/* Pins near the right edge open their label towards the left (set by PinOverlay.update). */
+.ks-pin.is-flip .ks-pin__label {
+  right: 16px;
+  left: auto;
+  transform: translateX(4px);
+}
+
+.ks-pin:hover .ks-pin__dot,
+.ks-pin.is-selected .ks-pin__dot {
+  transform: scale(1.22);
+}
+
+.ks-pin:hover .ks-pin__label,
+.ks-pin.is-selected .ks-pin__label,
+.ks-pin:focus-visible .ks-pin__label,
+.ks-pin.is-flip:hover .ks-pin__label,
+.ks-pin.is-flip.is-selected .ks-pin__label,
+.ks-pin.is-flip:focus-visible .ks-pin__label {
+  opacity: 1;
+  transform: none;
+}
+
+.ks-pin.is-draft {
+  pointer-events: none !important;
+}
+
+.ks-pin.is-draft .ks-pin__dot {
+  background: rgba(255, 244, 222, 0.9);
+  border-color: #d97706;
+  animation: ks-pin-drop 420ms var(--ease, ease);
+}
+
+.ks-pin.is-draft .ks-pin__halo {
+  border-style: dashed;
+  border-color: rgba(255, 244, 222, 0.8);
+}
+
+@keyframes ks-pin-breathe {
+  0%, 100% { transform: scale(0.8); opacity: 0.85; }
+  50% { transform: scale(1.18); opacity: 0.2; }
+}
+
+@keyframes ks-pin-drop {
+  from { transform: translateY(-14px) scale(0.6); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+/* Tap ripple (pin placement feedback) */
+.ks-ripple {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.ks-ripple::before,
+.ks-ripple::after {
+  content: "";
+  position: absolute;
+  left: -28px;
+  top: -28px;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 2px solid rgba(251, 191, 36, 0.9);
+  animation: ks-ripple 800ms var(--ease, ease) forwards;
+}
+
+.ks-ripple::after {
+  animation-delay: 120ms;
+  border-width: 1px;
+}
+
+.ks-ripple--miss::before,
+.ks-ripple--miss::after {
+  border-color: rgba(214, 211, 209, 0.65);
+}
+
+@keyframes ks-ripple {
+  from { transform: scale(0.2); opacity: 1; }
+  to { transform: scale(1.6); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ks-pin__halo,
+  .ks-pin.is-draft .ks-pin__dot { animation: none; }
+  .ks-pin,
+  .ks-pin__dot,
+  .ks-pin__label,
+  .ks-pin-layer { transition: none; }
+  .ks-ripple::before,
+  .ks-ripple::after { animation-duration: 1ms; }
+}

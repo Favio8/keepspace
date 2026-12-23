@@ -1,0 +1,306 @@
+"""Strict Pydantic v2 schemas matching docs/CONTRACTS.md v1.0 1:1."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+# ---------------------------------------------------------------------------
+# Standard Error Envelope
+# ---------------------------------------------------------------------------
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorBody
+
+
+# ---------------------------------------------------------------------------
+# Vault Manifest Models (CONTRACTS.md Section 1.2)
+# ---------------------------------------------------------------------------
+
+Vec3 = tuple[float, float, float]
+
+
+class SpaceLocation(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    name: str | None = Field(default=None, max_length=120)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+
+
+class SpaceAssets(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    splat: str = Field(..., min_length=1)
+    ambient_audio: str | None = None
+    cover: str | None = None
+    raw_video: str | None = None
+
+
+class ReconstructionMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    engine: Literal["mock", "brush", "gsplat"]
+    preset: Literal["fast", "balanced", "high", "custom"]
+    frames_used: int = Field(..., ge=0)
+    splat_count: int = Field(..., ge=0)
+    psnr: float | None = None
+    duration_sec: float = Field(..., ge=0.0)
+    created_at: str
+
+
+class CameraPose(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    position: list[float] = Field(..., min_length=3, max_length=3)
+    target: list[float] = Field(..., min_length=3, max_length=3)
+    up: list[float] = Field(..., min_length=3, max_length=3)
+    fov: float = Field(..., ge=20.0, le=120.0)
+
+
+class MemoryPin(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    id: str = Field(..., min_length=1, max_length=64)
+    position: list[float] = Field(..., min_length=3, max_length=3)
+    title: str = Field(..., min_length=1, max_length=100)
+    note: str = Field(default="", max_length=2000)
+    photos: list[str] = Field(default_factory=list, max_length=5)
+    created_at: str
+
+
+class SpaceManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal["1.0"] = "1.0"
+    id: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    title: str = Field(..., min_length=1, max_length=60)
+    captured_at: str
+    location: SpaceLocation | None = None
+    assets: SpaceAssets
+    reconstruction: ReconstructionMeta
+    initial_camera: CameraPose
+    pins: list[MemoryPin] = Field(default_factory=list, max_length=100)
+
+
+# ---------------------------------------------------------------------------
+# Health & Pairing Models (CONTRACTS.md Section 2.2)
+# ---------------------------------------------------------------------------
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    version: str
+    engine: str
+    mock_mode: bool
+
+
+class PairingInfoResponse(BaseModel):
+    node_name: str
+    lan_ip: str
+    port: int
+    base_url: str
+    token: str
+    qr_payload: str
+    engine: str
+    mock_mode: bool
+    available_engines: list[str]
+    gpu_info: str
+    cpu_percent: float
+    memory_percent: float
+    disk_free_bytes: int
+    disk_total_bytes: int
+    vault_path: str
+    version: str
+
+
+# ---------------------------------------------------------------------------
+# Chunked Upload Models (CONTRACTS.md Section 2.3)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CHUNK_SIZE = 5_242_880
+MIN_CHUNK_SIZE = 1_024
+MAX_CHUNK_SIZE = 20_971_520
+MAX_UPLOAD_TOTAL_SIZE = 2_147_483_648
+SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+
+
+class UploadInitRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    total_size: int = Field(..., ge=1, le=MAX_UPLOAD_TOTAL_SIZE)
+    chunk_size: int = Field(default=DEFAULT_CHUNK_SIZE, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE)
+    sha256: str | None = Field(default=None, max_length=128)
+    title: SpaceTitle | None = None
+    captured_at: str | None = None
+    location: SpaceLocation | None = None
+    extract_audio: bool = True
+    preset: Literal["fast", "balanced", "high", "custom"] = "balanced"
+    engine: Literal["mock", "brush"] | None = None
+    # Checked explicitly in service so > 180 raises 400 ERR_VIDEO_TOO_LONG per CONTRACTS.md
+    duration_sec: float | None = Field(default=None, ge=0.0)
+
+
+class UploadInitResponse(BaseModel):
+    upload_id: str
+    chunk_size: int
+    total_chunks: int
+    received_chunks: list[int]
+    expires_at: str
+    warnings: list[str]
+
+
+class UploadStatusResponse(BaseModel):
+    upload_id: str
+    status: Literal["uploading", "completed", "expired"]
+    filename: str
+    total_size: int
+    chunk_size: int
+    total_chunks: int
+    received_chunks: list[int]
+    received_bytes: int
+
+
+class ChunkUploadResponse(BaseModel):
+    upload_id: str
+    index: int
+    size: int
+    received_chunks: list[int]
+    total_chunks: int
+
+
+class UploadCompleteRequest(BaseModel):
+    sha256: str | None = None
+
+
+class UploadCompleteResponse(BaseModel):
+    upload_id: str
+    job_id: str
+    space_id: str
+    status: str
+    sha256: str
+
+
+# ---------------------------------------------------------------------------
+# Jobs Models (CONTRACTS.md Section 2.4)
+# ---------------------------------------------------------------------------
+
+JobState = Literal[
+    "QUEUED",
+    "EXTRACTING",
+    "SFM",
+    "TRAINING",
+    "EXPORTING",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+]
+
+
+class JobStatus(BaseModel):
+    job_id: str
+    space_id: str
+    title: str
+    engine: str
+    preset: str
+    status: JobState
+    stage_label: str
+    progress: float
+    stage_progress: float
+    eta_sec: int | None
+    error_code: str | None
+    error_message: str | None
+    log_tail: list[str]
+    created_at: str
+    updated_at: str
+
+
+class JobListResponse(BaseModel):
+    jobs: list[JobStatus]
+
+
+class JobCancelResponse(BaseModel):
+    job_id: str
+    status: Literal["CANCELLED"] = "CANCELLED"
+    message: str = "Job cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Spaces, Pins, Attachments & Reconstruct Models (CONTRACTS.md Section 2.5)
+# ---------------------------------------------------------------------------
+
+
+class SpaceSummary(BaseModel):
+    id: str
+    title: str
+    captured_at: str
+    location: SpaceLocation | None
+    cover_url: str | None
+    splat_url: str
+    ambient_audio_url: str | None
+    pin_count: int
+    has_raw_video: bool
+    reconstruction: ReconstructionMeta
+
+
+class SpaceListResponse(BaseModel):
+    spaces: list[SpaceSummary]
+    total: int
+
+
+class SpaceUrls(BaseModel):
+    splat: str
+    ambient_audio: str | None
+    cover: str | None
+    raw_video: str | None
+
+
+class SpaceDetail(SpaceManifest):
+    model_config = ConfigDict(extra="ignore")
+
+    has_raw_video: bool
+    urls: SpaceUrls
+
+
+class SpaceUpdateRequest(BaseModel):
+    title: SpaceTitle | None = None
+    location: SpaceLocation | None = None
+    initial_camera: CameraPose | None = None
+
+
+class SpaceDeleteResponse(BaseModel):
+    deleted: Literal[True] = True
+    space_id: str
+
+
+class PinsUpdateRequest(BaseModel):
+    # Length > 100 validated in route handler to emit 400 ERR_PIN_LIMIT_EXCEEDED
+    pins: list[MemoryPin]
+
+
+class AttachmentUploadResponse(BaseModel):
+    path: str
+    url: str
+    size: int
+    content_type: str
+
+
+class ReconstructRequest(BaseModel):
+    engine: Literal["mock", "brush"] | None = None
+    preset: Literal["fast", "balanced", "high", "custom"] | None = None
+    target_frames: int | None = Field(default=None, ge=30, le=200)
+    max_splats: int | None = Field(default=None, ge=100_000, le=1_500_000)
+    iterations: int | None = Field(default=None, ge=1_000, le=50_000)
+
+
+class ReconstructResponse(BaseModel):
+    job_id: str
+    space_id: str
+    status: str

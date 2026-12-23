@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+dist/
+web-build/
+*.log
+
+# Native projects are generated from app.json by `npx expo prebuild` (Continuous Native Generation).
+/android
+/ios

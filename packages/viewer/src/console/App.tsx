@@ -1,0 +1,372 @@
+/**
+ * Desktop Web Console root: left sidebar + right 3D workspace (PRD §4.1 B).
+ * Below 1180 px the sidebar auto-collapses to its rail; a window-wide drop veil accepts
+ * videos anywhere while the node is online; `?space=` mirrors the selection.
+ * 桌面 Web 控制台：左侧栏 + 右侧 3D 工作区。
+ */
+import type { JSX } from "preact";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import type { CameraPose, MemoryPin } from "../bridge/protocol";
+import { ApiError } from "../api/client";
+import type { JobStatus, ReconstructRequest, SpaceDetail } from "../api/types";
+import type { UploadMeta } from "../api/uploader";
+import type { SpaceEdit } from "./components/Hud";
+import { Icon } from "./components/Icon";
+import { OfflinePanel } from "./components/OfflinePanel";
+import { PairingModal } from "./components/PairingModal";
+import { Sidebar } from "./components/Sidebar";
+import { Workspace } from "./components/Workspace";
+import { loadDemoSpace, summaryFromDetail } from "./demo";
+import { toast } from "./toast";
+import { useUploads } from "./useUploads";
+import { useWorker, type WorkerHook } from "./useWorker";
+
+const SIDEBAR_KEY = "keepspace.sidebarCollapsed";
+/** Narrow desktop / split-screen: the sidebar folds to its 60 px rail automatically. */
+const NARROW_QUERY = "(max-width: 1179.98px)";
+const matches = (q: string): boolean => typeof matchMedia === "function" && matchMedia(q).matches;
+const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+const errText = (err: unknown): string => (err instanceof ApiError ? `${err.code} · ${err.message}` : err instanceof Error ? err.message : String(err));
+
+export function App(): JSX.Element {
+  const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(location.search).get("space"));
+  const [detail, setDetail] = useState<SpaceDetail | null>(null);
+  const [demo, setDemo] = useState<SpaceDetail | null>(null);
+  const [pairingOpen, setPairingOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === "1");
+  const [narrow, setNarrow] = useState(() => matches(NARROW_QUERY));
+  /** User expanded the sidebar while the window is narrow (not persisted). */
+  const [narrowOpen, setNarrowOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [incoming, setIncoming] = useState<{ file: File; seq: number } | null>(null);
+  /** Auto-select the newest space once per session; never retry ids that failed to open. */
+  const autoSelectedRef = useRef(false);
+  const failedIds = useRef(new Set<string>());
+
+  const onJobFinished = useCallback((job: JobStatus) => {
+    if (job.status === "COMPLETED") toast(`「${job.title}」重建完成`, "success", 4500);
+    else if (job.status === "FAILED") toast(`「${job.title}」重建失败：${job.error_message ?? job.error_code ?? ""}`, "error", 6000);
+    const w = workerRef.current;
+    if (!w) return;
+    void w.refreshSpaces();
+    if (job.status === "COMPLETED" && job.space_id === selectedRef.current) {
+      w.api.getSpace(job.space_id).then(setDetail, () => undefined);
+    }
+  }, []);
+  const worker = useWorker(onJobFinished);
+  const workerRef = useRef<WorkerHook | null>(null);
+  workerRef.current = worker;
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
+  const { api, conn } = worker;
+  const online = conn === "online";
+  const uploads = useUploads(api);
+  const demoActive = !online && demo !== null;
+
+  // Leave demo once a real Worker shows up.
+  useEffect(() => {
+    if (online && demo) {
+      setDemo(null);
+      setSelectedId(null);
+    }
+  }, [online, demo]);
+
+  // Auto-select the newest space when nothing is selected — once, skipping ids that failed
+  // (a broken manifest used to bounce null → spaces[0] → error → null … forever).
+  useEffect(() => {
+    if (!online || selectedId || autoSelectedRef.current) return;
+    const first = worker.spaces.find((s) => !failedIds.current.has(s.id));
+    if (!first) return;
+    autoSelectedRef.current = true;
+    setSelectedId(first.id);
+  }, [online, selectedId, worker.spaces]);
+
+  // Fetch the full manifest for the selected space.
+  useEffect(() => {
+    if (!online || !selectedId) return;
+    let alive = true;
+    api.getSpace(selectedId).then(
+      (d) => {
+        if (!alive) return;
+        failedIds.current.delete(d.id);
+        setDetail(d);
+      },
+      (err) => {
+        if (!alive) return;
+        failedIds.current.add(selectedId);
+        toast(`无法打开空间：${errText(err)}`, "error");
+        setSelectedId(null);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [api, online, selectedId]);
+
+  // Mirror the selection in `?space=` (shareable / reload-safe) without adding history entries.
+  useEffect(() => {
+    if (!online) return;
+    const url = new URL(window.location.href);
+    if (selectedId) url.searchParams.set("space", selectedId);
+    else url.searchParams.delete("space");
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+  }, [online, selectedId]);
+
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const mq = matchMedia(NARROW_QUERY);
+    const onChange = (): void => {
+      setNarrow(mq.matches);
+      setNarrowOpen(false);
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Window-wide video drop. Always swallow file drops (the browser would otherwise navigate
+  // away to the video); show the veil and accept only while the node is online.
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+  useEffect(() => {
+    let depth = 0;
+    const onEnter = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      if (onlineRef.current) setDragging(true);
+    };
+    const onOver = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = onlineRef.current ? "copy" : "none";
+    };
+    const onLeave = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const onDrop = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      const handled = e.defaultPrevented; // the sidebar drop zone took it already
+      e.preventDefault();
+      depth = 0;
+      setDragging(false);
+      if (handled) return;
+      const file = e.dataTransfer?.files[0];
+      if (!file) return;
+      if (!onlineRef.current) {
+        toast("节点离线，暂时无法上传视频", "warn");
+        return;
+      }
+      setIncoming((cur) => ({ file, seq: (cur?.seq ?? 0) + 1 }));
+    };
+    window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, []);
+
+  const enterDemo = async (): Promise<void> => {
+    try {
+      const d = await loadDemoSpace();
+      setDemo(d);
+      setSelectedId(d.id);
+      toast("演示模式：修改只保存在当前页面中", "info", 4200);
+    } catch (err) {
+      toast(`无法加载演示空间：${errText(err)}`, "error");
+    }
+  };
+
+  const space = demoActive ? demo : online && detail?.id === selectedId ? detail : null;
+  // Selected but its manifest is still being fetched: show a loading veil, not the empty stage.
+  const loadingSpaceId = !space && online && selectedId ? selectedId : null;
+  const spaces = demoActive && demo ? [summaryFromDetail(demo)] : online ? worker.spaces : [];
+
+  const splatUrl = ((): string | null => {
+    if (!space) return null;
+    const url = demoActive ? space.urls.splat : api.url(space.urls.splat);
+    if (!url) return null;
+    // Cache-bust after re-reconstruction (same path, new content).
+    const v = encodeURIComponent(space.reconstruction.created_at);
+    return `${url}${url.includes("?") ? "&" : "?"}v=${v}`;
+  })();
+  const audioUrl = space ? (demoActive ? space.urls.ambient_audio : api.url(space.urls.ambient_audio)) : null;
+
+  const photoUrl = useCallback(
+    (path: string) => (space ? (demoActive ? new URL(path, new URL("./demo/", location.href)).href : api.vaultFile(space.id, path)) : path),
+    [api, demoActive, space],
+  );
+
+  const updateSpace = (next: SpaceDetail): void => {
+    if (demoActive) setDemo(next);
+    else setDetail(next);
+  };
+
+  const savePins = async (pins: MemoryPin[]): Promise<void> => {
+    if (!space) return;
+    if (demoActive) return updateSpace({ ...space, pins });
+    try {
+      updateSpace(await api.savePins(space.id, pins));
+      void worker.refreshSpaces();
+    } catch (err) {
+      throw new Error(err instanceof ApiError && err.code === "ERR_PIN_LIMIT_EXCEEDED" ? "已达到单空间 100 个锚点上限" : errText(err));
+    }
+  };
+
+  const uploadPhoto = async (file: File): Promise<string> => {
+    if (!space || demoActive) throw new Error("演示模式下无法上传照片");
+    return (await api.uploadAttachment(space.id, file)).path;
+  };
+
+  const setDefaultView = async (camera: CameraPose): Promise<void> => {
+    if (!space) return;
+    if (demoActive) return updateSpace({ ...space, initial_camera: camera });
+    updateSpace(await api.patchSpace(space.id, { initial_camera: camera }));
+  };
+
+  const renameSpace = async ({ title, locationName }: SpaceEdit): Promise<void> => {
+    if (!space || demoActive) throw new Error("read-only");
+    const loc = locationName
+      ? { name: locationName, lat: space.location?.lat ?? null, lng: space.location?.lng ?? null }
+      : null;
+    try {
+      updateSpace(await api.patchSpace(space.id, { title, location: loc }));
+      void worker.refreshSpaces();
+      toast("空间信息已更新", "success");
+    } catch (err) {
+      toast(`保存失败：${errText(err)}`, "error", 5000);
+      throw err;
+    }
+  };
+
+  const deleteSpace = async (): Promise<void> => {
+    if (!space || demoActive) return;
+    const { id, title } = space;
+    try {
+      await api.deleteSpace(id);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "ERR_SPACE_BUSY") {
+        toast(`「${title}」还有正在进行的重建任务，完成或取消后才能删除`, "warn", 5500);
+      } else {
+        toast(`删除失败：${errText(err)}`, "error", 5000);
+      }
+      return;
+    }
+    toast(`已永久删除「${title}」`, "info", 4000);
+    const next = worker.spaces.find((s) => s.id !== id && !failedIds.current.has(s.id));
+    setDetail(null);
+    setSelectedId(next?.id ?? null);
+    void worker.refreshSpaces();
+  };
+
+  const reconstruct = async (req: ReconstructRequest): Promise<void> => {
+    if (!space) return;
+    try {
+      await api.reconstruct(space.id, req);
+      toast("已加入重建队列，完成后自动替换模型", "success");
+      void worker.refreshJobs();
+    } catch (err) {
+      toast(`重算失败：${errText(err)}`, "error", 5000);
+    }
+  };
+
+  const startUpload = async (file: File, meta: UploadMeta): Promise<void> => {
+    const res = await uploads.start(file, meta);
+    if (res === "failed") toast("上传未完成，可重新拖入同一文件断点续传", "warn", 5000);
+    else if (res !== "cancelled" && res !== "duplicate") {
+      toast("上传完成，已开始重建", "success");
+      void worker.refreshJobs();
+    }
+  };
+
+  const cancelJob = async (id: string): Promise<void> => {
+    try {
+      await api.cancelJob(id);
+      toast("任务已终止", "info");
+      await worker.refreshJobs();
+    } catch (err) {
+      toast(`取消失败：${errText(err)}`, "error");
+    }
+  };
+
+  const sidebarCollapsed = narrow ? !narrowOpen : collapsed;
+
+  const overlay = !online && !demoActive ? (
+    <OfflinePanel
+      conn={conn}
+      error={worker.connError}
+      baseUrl={api.baseUrl}
+      onRetry={() => void worker.connect()}
+      onDemo={() => void enterDemo()}
+      onToken={(t) => void worker.submitToken(t)}
+      onChangeBase={(url) => void worker.changeBase(url)}
+    />
+  ) : null;
+
+  return (
+    <div class={`ks-console${sidebarCollapsed ? " is-collapsed" : ""}`}>
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggle={() => {
+          if (narrow) return setNarrowOpen(!narrowOpen);
+          localStorage.setItem(SIDEBAR_KEY, collapsed ? "0" : "1");
+          setCollapsed(!collapsed);
+        }}
+        conn={conn}
+        demo={demoActive}
+        mockMode={worker.pairing?.mock_mode ?? worker.health?.mock_mode ?? false}
+        pairing={online ? worker.pairing : null}
+        spaces={spaces}
+        spacesLoaded={demoActive || worker.spacesLoaded || !online}
+        selectedId={selectedId}
+        jobs={online ? worker.jobs : []}
+        uploads={uploads.items}
+        resolveUrl={(path) => (demoActive ? path : api.url(path))}
+        onSelect={(id) => setSelectedId(id)}
+        onOpenPairing={() => setPairingOpen(true)}
+        onUpload={(f, m) => void startUpload(f, m)}
+        onCancelJob={cancelJob}
+        onCancelUpload={uploads.cancel}
+        onDismissUpload={uploads.dismiss}
+        incoming={incoming}
+        onIncomingConsumed={() => setIncoming(null)}
+        onPickVideo={(file) => setIncoming((cur) => ({ file, seq: (cur?.seq ?? 0) + 1 }))}
+      />
+      <Workspace
+        space={space}
+        loadingSpaceId={loadingSpaceId}
+        splatUrl={splatUrl}
+        audioUrl={audioUrl}
+        canWrite={online}
+        canReconstruct={online}
+        demo={demoActive}
+        engines={worker.pairing?.available_engines ?? []}
+        defaultEngine={worker.pairing?.engine ?? null}
+        overlay={overlay}
+        photoUrl={photoUrl}
+        onSavePins={savePins}
+        onUploadPhoto={uploadPhoto}
+        onSetDefaultView={setDefaultView}
+        onReconstruct={reconstruct}
+        onRenameSpace={renameSpace}
+        onDeleteSpace={deleteSpace}
+      />
+      {pairingOpen && worker.pairing && <PairingModal info={worker.pairing} onClose={() => setPairingOpen(false)} />}
+      {dragging && online && (
+        <div class="ks-dropveil" aria-hidden="true">
+          <div class="ks-dropveil__card">
+            <span class="ks-dropzone__icon"><Icon name="upload" size={22} /></span>
+            <b>松开即可上传视频</b>
+            <small>MP4 / MOV · ≤180 秒 · 上传后自动开始重建</small>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

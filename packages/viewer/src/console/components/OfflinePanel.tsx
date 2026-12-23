@@ -1,0 +1,81 @@
+/**
+ * Disconnected / unauthorized state with retry, token entry, a custom node address
+ * (persisted as `keepspace.apiBase`) and the local Demo Scene preview.
+ */
+import type { JSX } from "preact";
+import { useState } from "preact/hooks";
+import { normalizeBaseUrl } from "../../api/client";
+import type { ConnState } from "../useWorker";
+import { Icon } from "./Icon";
+
+interface Props {
+  conn: ConnState;
+  error: string | null;
+  baseUrl: string;
+  onRetry(): void;
+  onDemo(): void;
+  onToken(token: string): void;
+  onChangeBase(url: string): void;
+}
+
+export function OfflinePanel({ conn, error, baseUrl, onRetry, onDemo, onToken, onChangeBase }: Props): JSX.Element {
+  const [token, setToken] = useState("");
+  const [editBase, setEditBase] = useState(false);
+  const [base, setBase] = useState(baseUrl);
+  const normalized = normalizeBaseUrl(base);
+  const unauthorized = conn === "unauthorized";
+  return (
+    <div class="ks-offline">
+      <div class="ks-offline__card">
+        <span class="ks-offline__icon"><Icon name={unauthorized ? "qr" : "wifiOff"} size={26} /></span>
+        <h2>{unauthorized ? "需要配对 Token" : conn === "connecting" ? "正在寻找 KeepSpace 节点…" : "无法连接到 KeepSpace 节点"}</h2>
+        <p>
+          {unauthorized
+            ? "这台设备不是节点本机。请在电脑端终端或控制台的「配对手机」中复制 Token 粘贴到下方。"
+            : "请确认电脑上的 Worker 已启动（默认端口 8787），并与本机处于同一网络。"}
+        </p>
+        <code class="mono ks-offline__url">{baseUrl}</code>
+        <button type="button" class="ks-link ks-offline__base-toggle" aria-expanded={editBase} onClick={() => { setBase(baseUrl); setEditBase(!editBase); }}>
+          <Icon name={editBase ? "chevronUp" : "chevronDown"} size={13} />更改节点地址
+        </button>
+        {editBase && (
+          <form
+            class="ks-offline__token ks-offline__base"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!normalized) return;
+              onChangeBase(normalized);
+              setEditBase(false);
+            }}
+          >
+            <input
+              class="mono"
+              placeholder="http://192.168.1.8:8787"
+              value={base}
+              onInput={(e) => setBase((e.target as HTMLInputElement).value)}
+              aria-label="节点地址"
+              aria-invalid={base.trim() !== "" && !normalized}
+              spellcheck={false}
+            />
+            <button type="submit" class="ks-btn ks-btn--secondary" disabled={!normalized || conn === "connecting"}>保存并连接</button>
+          </form>
+        )}
+        {error && !unauthorized && <small class="ks-offline__err mono">{error}</small>}
+        {unauthorized && (
+          <form class="ks-offline__token" onSubmit={(e) => { e.preventDefault(); if (token.trim()) onToken(token); }}>
+            <input class="mono" placeholder="ks_xxxxxxxxxxxxxxxx" value={token} onInput={(e) => setToken((e.target as HTMLInputElement).value)} aria-label="配对 Token" />
+            <button type="submit" class="ks-btn ks-btn--primary" disabled={!token.trim()}>连接</button>
+          </form>
+        )}
+        <div class="ks-offline__actions">
+          <button type="button" class="ks-btn ks-btn--secondary" onClick={onRetry} disabled={conn === "connecting"}>
+            <Icon name="refresh" size={16} />重试连接
+          </button>
+          <button type="button" class="ks-btn ks-btn--ghost-dark" onClick={onDemo}>
+            <Icon name="play" size={16} />预览演示空间
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

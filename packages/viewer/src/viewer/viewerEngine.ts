@@ -1,0 +1,565 @@
+/**
+ * ViewerEngine — the single 3DGS viewer core shared by the Desktop Console and the
+ * embedded WebView canvas. Owns renderer, camera rig, splat mesh, pins, picking & audio.
+ *
+ * Rendering is demand-driven: the rAF loop runs only while something changes (camera input,
+ * damping, flights, fades, worker sort results, resizes, the time-sliced occlusion pass or a
+ * pending resolution restore) and sleeps otherwise or while the page is hidden. While the
+ * camera moves the drawing buffer drops to ≤ 1.25× DPR and returns to ≤ 2× once settled.
+ * 查看器内核：桌面控制台与嵌入式 WebView 共用同一套渲染/拾取/图钉/音频逻辑。
+ */
+import * as THREE from "three";
+import type { CameraPose, LoadSpacePayload, MemoryPin, Vec3, ViewerErrorCode, ViewerMode } from "../bridge/protocol";
+import { AudioController } from "./audioController";
+import { CameraRig, poseIsUsable } from "./cameraRig";
+import { TapDetector } from "./interaction";
+import { buildPickIndex, pickSplat } from "./picking";
+import { PinOverlay } from "./pinOverlay";
+import { SplatMesh } from "./render/splatMesh";
+import { isAbortError, loadSplatSource, type SplatSource } from "./splat/loadSplat";
+
+export interface LoadedInfo {
+  spaceId: string;
+  count: number;
+  format: string;
+  bytes: number;
+  sortMode: "worker" | "main-thread";
+  loadMs: number;
+}
+
+export interface ViewerEvents {
+  onLoadStart?(spaceId: string): void;
+  onLoadProgress?(fraction: number | null): void;
+  onLoaded?(info: LoadedInfo): void;
+  onPinPlaced?(position: Vec3, screenPoint: { x: number; y: number }): void;
+  onPinSelected?(pin: MemoryPin): void;
+  onError?(code: ViewerErrorCode, message: string, recoverable: boolean): void;
+  onModeChange?(mode: ViewerMode): void;
+  onAudioChange?(available: boolean, playing: boolean): void;
+}
+
+/**
+ * Internal superset of the CONTRACTS `LoadSpacePayload`: `splatBytes` carries a binary
+ * assembled by the chunked `__ksStream*` receiver (never part of the bridge wire format).
+ */
+export type LoadSpaceRequest = LoadSpacePayload & { splatBytes?: Uint8Array };
+
+const VIEWPORT_BG = 0x0b0b0c;
+/** Occlusion picking is indexed now, but stay conservative on gigantic scenes. */
+const OCCLUSION_MAX_SPLATS = 3_000_000;
+/** Pins tested per animation frame once the camera settles (never block a frame). */
+const OCCLUSION_PINS_PER_FRAME = 2;
+const OCCLUSION_SETTLE_MS = 220;
+/** Drawing-buffer reallocation is deferred until the container stops resizing. */
+const RESIZE_DEBOUNCE_MS = 120;
+/** Dynamic resolution: pixel ratio cap while the camera moves, restored this long after. */
+const DRS_MOVING_RATIO = 1.25;
+const DRS_SETTLE_MS = 120;
+const MAX_PIXEL_RATIO = 2;
+
+export class ViewerEngine {
+  readonly webgl2: boolean;
+  readonly audio = new AudioController();
+  private renderer: THREE.WebGLRenderer | null = null;
+  private readonly scene = new THREE.Scene();
+  private readonly rig: CameraRig;
+  private readonly pins: PinOverlay;
+  private readonly taps: TapDetector;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly resizeObs: ResizeObserver;
+  private mesh: SplatMesh | null = null;
+  private current: { spaceId: string; splatUrl: string } | null = null;
+  private initialCamera: CameraPose | null = null;
+  private audioKey: string | null = null;
+  private _mode: ViewerMode = "orbit";
+  private loadToken = 0;
+  private loadAbort: AbortController | null = null;
+  private raf = 0;
+  private disposed = false;
+  private dirty = true;
+  private resizeTimer = 0;
+  private sized = false;
+  private pickIndexTimer = 0;
+  /** Pixel ratio currently applied to the renderer, and the full-quality target. */
+  private ratio = 1;
+  private maxRatio = 1;
+  private readonly onVisibility = (): void => {
+    if (!document.hidden) this.invalidate();
+  };
+  private lastMove = 0;
+  private occlusionDone = false;
+  /** Pin ids still to be tested in the current time-sliced occlusion pass. */
+  private occlusionQueue: string[] | null = null;
+  private contextLost = false;
+  private fade: { start: number; ms: number } | null = null;
+  private width = 1;
+  private height = 1;
+  private readonly invWorld = new THREE.Matrix4();
+  private readonly tmpA = new THREE.Vector3();
+  private readonly tmpB = new THREE.Vector3();
+
+  constructor(private readonly container: HTMLElement, private readonly events: ViewerEvents = {}) {
+    container.classList.add("ks-viewport");
+    let renderer: THREE.WebGLRenderer | null = null;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: "high-performance" });
+      renderer.setClearColor(VIEWPORT_BG, 1);
+      this.maxRatio = this.ratio = ViewerEngine.fullRatio();
+      renderer.setPixelRatio(this.ratio);
+      renderer.domElement.className = "ks-canvas";
+      container.appendChild(renderer.domElement);
+    } catch (err) {
+      console.error("[viewer] WebGL2 unavailable", err);
+      renderer = null;
+    }
+    this.renderer = renderer;
+    this.webgl2 = renderer !== null && ViewerEngine.detectWebGL2(renderer);
+    const surface = renderer?.domElement ?? container;
+    this.rig = new CameraRig(surface);
+    this.rig.onChange = () => this.markMoved();
+    this.pins = new PinOverlay(container, (pin) => {
+      this.pins.setSelected(pin.id);
+      this.invalidate();
+      this.events.onPinSelected?.(pin);
+    });
+    this.taps = new TapDetector(surface, {
+      onPointerDown: () => {
+        this.rig.cancelFlight();
+        this.audio.unlock();
+        this.invalidate();
+      },
+      onTap: (x, y) => this.handleTap(x, y),
+      onDoubleTap: (x, y) => this.handleDoubleTap(x, y),
+    });
+    this.audio.onStateChange = (playing) => this.events.onAudioChange?.(this.audio.available, playing);
+    this.audio.onError = (msg) => this.events.onError?.("ERR_AUDIO_PLAYBACK", msg, true);
+    if (renderer) {
+      renderer.domElement.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        this.contextLost = true;
+        this.occlusionQueue = null;
+        this.events.onError?.("ERR_WEBGL_CONTEXT_LOST", "WebGL context lost; waiting for restore", true);
+      });
+      // three.js re-initialises its GL state in its own (earlier) listener; we then re-upload
+      // every GPU resource of the mesh and restore clear color / size.
+      renderer.domElement.addEventListener("webglcontextrestored", () => this.onContextRestored());
+    } else {
+      this.events.onError?.("ERR_LOAD_FAILED", "WebGL2 is not available on this device", false);
+    }
+    this.resizeObs = new ResizeObserver(() => this.resize());
+    this.resizeObs.observe(container);
+    this.resize();
+    document.addEventListener("visibilitychange", this.onVisibility);
+    this.wake();
+  }
+
+  private static fullRatio(): number {
+    return Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+  }
+
+  /** Schedules one animation frame unless one is pending (or the page is hidden). */
+  private wake(): void {
+    if (this.raf !== 0 || this.disposed || document.hidden) return;
+    this.raf = requestAnimationFrame(this.tick);
+  }
+
+  /** Marks the frame dirty and makes sure the loop is awake to draw it. */
+  private invalidate(): void {
+    this.dirty = true;
+    this.wake();
+  }
+
+  private static detectWebGL2(renderer: THREE.WebGLRenderer): boolean {
+    const caps = renderer.capabilities as { isWebGL2?: boolean };
+    if (typeof caps.isWebGL2 === "boolean") return caps.isWebGL2;
+    return typeof WebGL2RenderingContext !== "undefined" && renderer.getContext() instanceof WebGL2RenderingContext;
+  }
+
+  private onContextRestored(): void {
+    this.contextLost = false;
+    if (!this.renderer) return;
+    this.renderer.setClearColor(VIEWPORT_BG, 1);
+    this.mesh?.reupload();
+    this.applySize();
+    this.occlusionDone = false;
+    this.invalidate();
+  }
+
+  get mode(): ViewerMode {
+    return this._mode;
+  }
+
+  get loadedSpaceId(): string | null {
+    return this.mesh ? (this.current?.spaceId ?? null) : null;
+  }
+
+  get splatCount(): number {
+    return this.mesh?.data.count ?? 0;
+  }
+
+  async loadSpace(p: LoadSpaceRequest): Promise<void> {
+    const freshBinary = Boolean(p.splatBase64) || Boolean(p.splatBytes);
+    const same = this.mesh && this.current?.spaceId === p.spaceId && this.current.splatUrl === p.splatUrl && !freshBinary;
+    this.initialCamera = p.initialCamera;
+    this.setPins(p.pins);
+    this.pins.setDraft(null);
+    const audioKey = `${p.spaceId}|${p.ambientAudioUrl ?? ""}|${p.ambientAudioBase64 ? p.ambientAudioBase64.length : 0}`;
+    if (audioKey !== this.audioKey) {
+      this.audioKey = audioKey;
+      void this.loadAudio(p, audioKey);
+    }
+    if (same) return; // CONTRACTS §3.3.2 — in-place pin/camera update, geometry untouched
+
+    const token = ++this.loadToken;
+    this.loadAbort?.abort();
+    const abort = new AbortController();
+    this.loadAbort = abort;
+    const started = performance.now();
+    this.current = { spaceId: p.spaceId, splatUrl: p.splatUrl };
+    this.disposeMesh();
+    // Until the new bounds are known, drop the previous space's distance limits so the
+    // provisional pose is not clamped against the wrong radius.
+    this.rig.clearSceneBounds();
+    if (poseIsUsable(p.initialCamera, null)) this.rig.setPose(p.initialCamera);
+    this.events.onLoadStart?.(p.spaceId);
+    try {
+      const source: SplatSource = { url: p.splatUrl };
+      if (p.splatBytes) source.bytes = p.splatBytes;
+      else if (p.splatBase64) source.base64 = p.splatBase64;
+      if (p.splatFormat) source.format = p.splatFormat;
+      const { data, format, bytes } = await loadSplatSource(
+        source,
+        (loaded, total) => token === this.loadToken && this.events.onLoadProgress?.(total ? loaded / total : null),
+        abort.signal,
+      );
+      if (token !== this.loadToken) return;
+      if (!this.renderer) throw new Error("WebGL2 is not available on this device");
+      const mesh = new SplatMesh(data);
+      mesh.onSortApplied = () => this.invalidate();
+      mesh.opacity = 0;
+      this.mesh = mesh;
+      this.scene.add(mesh);
+      // Bounds first, then the pose: OrbitControls clamps distance on every update().
+      this.rig.setSceneBounds(data.bounds);
+      this.pins.sceneRadius = data.bounds.radius;
+      const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
+        ? this.initialCamera
+        : CameraRig.poseForBounds(data.bounds);
+      this.rig.setPose(pose);
+      this.fade = { start: performance.now(), ms: 450 };
+      this.markMoved();
+      // The pick index (~10 ms / 500k splats) is built lazily by the first pick(); warm it
+      // up off the critical path when occlusion tests will need it right away.
+      if (this.pins.count > 0) this.schedulePickIndex();
+      this.events.onLoaded?.({ spaceId: p.spaceId, count: data.count, format, bytes, sortMode: mesh.sortMode, loadMs: Math.round(performance.now() - started) });
+    } catch (err) {
+      if (token !== this.loadToken || isAbortError(err)) return;
+      this.current = null;
+      const message = err instanceof Error ? err.message : String(err);
+      this.events.onError?.("ERR_LOAD_FAILED", message, true);
+    } finally {
+      if (this.loadAbort === abort) this.loadAbort = null;
+    }
+  }
+
+  /** Unloads the current space (geometry, pins, audio) and cancels any in-flight load. */
+  clear(): void {
+    this.loadToken++;
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.disposeMesh();
+    this.current = null;
+    this.initialCamera = null;
+    this.fade = null;
+    this.setPins([]);
+    this.pins.setDraft(null);
+    this.pins.setSelected(null);
+    this.audioKey = null;
+    this.audio.clear();
+    this.events.onAudioChange?.(false, false);
+    this.rig.clearSceneBounds();
+    this.invalidate();
+  }
+
+  private schedulePickIndex(): void {
+    const data = this.mesh?.data;
+    if (!data || this.pickIndexTimer) return;
+    this.pickIndexTimer = window.setTimeout(() => {
+      this.pickIndexTimer = 0;
+      if (this.mesh?.data === data) buildPickIndex(data);
+    }, 0);
+  }
+
+  private async loadAudio(p: LoadSpacePayload, key: string): Promise<void> {
+    const ok = await this.audio.load({ url: p.ambientAudioUrl ?? null, base64: p.ambientAudioBase64 ?? null });
+    if (key !== this.audioKey) return; // superseded by a newer space / clear()
+    this.events.onAudioChange?.(ok, false);
+    if (ok && p.autoPlayAudio) await this.audio.toggle(false);
+  }
+
+  setPins(pins: MemoryPin[]): void {
+    this.pins.setPins(pins);
+    this.occlusionDone = false;
+    this.occlusionQueue = null;
+    this.invalidate();
+  }
+
+  setSelectedPin(id: string | null): void {
+    this.pins.setSelected(id);
+    this.invalidate();
+  }
+
+  setDraftPin(position: Vec3 | null): void {
+    this.pins.setDraft(position);
+    this.invalidate();
+  }
+
+  setInitialCamera(pose: CameraPose): void {
+    this.initialCamera = pose;
+  }
+
+  setMode(mode: ViewerMode, resetCamera = false): void {
+    this._mode = mode;
+    this.container.dataset.mode = mode;
+    this.pins.setVisible(mode !== "clean");
+    if (mode !== "pin") this.pins.setDraft(null);
+    else this.schedulePickIndex();
+    if (resetCamera) this.resetCamera();
+    this.invalidate();
+    this.events.onModeChange?.(mode);
+  }
+
+  resetCamera(): void {
+    const bounds = this.mesh?.data.bounds ?? null;
+    if (this.initialCamera && poseIsUsable(this.initialCamera, bounds)) this.rig.setPose(this.initialCamera, true);
+    else if (bounds) this.rig.setPose(CameraRig.poseForBounds(bounds), true);
+    this.invalidate();
+  }
+
+  getCameraPose(): CameraPose {
+    return this.rig.getPose();
+  }
+
+  /**
+   * Flies to a pin. `gentle` keeps about the current distance (used for canvas clicks);
+   * `offsetPx` keeps the pin that many CSS px left of centre, clear of a right-side sheet.
+   */
+  focusPin(id: string, opts: { gentle?: boolean; offsetPx?: number } = {}): void {
+    const pin = this.pins.getPin(id);
+    if (!pin) return;
+    this.pins.setSelected(id);
+    const shift = opts.offsetPx ? THREE.MathUtils.clamp(opts.offsetPx / (this.width / 2), -0.8, 0.8) : 0;
+    this.rig.focus(pin.position, { gentle: opts.gentle === true, screenShiftX: shift });
+    this.invalidate();
+  }
+
+  async toggleAudio(muted?: boolean, volume?: number): Promise<void> {
+    await this.audio.toggle(muted, volume);
+  }
+
+  /**
+   * Casts a world-space segment against the splats, transforming it into the mesh's local
+   * frame first (identity today, but correct if the mesh is ever moved / scaled).
+   */
+  private castWorld(origin: THREE.Vector3, target: THREE.Vector3 | null, dir: THREE.Vector3 | null): { point: Vec3; t: number; far: number } | null {
+    const mesh = this.mesh;
+    if (!mesh) return null;
+    mesh.updateMatrixWorld();
+    const identity = mesh.matrixWorld.equals(IDENTITY);
+    const o = this.tmpA.copy(origin);
+    const end = this.tmpB;
+    if (target) end.copy(target);
+    else end.copy(origin).add(dir!);
+    if (!identity) {
+      this.invWorld.copy(mesh.matrixWorld).invert();
+      o.applyMatrix4(this.invWorld);
+      end.applyMatrix4(this.invWorld);
+    }
+    const d: Vec3 = [end.x - o.x, end.y - o.y, end.z - o.z];
+    const far = target ? Math.hypot(d[0], d[1], d[2]) : Infinity;
+    const near = this.rig.camera.near;
+    const hit = pickSplat(mesh.data, [o.x, o.y, o.z], d, target ? { far, near } : { near });
+    if (!hit) return null;
+    let point = hit.point;
+    if (!identity) {
+      const w = new THREE.Vector3(...point).applyMatrix4(mesh.matrixWorld);
+      point = [w.x, w.y, w.z];
+    }
+    return { point, t: hit.t, far };
+  }
+
+  /** Ray-casts from a canvas-local CSS pixel against the loaded splats. */
+  pick(x: number, y: number): Vec3 | null {
+    if (!this.mesh) return null;
+    const ndc = new THREE.Vector2((x / this.width) * 2 - 1, -(y / this.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.rig.camera);
+    const { origin, direction } = this.raycaster.ray;
+    const hit = this.castWorld(origin, null, direction);
+    return hit ? hit.point.map((v) => Math.round(v * 10000) / 10000) as Vec3 : null;
+  }
+
+  private handleTap(x: number, y: number): void {
+    if (this._mode !== "pin" || !this.mesh) return;
+    const point = this.pick(x, y);
+    if (!point) {
+      this.pins.ripple(x, y, "miss");
+      this.events.onError?.("ERR_NO_SURFACE_HIT", "请点击实体物体表面放置记忆 (no splat surface under the tap)", true);
+      return;
+    }
+    this.pins.ripple(x, y, "hit");
+    this.pins.setDraft(point);
+    this.invalidate();
+    this.events.onPinPlaced?.(point, { x: Math.round(x), y: Math.round(y) });
+  }
+
+  private handleDoubleTap(x: number, y: number): void {
+    if (this._mode === "pin") return;
+    const point = this.pick(x, y);
+    if (point) {
+      this.rig.flyTo(point);
+      this.invalidate();
+    }
+  }
+
+  private markMoved(): void {
+    this.lastMove = performance.now();
+    this.occlusionDone = false;
+    this.occlusionQueue = null; // camera moving: abandon the current occlusion pass
+    this.invalidate();
+  }
+
+  /**
+   * Layout size changes apply to the camera / pin projection immediately, but the WebGL
+   * drawing buffer is only reallocated once resizing pauses (a 280 ms sidebar transition
+   * used to cost ~17 framebuffer reallocations). The canvas is CSS-sized at 100% meanwhile.
+   */
+  private resize(): void {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    const ratio = ViewerEngine.fullRatio();
+    if (this.sized && w === this.width && h === this.height && ratio === this.maxRatio) return;
+    this.width = w;
+    this.height = h;
+    this.maxRatio = ratio;
+    this.rig.setAspect(w / h);
+    window.clearTimeout(this.resizeTimer);
+    if (!this.sized) this.applySize();
+    else this.resizeTimer = window.setTimeout(() => this.applySize(), RESIZE_DEBOUNCE_MS);
+    this.invalidate();
+  }
+
+  private applySize(): void {
+    this.resizeTimer = 0;
+    this.sized = true;
+    if (!this.renderer) return;
+    this.renderer.setPixelRatio(this.ratio);
+    this.renderer.setSize(this.width, this.height, false);
+    this.invalidate();
+  }
+
+  /** Dynamic resolution scaling: cheaper buffer while moving, full quality once settled. */
+  private updateResolution(now: number): void {
+    if (!this.renderer || this.contextLost) return;
+    const moving = this.rig.animating || now - this.lastMove < DRS_SETTLE_MS;
+    const want = moving ? Math.min(this.maxRatio, DRS_MOVING_RATIO) : this.maxRatio;
+    if (want === this.ratio) return;
+    this.ratio = want;
+    this.renderer.setPixelRatio(want);
+    this.dirty = true;
+  }
+
+  private readonly tick = (now: number): void => {
+    this.raf = 0;
+    if (this.disposed || document.hidden) return; // visibilitychange wakes us up again
+    if (this.rig.update(now)) this.markMoved();
+    if (this.fade && this.mesh) {
+      const t = Math.max(0, Math.min(1, (now - this.fade.start) / this.fade.ms));
+      this.mesh.opacity = t;
+      if (t >= 1) this.fade = null;
+      this.dirty = true;
+    }
+    this.updateResolution(now);
+    if (!this.occlusionDone && now - this.lastMove > OCCLUSION_SETTLE_MS) this.stepOcclusion();
+    if (this.dirty && this.renderer && !this.contextLost) {
+      this.dirty = false;
+      // Sort before render so a main-thread sort lands in this very frame.
+      this.mesh?.prepare(this.rig.camera);
+      this.renderer.render(this.scene, this.rig.camera);
+      this.pins.update(this.rig.camera, this.width, this.height);
+    }
+    // Keep ticking only while something is still in motion; otherwise sleep until woken.
+    if (this.contextLost) return;
+    if (this.rig.animating || this.fade !== null || !this.occlusionDone || this.ratio !== this.maxRatio || (this.dirty && this.renderer)) this.wake();
+  };
+
+  /** True while an animation frame is scheduled (false = render loop asleep). For QA. */
+  get loopActive(): boolean {
+    return this.raf !== 0;
+  }
+
+  /**
+   * After the camera settles, dim pins hidden behind splat surfaces. Time-sliced: at most
+   * OCCLUSION_PINS_PER_FRAME rays per frame; any camera movement cancels the pass.
+   */
+  private stepOcclusion(): void {
+    const mesh = this.mesh;
+    if (!mesh || mesh.data.count > OCCLUSION_MAX_SPLATS || this.contextLost) {
+      this.occlusionDone = true;
+      return;
+    }
+    if (!this.occlusionQueue) this.occlusionQueue = this.pins.pinIds();
+    const queue = this.occlusionQueue;
+    const cam = this.rig.camera.position;
+    let changed = false;
+    let casts = 0;
+    while (casts < OCCLUSION_PINS_PER_FRAME && queue.length > 0) {
+      const id = queue.shift()!;
+      const pin = this.pins.getPin(id);
+      // Offscreen / behind-camera pins are invisible anyway: no ray needed (re-tested once
+      // a camera move brings them back, since any movement restarts the pass).
+      if (!pin || !this.pins.isOnscreen(id)) continue;
+      casts++;
+      const target = new THREE.Vector3(...pin.position);
+      const hit = this.castWorld(cam, target, null);
+      const dist = hit?.far ?? cam.distanceTo(target);
+      const occluded = hit !== null && hit.t < dist - Math.max(0.08, dist * 0.06);
+      changed = this.pins.setOccluded(id, occluded) || changed;
+    }
+    if (queue.length === 0) {
+      this.occlusionQueue = null;
+      this.occlusionDone = true;
+    }
+    if (changed) this.dirty = true;
+  }
+
+  private disposeMesh(): void {
+    this.occlusionQueue = null;
+    window.clearTimeout(this.pickIndexTimer);
+    this.pickIndexTimer = 0;
+    if (!this.mesh) return;
+    this.scene.remove(this.mesh);
+    this.mesh.dispose();
+    this.mesh = null;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    window.clearTimeout(this.resizeTimer);
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    this.loadToken++;
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.resizeObs.disconnect();
+    this.taps.dispose();
+    this.disposeMesh();
+    this.pins.dispose();
+    this.rig.dispose();
+    this.audio.dispose();
+    this.renderer?.dispose();
+    this.renderer?.domElement.remove();
+  }
+}
+
+const IDENTITY = new THREE.Matrix4();

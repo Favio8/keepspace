@@ -1,0 +1,492 @@
+"""Standard Niantic SPZ v3 quantized Gaussian encoder, PLY reader, and floater pruner."""
+
+from __future__ import annotations
+
+import gzip
+import math
+import re
+import secrets
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from app.storage import replace_file
+from app.engines.geometry import (
+    CanonicalAlignment,
+    compute_robust_bounds,
+    finalize_alignment_with_points,
+    transform_gaussians,
+)
+
+SPZ_MAGIC = 0x5053474E  # "NGSP" little-endian
+SPZ_VERSION = 3
+SPZ_FRACTIONAL_BITS = 12
+SPZ_COLOR_SCALE = 0.15
+SH_C0 = 0.28209479177387814
+
+# For each largest component index in (0=x, 1=y, 2=z, 3=w), the other three indices in ascending order.
+_SMALLEST_THREE_OTHER_IDX = np.array(
+    [
+        [1, 2, 3],
+        [0, 2, 3],
+        [0, 1, 3],
+        [0, 1, 2],
+    ],
+    dtype=np.int32,
+)
+
+_PLY_TYPE_MAP: dict[str, str] = {
+    "char": "i1",
+    "int8": "i1",
+    "uchar": "u1",
+    "uint8": "u1",
+    "short": "i2",
+    "int16": "i2",
+    "ushort": "u2",
+    "uint16": "u2",
+    "int": "i4",
+    "int32": "i4",
+    "uint": "u4",
+    "uint32": "u4",
+    "float": "f4",
+    "float32": "f4",
+    "double": "f8",
+    "float64": "f8",
+}
+
+
+@dataclass
+class GaussianCloud:
+    """In-memory 3DGS arrays (SH degree 0 DC color, logit opacity, log scales, wxyz quats)."""
+
+    positions: np.ndarray  # (N, 3) float32
+    f_dc: np.ndarray  # (N, 3) float32
+    opacity: np.ndarray  # (N,) float32 (logit)
+    log_scales: np.ndarray  # (N, 3) float32
+    quats_wxyz: np.ndarray  # (N, 4) float32 (w, x, y, z)
+
+    @property
+    def count(self) -> int:
+        return int(self.positions.shape[0])
+
+
+@dataclass
+class SpzExportStats:
+    """Summary metrics produced during PLY -> SPZ v3 canonicalization and compression."""
+
+    input_splats: int
+    kept_splats: int
+    input_bytes: int
+    output_bytes: int
+    pruned_nonfinite: int
+    pruned_faint: int
+    pruned_outliers: int
+    pruned_cap: int
+    pruned_floaters: int = 0
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    clipped = np.clip(x.astype(np.float64, copy=False), -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def read_gaussian_ply(ply_path: Path) -> GaussianCloud:
+    """Vectorized binary PLY reader handling arbitrary property order (14-prop, 59-prop Brush, etc.)."""
+    raw = ply_path.read_bytes()
+    marker = re.search(rb"(?m)^end_header[ \t]*\r?\n", raw)
+    if not raw.startswith(b"ply") or marker is None:
+        raise ValueError(f"Invalid PLY file (missing header): {ply_path}")
+
+    header_end = marker.end()
+    header_text = raw[:marker.start()].decode("ascii", errors="replace")
+    endian = "<"
+    elements: list[tuple[str, int, list[tuple[str, str]]]] = []
+
+    for line in header_text.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if parts[0] == "format":
+            if len(parts) < 2 or parts[1] == "ascii":
+                raise ValueError("ASCII PLY is not supported; expected binary_little_endian")
+            endian = ">" if parts[1] == "binary_big_endian" else "<"
+        elif parts[0] == "element" and len(parts) >= 3:
+            if elements and elements[-1][0] == "vertex":
+                break  # Later elements (e.g. face lists) do not affect the vertex stride.
+            if int(parts[2]) < 0:
+                raise ValueError("Negative PLY element count")
+            elements.append((parts[1], int(parts[2]), []))
+        elif parts[0] == "property" and elements:
+            if len(parts) >= 2 and parts[1] == "list":
+                raise ValueError(f"Unsupported PLY list property in element '{elements[-1][0]}'")
+            if len(parts) >= 3:
+                dtype_code = _PLY_TYPE_MAP.get(parts[1])
+                if dtype_code is None:
+                    raise ValueError(f"Unsupported PLY property type: {parts[1]}")
+                elements[-1][2].append((parts[2], f"{endian}{dtype_code}"))
+
+    offset = header_end
+    vertex_spec: tuple[int, list[tuple[str, str]]] | None = None
+    for elem_name, elem_count, elem_props in elements:
+        elem_dtype = np.dtype(elem_props)
+        if elem_name == "vertex":
+            vertex_spec = (elem_count, elem_props)
+            break
+        offset += elem_count * elem_dtype.itemsize
+
+    if vertex_spec is None:
+        raise ValueError(f"PLY file has no vertex element: {ply_path}")
+
+    num_vertices, vertex_props = vertex_spec
+    vertex_dtype = np.dtype(vertex_props)
+    needed_bytes = offset + num_vertices * vertex_dtype.itemsize
+    if needed_bytes > len(raw):
+        raise ValueError(f"PLY truncated: need {needed_bytes} bytes, have {len(raw)}")
+
+    arr = np.frombuffer(raw, dtype=vertex_dtype, count=num_vertices, offset=offset)
+    names = set(arr.dtype.names or ())
+
+    for req in ("x", "y", "z"):
+        if req not in names:
+            raise ValueError(f"PLY missing required vertex property '{req}'")
+
+    positions = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float32, copy=False)
+
+    if {"f_dc_0", "f_dc_1", "f_dc_2"}.issubset(names):
+        f_dc = np.column_stack([arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"]]).astype(
+            np.float32, copy=False
+        )
+    elif {"red", "green", "blue"}.issubset(names):
+        rgb = np.column_stack([arr["red"], arr["green"], arr["blue"]]).astype(np.float32) / 255.0
+        f_dc = ((rgb - 0.5) / SH_C0).astype(np.float32, copy=False)
+    else:
+        f_dc = np.zeros((num_vertices, 3), dtype=np.float32)
+
+    if "opacity" in names:
+        opacity = arr["opacity"].astype(np.float32, copy=True)
+    else:
+        opacity = np.full((num_vertices,), 4.0, dtype=np.float32)
+
+    if {"scale_0", "scale_1", "scale_2"}.issubset(names):
+        log_scales = np.column_stack([arr["scale_0"], arr["scale_1"], arr["scale_2"]]).astype(
+            np.float32, copy=False
+        )
+    else:
+        log_scales = np.full((num_vertices, 3), -4.5, dtype=np.float32)
+
+    if {"rot_0", "rot_1", "rot_2", "rot_3"}.issubset(names):
+        quats_wxyz = np.column_stack(
+            [arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"]]
+        ).astype(np.float32, copy=False)
+    else:
+        quats_wxyz = np.zeros((num_vertices, 4), dtype=np.float32)
+        quats_wxyz[:, 0] = 1.0
+
+    return GaussianCloud(
+        positions=positions,
+        f_dc=f_dc,
+        opacity=opacity,
+        log_scales=log_scales,
+        quats_wxyz=quats_wxyz,
+    )
+
+
+def _slice_cloud(cloud: GaussianCloud, mask_or_idx: np.ndarray) -> GaussianCloud:
+    return GaussianCloud(
+        positions=cloud.positions[mask_or_idx],
+        f_dc=cloud.f_dc[mask_or_idx],
+        opacity=cloud.opacity[mask_or_idx],
+        log_scales=cloud.log_scales[mask_or_idx],
+        quats_wxyz=cloud.quats_wxyz[mask_or_idx],
+    )
+
+
+def prune_and_canonicalize(
+    cloud: GaussianCloud,
+    *,
+    alignment: CanonicalAlignment | None = None,
+    min_alpha: float = 0.02,
+    max_outlier_radius_factor: float = 12.0,
+    prune_floaters: bool = True,
+    max_splats: int | None = None,
+) -> tuple[GaussianCloud, CanonicalAlignment | None, dict[str, int]]:
+    """Filter NaN/Inf, prune faint/giant/needle floaters & far outliers, canonicalize to Y-up, and cap count."""
+    counts = {
+        "pruned_nonfinite": 0,
+        "pruned_faint": 0,
+        "pruned_outliers": 0,
+        "pruned_floaters": 0,
+        "pruned_cap": 0,
+    }
+    if cloud.count == 0:
+        return cloud, alignment, counts
+
+    # 1. Remove any non-finite splats
+    finite_mask = (
+        np.all(np.isfinite(cloud.positions), axis=1)
+        & np.all(np.isfinite(cloud.f_dc), axis=1)
+        & np.isfinite(cloud.opacity)
+        & np.all(np.isfinite(cloud.log_scales), axis=1)
+        & np.all(np.isfinite(cloud.quats_wxyz), axis=1)
+    )
+    counts["pruned_nonfinite"] = int(cloud.count - np.count_nonzero(finite_mask))
+    work = _slice_cloud(cloud, finite_mask)
+    if work.count == 0:
+        return work, alignment, counts
+
+    # 2. Prune ultra-faint floaters: sigmoid(opacity) < min_alpha
+    alpha = _sigmoid(work.opacity)
+    faint_keep = alpha >= min_alpha
+    if not np.all(faint_keep):
+        counts["pruned_faint"] = int(work.count - np.count_nonzero(faint_keep))
+        work = _slice_cloud(work, faint_keep)
+        alpha = alpha[faint_keep]
+        if not work.count:
+            return work, alignment, counts
+
+    # 3. Canonicalize into gravity Y-up, origin-centered, normalized-scale frame
+    effective_alignment = alignment
+    if effective_alignment is not None:
+        if not effective_alignment.has_points:
+            effective_alignment = finalize_alignment_with_points(
+                effective_alignment, work.positions
+            )
+        new_pos, new_ls, new_q = transform_gaussians(
+            work.positions,
+            work.log_scales,
+            work.quats_wxyz,
+            effective_alignment.R_align,
+            effective_alignment.centroid,
+            effective_alignment.scale,
+        )
+        work = GaussianCloud(
+            positions=new_pos,
+            f_dc=work.f_dc,
+            opacity=work.opacity,
+            log_scales=new_ls,
+            quats_wxyz=new_q,
+        )
+        scene_center = np.zeros(3, dtype=np.float64)
+        r_core_eval = max(effective_alignment.r_core * effective_alignment.scale, 0.25)
+    else:
+        scene_center, r_core_raw = compute_robust_bounds(work.positions)
+        r_core_eval = max(r_core_raw, 0.25)
+
+    # 4. Prune extreme far spatial outliers (> max_outlier_radius_factor * r_core)
+    dists: np.ndarray | None = None
+    if work.count > 8:
+        dists = np.linalg.norm(
+            work.positions.astype(np.float64) - scene_center[None, :], axis=1
+        )
+    if max_outlier_radius_factor > 0.0 and dists is not None:
+        max_dist = max_outlier_radius_factor * r_core_eval
+        inlier_mask = dists <= max_dist
+        if not np.all(inlier_mask):
+            counts["pruned_outliers"] = int(work.count - np.count_nonzero(inlier_mask))
+            work = _slice_cloud(work, inlier_mask)
+            alpha = alpha[inlier_mask]
+            dists = dists[inlier_mask]
+
+    # 4b. Surgically prune only world-scale giant background blobs and far oversized
+    # peripheral smudges, preserving legitimate flat pancake splats on smooth walls/desks.
+    if prune_floaters and work.count >= 64 and dists is not None:
+        scales = np.exp(np.clip(work.log_scales.astype(np.float64), -15.0, 10.0))
+        max_s = np.max(scales, axis=1)
+        is_floater = (max_s > 0.60 * r_core_eval) | (
+            (dists > 2.0 * r_core_eval) & (max_s > 0.25 * r_core_eval)
+        )
+        floater_count = int(np.count_nonzero(is_floater))
+        if 0 < floater_count <= int(work.count * 0.20):
+            keep_mask = ~is_floater
+            counts["pruned_floaters"] = floater_count
+            work = _slice_cloud(work, keep_mask)
+            alpha = alpha[keep_mask]
+
+    # 5. Enforce max_splats cap ranked by alpha * prod(clamped_scales)^(1/3)
+    if max_splats is not None and max_splats > 0 and work.count > max_splats:
+        clamped_ls = np.clip(work.log_scales.astype(np.float64), -10.0, 2.0)
+        geom_mean_scale = np.exp(np.mean(clamped_ls, axis=1))
+        importance = alpha * geom_mean_scale
+        top_idx = np.argpartition(importance, -max_splats)[-max_splats:]
+        top_idx.sort()
+        counts["pruned_cap"] = int(work.count - max_splats)
+        work = _slice_cloud(work, top_idx)
+
+    return work, effective_alignment, counts
+
+
+def _pack_spz_v3_rotations(quats_wxyz: np.ndarray) -> bytes:
+    """Encode (N, 4) wxyz quaternions into SPZ v3 smallest-three uint32 stream.
+
+    Exact inverse of `packages/viewer/src/viewer/splat/spzLoader.ts:decodeRotation`:
+      - SPZ internal order is q = [x, y, z, w].
+      - largest = argmax(|q|); if q[largest] < 0, negate whole quaternion so q[largest] >= 0.
+      - Bits 31..30 hold `largest`.
+      - Remaining 3 components in ascending index k order occupy bits 29..20, 19..10, 9..0
+        (each 10 bits: bit 9 = sign, bits 8..0 = round(|q[k]| / SQRT1_2 * 511)), so the
+        decoder loop `for (k = 3; k >= 0; k--)` unpacks k=3..0 LSB-first!
+    """
+    n = int(quats_wxyz.shape[0])
+    if n == 0:
+        return b""
+
+    q_wxyz = quats_wxyz.astype(np.float64, copy=False)
+    norms = np.linalg.norm(q_wxyz, axis=1, keepdims=True)
+    valid = norms[:, 0] > 1e-12
+    q_norm = np.empty_like(q_wxyz)
+    q_norm[valid] = q_wxyz[valid] / norms[valid]
+    q_norm[~valid] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    # Reorder (w, x, y, z) -> SPZ (x, y, z, w)
+    q_xyzw = np.empty((n, 4), dtype=np.float64)
+    q_xyzw[:, 0] = q_norm[:, 1]
+    q_xyzw[:, 1] = q_norm[:, 2]
+    q_xyzw[:, 2] = q_norm[:, 3]
+    q_xyzw[:, 3] = q_norm[:, 0]
+
+    largest = np.argmax(np.abs(q_xyzw), axis=1).astype(np.int32)
+    rows = np.arange(n)
+    neg_largest = q_xyzw[rows, largest] < 0.0
+    q_xyzw[neg_largest] *= -1.0
+
+    other_idx = _SMALLEST_THREE_OTHER_IDX[largest]  # (N, 3) strictly ascending k
+    scale = 511.0 * math.sqrt(2.0)
+
+    def _pack10(vals: np.ndarray) -> np.ndarray:
+        neg = (vals < 0.0).astype(np.uint32)
+        mag = np.clip(np.rint(np.abs(vals) * scale), 0, 511).astype(np.uint32)
+        return (neg << np.uint32(9)) | mag
+
+    v0 = q_xyzw[rows, other_idx[:, 0]]
+    v1 = q_xyzw[rows, other_idx[:, 1]]
+    v2 = q_xyzw[rows, other_idx[:, 2]]
+
+    comp = (
+        (largest.astype(np.uint32) << np.uint32(30))
+        | (_pack10(v0) << np.uint32(20))
+        | (_pack10(v1) << np.uint32(10))
+        | _pack10(v2)
+    )
+    return comp.astype("<u4").tobytes()
+
+
+def encode_spz_v3(
+    cloud: GaussianCloud,
+    *,
+    fractional_bits: int = SPZ_FRACTIONAL_BITS,
+    compresslevel: int = 6,
+) -> bytes:
+    """Encode GaussianCloud into a gzip-compressed Niantic SPZ v3 binary payload."""
+    if not isinstance(fractional_bits, (int, np.integer)) or not 0 <= fractional_bits <= 24:
+        raise ValueError("SPZ fractional_bits must be an integer from 0 to 24")
+    fractional_bits = int(fractional_bits)
+    n = cloud.count
+    header = struct.pack(
+        "<IIIBBBB",
+        SPZ_MAGIC,
+        SPZ_VERSION,
+        n,
+        0,  # shDegree = 0
+        int(fractional_bits),
+        0,  # flags
+        0,  # reserved
+    )
+
+    if n == 0:
+        return gzip.compress(header, compresslevel=compresslevel)
+
+    # 1. Positions: signed 24-bit little-endian fixed-point
+    pos_scale = float(1 << fractional_bits)
+    qpos = np.clip(
+        np.rint(cloud.positions.astype(np.float64, copy=False) * pos_scale),
+        -8388608,
+        8388607,
+    ).astype(np.int32)
+    u24 = (qpos & 0xFFFFFF).astype(np.uint32)
+    pos_bytes = np.empty((n, 3, 3), dtype=np.uint8)
+    pos_bytes[..., 0] = (u24 & 0xFF).astype(np.uint8)
+    pos_bytes[..., 1] = ((u24 >> 8) & 0xFF).astype(np.uint8)
+    pos_bytes[..., 2] = ((u24 >> 16) & 0xFF).astype(np.uint8)
+
+    # 2. Alphas: uint8 sigmoid(opacity) * 255
+    alpha_bytes = np.clip(np.rint(_sigmoid(cloud.opacity) * 255.0), 0, 255).astype(np.uint8)
+
+    # 3. Colors (SH DC): inverse of c = (byte/255 - 0.5) / 0.15
+    color_bytes = np.clip(
+        np.rint((cloud.f_dc.astype(np.float64, copy=False) * SPZ_COLOR_SCALE + 0.5) * 255.0),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    # 4. Scales: inverse of exp(byte / 16 - 10)
+    scale_bytes = np.clip(
+        np.rint((cloud.log_scales.astype(np.float64, copy=False) + 10.0) * 16.0),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    # 5. Rotations: SPZ v3 smallest-three uint32
+    rot_raw = _pack_spz_v3_rotations(cloud.quats_wxyz)
+
+    raw_payload = b"".join(
+        [
+            header,
+            pos_bytes.tobytes(),
+            alpha_bytes.tobytes(),
+            color_bytes.tobytes(),
+            scale_bytes.tobytes(),
+            rot_raw,
+        ]
+    )
+    return gzip.compress(raw_payload, compresslevel=compresslevel)
+
+
+def convert_ply_to_spz(
+    ply_path: Path,
+    spz_path: Path,
+    *,
+    alignment: CanonicalAlignment | None = None,
+    min_alpha: float = 0.02,
+    max_outlier_radius_factor: float = 12.0,
+    max_splats: int | None = None,
+    compresslevel: int = 6,
+) -> tuple[SpzExportStats, CanonicalAlignment | None]:
+    """Read a 3DGS .ply, prune floaters, canonicalize to Y-up, and write gzipped SPZ v3 atomically."""
+    input_bytes = ply_path.stat().st_size
+    cloud = read_gaussian_ply(ply_path)
+    input_splats = cloud.count
+
+    pruned, updated_alignment, counts = prune_and_canonicalize(
+        cloud,
+        alignment=alignment,
+        min_alpha=min_alpha,
+        max_outlier_radius_factor=max_outlier_radius_factor,
+        max_splats=max_splats,
+    )
+    if not pruned.count:
+        raise ValueError("No visible finite Gaussians to export")
+    spz_bytes = encode_spz_v3(pruned, compresslevel=compresslevel)
+
+    spz_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = spz_path.with_name(f".{spz_path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp_path.write_bytes(spz_bytes)
+        replace_file(tmp_path, spz_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    stats = SpzExportStats(
+        input_splats=input_splats,
+        kept_splats=pruned.count,
+        input_bytes=input_bytes,
+        output_bytes=len(spz_bytes),
+        pruned_nonfinite=counts["pruned_nonfinite"],
+        pruned_faint=counts["pruned_faint"],
+        pruned_outliers=counts["pruned_outliers"],
+        pruned_cap=counts["pruned_cap"],
+        pruned_floaters=counts["pruned_floaters"],
+    )
+    return stats, updated_alignment

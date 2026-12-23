@@ -1,0 +1,32 @@
+"""Health and node pairing endpoints."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Request
+
+from app import __version__
+from app.pairing import PairingManager, require_pairing_access
+from app.schemas import HealthResponse, PairingInfoResponse
+
+router = APIRouter(prefix="/api", tags=["health"])
+
+
+@router.get("/health", response_model=HealthResponse)
+def get_health(request: Request) -> HealthResponse:
+    settings = request.app.state.settings
+    return HealthResponse(
+        status="ok",
+        version=__version__,
+        engine=settings.reconstruction_engine,
+        mock_mode=settings.reconstruction_engine == "mock",
+    )
+
+
+@router.get(
+    "/pairing/info",
+    response_model=PairingInfoResponse,
+    dependencies=[Depends(require_pairing_access)],
+)
+def get_pairing_info(request: Request) -> PairingInfoResponse:
+    pairing: PairingManager = request.app.state.pairing
+    return pairing.build_pairing_info()

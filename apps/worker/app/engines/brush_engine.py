@@ -1,0 +1,515 @@
+"""Production BrushEngine: FFmpeg -> Laplacian filter -> COLMAP (CPU) -> Brush (WebGPU)."""
+
+from __future__ import annotations
+
+import gzip
+import math
+import os
+import shutil
+import struct
+import subprocess
+import threading
+import time
+from functools import lru_cache
+
+from app.engines.base import (
+    DEFAULT_CAMERA,
+    BaseReconstructionEngine,
+    EngineError,
+    ExportResult,
+    FrameExtractionResult,
+    JobContext,
+    PoseEstimationResult,
+    TrainingResult,
+)
+from app.engines.exporter import finalize_space_export
+from app.engines.filters import (
+    compute_laplacian_variance,
+    count_ply_vertices,
+    parse_brush_progress_line,
+    parse_colmap_points3d_count,
+    parse_colmap_registered_images,
+    select_and_promote_best_colmap_model,
+    select_sharp_frames,
+    validate_colmap_registration,
+)
+from app.engines.geometry import compute_colmap_canonical_alignment
+from app.engines.spz import SPZ_MAGIC, convert_ply_to_spz
+from app.media import (
+    build_ambient_audio_cmd,
+    probe_video_duration,
+    probe_video_metadata,
+    resolve_binary,
+)
+from app.storage import retry_locked
+
+__all__ = [
+    "BrushEngine",
+    "compute_laplacian_variance",
+    "parse_brush_progress_line",
+    "parse_colmap_points3d_count",
+    "parse_colmap_registered_images",
+    "select_and_promote_best_colmap_model",
+    "select_sharp_frames",
+    "validate_colmap_registration",
+]
+
+
+class BrushEngine(BaseReconstructionEngine):
+    """Cross-platform 3DGS engine using FFmpeg, CPU COLMAP, and Rust/WebGPU Brush."""
+
+    name = "brush"
+
+    def _require_binary(self, name: str, configured: str, hint: str) -> str:
+        resolved = resolve_binary(configured)
+        if not resolved:
+            raise EngineError(
+                code="ERR_ENGINE_BINARY_MISSING",
+                message=f"Required external binary '{name}' ('{configured}') was not found. {hint}",
+                details={"binary": name, "configured_path": configured},
+            )
+        return resolved
+
+    def extract_frames(self, ctx: JobContext) -> FrameExtractionResult:
+        ffmpeg_bin = self._require_binary(
+            "ffmpeg",
+            ctx.settings.ffmpeg_path,
+            "Install FFmpeg (e.g. `choco install ffmpeg`) or set FFMPEG_PATH in .env.",
+        )
+        self._require_binary("colmap", ctx.settings.colmap_path, "Set COLMAP_PATH in .env.")
+        self._require_binary("brush", ctx.settings.brush_path, "Set BRUSH_PATH in .env.")
+        ctx.report_stage("EXTRACTING", 5.0)
+
+        target_frames = int(ctx.params.get("target_frames", ctx.settings.target_frames))
+        max_edge = int(ctx.params.get("max_image_edge", ctx.settings.max_image_edge))
+        candidate_target = max(ctx.settings.min_sharp_frames, int(target_frames * 2.5))
+
+        candidates_dir = ctx.work_dir / "candidates"
+        images_dir = ctx.work_dir / "images"
+        candidates_dir.mkdir(parents=True, exist_ok=True)
+        images_dir.mkdir(parents=True, exist_ok=True)
+
+        video_meta = probe_video_metadata(ffmpeg_bin, ctx.raw_video_path)
+        duration = video_meta.duration or probe_video_duration(ffmpeg_bin, ctx.raw_video_path)
+        if video_meta.location is not None:
+            if ctx.location is None:
+                ctx.location = dict(video_meta.location)
+                ctx.log(
+                    f"Extracted embedded GPS from video: "
+                    f"({ctx.location['lat']}, {ctx.location['lng']})"
+                )
+            elif ctx.location.get("lat") is None and ctx.location.get("lng") is None:
+                ctx.location = {
+                    "name": ctx.location.get("name"),
+                    "lat": video_meta.location["lat"],
+                    "lng": video_meta.location["lng"],
+                }
+                ctx.log(
+                    f"Augmented space location with embedded video GPS: "
+                    f"({ctx.location['lat']}, {ctx.location['lng']})"
+                )
+        fps = max(0.5, candidate_target / duration) if duration else 4.0
+        if video_meta.fps:
+            fps = min(fps, video_meta.fps)
+        scale_filter = (
+            f"fps={fps:.4f},"
+            f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
+        )
+        rc = ctx.run_subprocess(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-i",
+                str(ctx.raw_video_path),
+                "-vf",
+                scale_filter,
+                "-q:v",
+                "2",
+                str(candidates_dir / "cand_%05d.jpg"),
+            ]
+        )
+        if rc != 0:
+            raise EngineError(
+                code="ERR_RECONSTRUCTION_FAILED",
+                message=f"FFmpeg frame extraction failed with exit code {rc}",
+                details={"stage": "EXTRACTING", "exit_code": rc},
+            )
+
+        ctx.report_stage("EXTRACTING", 55.0)
+        candidates = sorted(candidates_dir.glob("cand_*.jpg"))
+        selected, scored_selected = select_sharp_frames(
+            candidates,
+            target_frames=target_frames,
+            min_sharp_frames=ctx.settings.min_sharp_frames,
+            blur_threshold=ctx.settings.blur_variance_threshold,
+        )
+        ctx.log(
+            f"Laplacian filter selected {len(selected)}/{len(candidates)} sharp frames "
+            f"(threshold={ctx.settings.blur_variance_threshold:.1f})"
+        )
+
+        cover_path = ctx.work_dir / "cover.jpg"
+        best_frame = max(scored_selected, key=lambda pair: pair[1])[0]
+        shutil.copy2(best_frame, cover_path)
+        final_frames = []
+        for idx, src in enumerate(selected):
+            dest = images_dir / f"frame_{idx:04d}.jpg"
+            src.replace(dest)
+            final_frames.append(dest)
+        retry_locked(lambda: shutil.rmtree(candidates_dir))
+
+        ambient_path = None
+        if ctx.extract_audio and not ctx.is_reconstruct:
+            ctx.report_stage("EXTRACTING", 85.0)
+            audio_dest = ctx.work_dir / "ambient.m4a"
+            audio_cmd = build_ambient_audio_cmd(
+                ffmpeg_bin, ctx.raw_video_path, audio_dest, duration=duration
+            )
+            if ctx.run_subprocess(audio_cmd) == 0 and audio_dest.is_file() and audio_dest.stat().st_size > 0:
+                ambient_path = audio_dest
+            else:
+                ctx.log("No extractable audio stream detected; proceeding with ambient_audio=null")
+
+        ctx.report_stage("EXTRACTING", 100.0)
+        return FrameExtractionResult(
+            frames_dir=images_dir,
+            selected_frames=final_frames,
+            cover_path=cover_path,
+            ambient_audio_path=ambient_path,
+        )
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _detect_colmap_flag_prefixes(colmap_bin: str) -> tuple[str, str, str]:
+        """Detect COLMAP 4.x (FeatureExtraction/FeatureMatching) vs 3.x (Sift*) prefixes."""
+        try:
+            res = subprocess.run(
+                [colmap_bin, "feature_extractor", "-h"],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            if "--FeatureExtraction.use_gpu" in combined:
+                # Recent builds keep the feature limit on the SIFT extractor.
+                limit = (
+                    "SiftExtraction" if "--SiftExtraction.max_num_features" in combined
+                    else "FeatureExtraction"
+                )
+                return ("FeatureExtraction", "FeatureMatching", limit)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ("SiftExtraction", "SiftMatching", "SiftExtraction")
+
+    def estimate_poses(
+        self, ctx: JobContext, frames: FrameExtractionResult
+    ) -> PoseEstimationResult:
+        colmap_bin = self._require_binary(
+            "colmap",
+            ctx.settings.colmap_path,
+            "Download COLMAP from https://colmap.github.io/install.html and set COLMAP_PATH in .env.",
+        )
+        ctx.report_stage("SFM", 5.0)
+
+        ext_prefix, match_prefix, limit_prefix = self._detect_colmap_flag_prefixes(colmap_bin)
+        threads = str(ctx.settings.colmap_max_threads)
+        db_path = ctx.work_dir / "colmap.db"
+        sparse_root = ctx.work_dir / "sparse"
+        sparse_root.mkdir(parents=True, exist_ok=True)
+
+        steps: list[tuple[str, float, list[str]]] = [
+            (
+                "feature_extractor",
+                35.0,
+                [
+                    colmap_bin,
+                    "feature_extractor",
+                    "--database_path",
+                    str(db_path),
+                    "--image_path",
+                    str(frames.frames_dir),
+                    "--ImageReader.single_camera",
+                    "1",
+                    f"--{ext_prefix}.use_gpu",
+                    "0",
+                    f"--{ext_prefix}.num_threads",
+                    threads,
+                    f"--{limit_prefix}.max_num_features",
+                    "4096",
+                ],
+            ),
+            (
+                "sequential_matcher",
+                65.0,
+                [
+                    colmap_bin,
+                    "sequential_matcher",
+                    "--database_path",
+                    str(db_path),
+                    f"--{match_prefix}.use_gpu",
+                    "0",
+                    f"--{match_prefix}.num_threads",
+                    threads,
+                ],
+            ),
+            (
+                "mapper",
+                95.0,
+                [
+                    colmap_bin,
+                    "mapper",
+                    "--database_path",
+                    str(db_path),
+                    "--image_path",
+                    str(frames.frames_dir),
+                    "--output_path",
+                    str(sparse_root),
+                    "--Mapper.num_threads",
+                    threads,
+                ],
+            ),
+        ]
+
+        for step_name, stage_pct, cmd in steps:
+            rc = ctx.run_subprocess(cmd)
+            if rc != 0:
+                raise EngineError(
+                    code="ERR_RECONSTRUCTION_FAILED",
+                    message=f"COLMAP {step_name} failed with exit code {rc}",
+                    details={"stage": "SFM", "step": step_name, "exit_code": rc},
+                )
+            ctx.report_stage("SFM", stage_pct)
+
+        sparse_model_dir, registered, points3d_count = select_and_promote_best_colmap_model(
+            sparse_root, log=ctx.log
+        )
+        total = len(frames.selected_frames)
+        ratio = validate_colmap_registration(
+            registered, total, min_ratio=ctx.settings.sfm_min_registration_ratio
+        )
+        ctx.log(
+            f"COLMAP registered {registered}/{total} images "
+            f"({ratio * 100:.1f}%, {points3d_count} 3D points)"
+        )
+
+        alignment = compute_colmap_canonical_alignment(sparse_model_dir)
+        if alignment is not None:
+            initial_camera = alignment.initial_camera
+            ctx.log(
+                f"Canonical Y-up alignment computed from {len(alignment.cameras)} cameras "
+                f"(scale={alignment.scale:.4f}, r_core={alignment.r_core:.3f}, "
+                f"cam_pos={initial_camera.position}, cam_target={initial_camera.target})"
+            )
+        else:
+            initial_camera = DEFAULT_CAMERA.model_copy(deep=True)
+
+        ctx.report_stage("SFM", 100.0)
+        return PoseEstimationResult(
+            dataset_dir=ctx.work_dir,
+            sparse_dir=sparse_model_dir,
+            registered_images=registered,
+            total_images=total,
+            initial_camera=initial_camera,
+            alignment=alignment,
+        )
+
+    def train_splats(
+        self,
+        ctx: JobContext,
+        frames: FrameExtractionResult,
+        poses: PoseEstimationResult,
+    ) -> TrainingResult:
+        brush_bin = self._require_binary(
+            "brush",
+            ctx.settings.brush_path,
+            "Download Brush CLI from https://github.com/ArthurBrussee/brush/releases and set BRUSH_PATH in .env.",
+        )
+        ctx.report_stage("TRAINING", 2.0)
+
+        iterations = int(ctx.params.get("iterations", ctx.settings.brush_iterations))
+        max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
+        max_edge = int(ctx.params.get("max_image_edge", ctx.settings.max_image_edge))
+        export_dir = ctx.work_dir / "export"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        last_psnr: list[float | None] = [None]
+        progress_lock = threading.Lock()
+        best_pct: list[float] = [2.0]
+        has_real_progress: list[bool] = [False]
+        train_start = time.monotonic()
+        expected_sec = max(60.0, float(iterations) * 0.08)
+        stop_heartbeat = threading.Event()
+
+        def _on_line(line: str) -> None:
+            pct, psnr = parse_brush_progress_line(line, iterations)
+            if psnr is not None:
+                last_psnr[0] = psnr
+            if pct is not None:
+                elapsed = max(0.1, time.monotonic() - train_start)
+                eta_sec = max(1, int(elapsed * (100.0 - pct) / pct)) if 0.5 <= pct < 99.9 else None
+                with progress_lock:
+                    has_real_progress[0] = True
+                    best_pct[0] = max(best_pct[0], pct)
+                    ctx.report_stage("TRAINING", pct, eta_sec=eta_sec)
+
+        def _heartbeat() -> None:
+            while not stop_heartbeat.wait(timeout=3.0):
+                if ctx.is_cancelled:
+                    return
+                with progress_lock:
+                    if has_real_progress[0]:
+                        continue
+                    elapsed = max(0.0, time.monotonic() - train_start)
+                    ratio_t = elapsed / expected_sec
+                    if ratio_t <= 0.85:
+                        est_pct = 2.0 + 90.0 * ratio_t
+                    else:
+                        est_pct = 78.5 + 16.5 * (1.0 - math.exp(-(ratio_t - 0.85) * 2.0))
+                    est_pct = min(94.5, est_pct)
+                    est_eta = (
+                        max(1, int(expected_sec - elapsed))
+                        if elapsed < expected_sec
+                        else max(5, int(expected_sec * 0.15))
+                    )
+                    if est_pct <= best_pct[0]:
+                        continue
+                    best_pct[0] = est_pct
+                    try:
+                        ctx.report_stage("TRAINING", est_pct, eta_sec=est_eta)
+                    except Exception:
+                        return
+
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat,
+            name=f"brush-heartbeat-{ctx.job_id}",
+            daemon=True,
+        )
+        brush_env = dict(os.environ)
+        brush_env["RUST_LOG"] = "info"
+        brush_cache_dir = ctx.settings.resolved_data_dir / "brush_cache"
+        brush_cache_dir.mkdir(parents=True, exist_ok=True)
+
+        heartbeat_thread.start()
+        try:
+            rc = ctx.run_subprocess(
+                [
+                    brush_bin,
+                    str(poses.dataset_dir),
+                    "--total-steps",
+                    str(iterations),
+                    "--max-splats",
+                    str(max_splats),
+                    "--max-resolution",
+                    str(max_edge),
+                    "--sh-degree",
+                    "0",
+                    "--export-every",
+                    str(iterations),
+                    "--export-path",
+                    str(export_dir),
+                    "--export-name",
+                    "scene.ply",
+                ],
+                cwd=brush_cache_dir,
+                on_line=_on_line,
+                env=brush_env,
+            )
+        finally:
+            stop_heartbeat.set()
+            heartbeat_thread.join()
+
+        if rc != 0:
+            raise EngineError(
+                code="ERR_RECONSTRUCTION_FAILED",
+                message=f"Brush training exited with code {rc}",
+                details={"stage": "TRAINING", "exit_code": rc},
+            )
+
+        # Prefer the requested PLY so the COLMAP transform is applied before quantization.
+        candidates = sorted(export_dir.glob("*.ply")) + sorted(export_dir.glob("*.spz"))
+        if not candidates:
+            raise EngineError(
+                code="ERR_RECONSTRUCTION_FAILED",
+                message="Brush completed but no .ply or .spz export file was produced",
+                details={"export_dir": str(export_dir)},
+            )
+        splat_path = candidates[0]
+        if splat_path.suffix.lower() == ".ply":
+            splat_count = count_ply_vertices(splat_path)
+        else:
+            if poses.alignment is not None:
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Expected PLY for COLMAP alignment")
+            with splat_path.open("rb") as src:
+                compressed = src.read(2) == b"\x1f\x8b"
+                src.seek(0)
+                if compressed:
+                    with gzip.GzipFile(fileobj=src) as stream:
+                        header = stream.read(16)
+                else:
+                    header = src.read(16)
+            if len(header) != 16:
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Truncated SPZ header")
+            magic, version, splat_count = struct.unpack_from("<III", header)
+            if magic != SPZ_MAGIC or version not in (2, 3) or not splat_count:
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Invalid SPZ header")
+        ctx.report_stage("TRAINING", 100.0)
+        return TrainingResult(splat_path=splat_path, splat_count=splat_count, psnr=last_psnr[0])
+
+    def compress_export(
+        self,
+        ctx: JobContext,
+        frames: FrameExtractionResult,
+        poses: PoseEstimationResult,
+        training: TrainingResult,
+    ) -> ExportResult:
+        ctx.report_stage("EXPORTING", 20.0)
+        if not training.splat_path.is_file() or training.splat_path.stat().st_size == 0:
+            raise EngineError(
+                code="ERR_RECONSTRUCTION_FAILED",
+                message="Exported splat file is missing or empty",
+                details={"path": str(training.splat_path)},
+            )
+
+        effective_training = training
+        if training.splat_path.suffix.lower() == ".ply":
+            ctx.report_stage("EXPORTING", 40.0)
+            max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
+            spz_dest = training.splat_path.with_name("scene.spz")
+            stats, updated_alignment = convert_ply_to_spz(
+                training.splat_path,
+                spz_dest,
+                alignment=poses.alignment,
+                max_splats=max_splats,
+            )
+            if updated_alignment is not None:
+                poses.alignment = updated_alignment
+                poses.initial_camera = updated_alignment.initial_camera
+            ratio = (stats.input_bytes / stats.output_bytes) if stats.output_bytes > 0 else 0.0
+            ctx.log(
+                f"Canonicalized & compressed SPZ v3: {stats.input_splats} -> {stats.kept_splats} splats "
+                f"(pruned nonfinite={stats.pruned_nonfinite}, faint={stats.pruned_faint}, "
+                f"outliers={stats.pruned_outliers}, floaters={stats.pruned_floaters}, cap={stats.pruned_cap}), "
+                f"{stats.input_bytes / (1024 * 1024):.2f} MB -> {stats.output_bytes / (1024 * 1024):.2f} MB "
+                f"({ratio:.1f}x)"
+            )
+            effective_training = TrainingResult(
+                splat_path=spz_dest,
+                splat_count=stats.kept_splats,
+                psnr=training.psnr,
+            )
+
+        ctx.report_stage("EXPORTING", 80.0)
+        elapsed = max(0.01, time.monotonic() - ctx.started_monotonic)
+        result = finalize_space_export(
+            ctx,
+            frames=frames,
+            poses=poses,
+            training=effective_training,
+            duration_sec=elapsed,
+        )
+        ctx.report_stage("EXPORTING", 100.0)
+        return result
