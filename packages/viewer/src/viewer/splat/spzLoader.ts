@@ -2,41 +2,31 @@
  * Niantic SPZ loader (gzipped, quantized Gaussians), versions 2 and 3.
  * Decompression uses fflate (pure JS) so it never depends on WASM or DecompressionStream.
  * Coordinates are taken as stored (no RUB→RDF flip), matching what the KeepSpace Worker writes;
- * SH coefficients are kept in that same frame. For shDegree ≥ 1 the degree-1 bands (first 9 SH
- * bytes per splat) are kept for view-dependent color; degree 2/3 bands are skipped.
+ * SH coefficients are kept in that same frame, all degrees (1 / 2 / 3 → 9 / 24 / 45 bytes per
+ * splat). The DC color byte is stored raw ("sh_dc" domain): the shader decodes it unclamped.
  * SPZ：gzip 压缩的量化高斯格式（v2/v3），纯 JS 解压，零 WASM 依赖。
  */
 import { gunzipSync } from "fflate";
 import {
   allocSplatData,
-  clamp01,
   compactDeadSplats,
   computeBounds,
   normalizeQuat,
-  SH_C0,
-  SH1_BYTES,
+  shBytesPerSplat,
+  type ShDegree,
   type SplatData,
 } from "./splatData";
 
 const SPZ_MAGIC = 0x5053474e; // "NGSP"
-const COLOR_SCALE = 0.15;
 /** Header flag bit 0: splats were trained with antialiasing (Mip-Splatting style 2D filter). */
 export const SPZ_FLAG_ANTIALIASED = 0x1;
 
 /**
- * Every quantized SPZ byte maps to a fixed value, so decode via 256-entry tables instead of
- * 3 × Math.exp + 3 × color transforms per splat (≈ 6M transcendental calls for 1M splats).
+ * Every quantized SPZ scale byte maps to a fixed value, so decode via a 256-entry table instead
+ * of 3 × Math.exp per splat (≈ 3M transcendental calls for 1M splats).
  */
 const SCALE_LUT = new Float32Array(256);
-const COLOR_LUT = new Uint8Array(256);
-for (let b = 0; b < 256; b++) {
-  SCALE_LUT[b] = Math.exp(b / 16 - 10);
-  COLOR_LUT[b] = Math.round(clamp01(0.5 + SH_C0 * ((b / 255 - 0.5) / COLOR_SCALE)) * 255);
-}
-
-function shDim(degree: number): number {
-  return degree === 1 ? 3 : degree === 2 ? 8 : degree === 3 ? 15 : 0;
-}
+for (let b = 0; b < 256; b++) SCALE_LUT[b] = Math.exp(b / 16 - 10);
 
 export function isGzip(bytes: Uint8Array): boolean {
   return bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -65,18 +55,17 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   const scaleOff = o; o += n * 3;
   const rotOff = o; o += rotBytes;
   const shOff = o;
-  const shStride = shDim(shDegree) * 3;
+  const shStride = shBytesPerSplat(shDegree);
   o += n * shStride;
   if (o > raw.byteLength) throw new Error(`SPZ truncated: need ${o} bytes, have ${raw.byteLength}`);
 
   const out = allocSplatData(n);
   const { centers, scales, rotations, colors } = out;
-  if (shDegree >= 1) {
-    // Keep only the degree-1 bands (first 9 bytes per splat); degree 2/3 bands are dropped.
-    const sh1 = new Uint8Array(n * SH1_BYTES);
-    if (shStride === SH1_BYTES) sh1.set(raw.subarray(shOff, shOff + n * SH1_BYTES));
-    else for (let i = 0; i < n; i++) sh1.set(raw.subarray(shOff + i * shStride, shOff + i * shStride + SH1_BYTES), i * SH1_BYTES);
-    out.sh1 = sh1;
+  if (shStride > 0) {
+    // SPZ already stores SH exactly in the SplatData layout (per splat, coefficient-major,
+    // RGB interleaved, (byte - 128) / 128): one copy, so the gunzipped buffer can be freed.
+    out.shDegree = shDegree as ShDegree;
+    out.sh = raw.slice(shOff, shOff + n * shStride);
   }
   const posScale = 1 / (1 << fractionalBits);
   for (let i = 0; i < n; i++) {
@@ -86,7 +75,7 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
       if (v & 0x800000) v |= ~0xffffff; // sign-extend 24-bit
       centers[i * 3 + a] = v * posScale;
       scales[i * 3 + a] = SCALE_LUT[raw[scaleOff + i * 3 + a]!]!;
-      colors[i * 4 + a] = COLOR_LUT[raw[colorOff + i * 3 + a]!]!;
+      colors[i * 4 + a] = raw[colorOff + i * 3 + a]!; // raw DC byte ("sh_dc"), decoded unclamped on the GPU
     }
     colors[i * 4 + 3] = raw[alphaOff + i]!;
     decodeRotation(raw, rotOff, i, version, rotations);

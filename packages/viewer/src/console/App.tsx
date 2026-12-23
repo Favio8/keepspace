@@ -324,6 +324,7 @@ export function App(): JSX.Element {
         demo={demoActive}
         mockMode={worker.pairing?.mock_mode ?? worker.health?.mock_mode ?? false}
         pairing={online ? worker.pairing : null}
+        engines={online ? worker.engines : []}
         spaces={spaces}
         spacesLoaded={demoActive || worker.spacesLoaded || !online}
         selectedId={selectedId}
@@ -348,7 +349,7 @@ export function App(): JSX.Element {
         canWrite={online}
         canReconstruct={online}
         demo={demoActive}
-        engines={worker.pairing?.available_engines ?? []}
+        engines={online ? worker.engines : []}
         defaultEngine={worker.pairing?.engine ?? null}
         overlay={overlay}
         photoUrl={photoUrl}

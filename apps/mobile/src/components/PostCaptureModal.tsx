@@ -52,9 +52,9 @@ const PRESETS: Array<{ key: CapturePreset; label: string; hint: string }> = [
 ];
 
 const ENGINE_HINT: Record<EngineName, string> = {
-  brush: '真实 3DGS 重建',
+  brush: '本地核显 3DGS 重建',
   mock: '快速演示模型',
-  gsplat: 'CUDA 训练',
+  gsplat: '云端 GPU 极速 (MCMC+SH3)',
 };
 
 const EMPTY: string[] = [];

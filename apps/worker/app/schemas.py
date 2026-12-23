@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.config import EngineName
+
 # ---------------------------------------------------------------------------
 # Standard Error Envelope
 # ---------------------------------------------------------------------------
@@ -48,7 +50,7 @@ class SpaceAssets(BaseModel):
 class ReconstructionMeta(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    engine: Literal["mock", "brush", "gsplat"]
+    engine: EngineName
     preset: Literal["fast", "balanced", "high", "custom"]
     frames_used: int = Field(..., ge=0)
     splat_count: int = Field(..., ge=0)
@@ -143,7 +145,7 @@ class UploadInitRequest(BaseModel):
     location: SpaceLocation | None = None
     extract_audio: bool = True
     preset: Literal["fast", "balanced", "high", "custom"] = "balanced"
-    engine: Literal["mock", "brush"] | None = None
+    engine: EngineName | None = None
     # Checked explicitly in service so > 180 raises 400 ERR_VIDEO_TOO_LONG per CONTRACTS.md
     duration_sec: float | None = Field(default=None, ge=0.0)
 
@@ -293,7 +295,7 @@ class AttachmentUploadResponse(BaseModel):
 
 
 class ReconstructRequest(BaseModel):
-    engine: Literal["mock", "brush"] | None = None
+    engine: EngineName | None = None
     preset: Literal["fast", "balanced", "high", "custom"] | None = None
     target_frames: int | None = Field(default=None, ge=30, le=200)
     max_splats: int | None = Field(default=None, ge=100_000, le=1_500_000)

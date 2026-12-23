@@ -18,6 +18,7 @@ from app.config import Settings
 from app.db import WorkerDB
 from app.engines import get_engine
 from app.engines.base import STAGE_LABELS, EngineError, JobCancelledError, JobContext
+from app.engines.colab_engine import recover_colab_leases
 from app.errors import KeepSpaceError
 from app.schemas import JobCancelResponse, JobStatus, ReconstructRequest, ReconstructResponse
 from app.storage import storage_lock
@@ -61,6 +62,7 @@ class JobRunner:
         with self._lock:
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 return
+            recover_colab_leases(self.settings)
             interrupted = self.db.fail_interrupted_jobs(STAGE_LABELS["FAILED"])
             if interrupted:
                 logger.warning("Marked %d interrupted jobs as failed", interrupted)
@@ -112,7 +114,7 @@ class JobRunner:
         upload_id: str | None = None,
         sha256: str | None = None,
     ) -> dict[str, Any]:
-        params = self.settings.resolve_preset_params(preset)
+        params = self.settings.resolve_preset_params(preset, engine=engine_name)
         work_dir = self._job_work_dir(job_id)
         self.start()
         job = self.db.create_job(
@@ -194,6 +196,7 @@ class JobRunner:
         preset = req.preset or manifest.reconstruction.preset or self.settings.default_preset
         params = self.settings.resolve_preset_params(
             preset,
+            engine=engine_name,
             target_frames=req.target_frames,
             max_splats=req.max_splats,
             iterations=req.iterations,

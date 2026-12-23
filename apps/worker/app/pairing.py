@@ -23,6 +23,7 @@ from fastapi import Request
 
 from app import __version__
 from app.config import Settings
+from app.engines.colab_engine import colab_available
 from app.errors import KeepSpaceError
 from app.media import resolve_binary
 from app.schemas import PairingInfoResponse
@@ -258,9 +259,13 @@ class PairingManager:
 
     def available_engines(self) -> list[str]:
         cfg = self.settings
-        if all(resolve_binary(path) for path in (cfg.ffmpeg_path, cfg.colmap_path, cfg.brush_path)):
-            return ["mock", "brush"]
-        return ["mock"]
+        engines = ["mock"]
+        if resolve_binary(cfg.ffmpeg_path) and resolve_binary(cfg.colmap_path):
+            if resolve_binary(cfg.brush_path):
+                engines.append("brush")
+            if cfg.colab_enabled and colab_available(cfg.colab_wsl_distro):
+                engines.append("gsplat")
+        return engines
 
     def _sample_telemetry(self) -> _Telemetry:
         with self._telemetry_lock:

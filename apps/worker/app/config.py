@@ -12,7 +12,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 WORKER_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = WORKER_ROOT.parent.parent
 
-EngineName = Literal["mock", "brush"]
+EngineName = Literal["mock", "brush", "gsplat"]
 PresetName = Literal["fast", "balanced", "high", "custom"]
 
 
@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     ffmpeg_path: str = Field(default="ffmpeg")
     colmap_path: str = Field(default="colmap")
     brush_path: str = Field(default="brush")
+
+    colab_enabled: bool = True
+    colab_gpu: Literal["T4", "L4", "G4", "A100", "H100"] = "A100"
+    colab_wsl_distro: str = ""
+    colab_timeout_sec: int = Field(default=1800, gt=0)
 
     # Intel iGPU-friendly balanced defaults (PRD Section 3.3 & 5.4)
     default_preset: PresetName = Field(default="balanced")
@@ -105,6 +110,7 @@ class Settings(BaseSettings):
         self,
         preset: str | None = None,
         *,
+        engine: str | None = None,
         target_frames: int | None = None,
         max_splats: int | None = None,
         iterations: int | None = None,
@@ -127,11 +133,11 @@ class Settings(BaseSettings):
                 "sh_degree": self.sh_degree,
             },
             "high": {
-                "target_frames": 130,
+                "target_frames": 120,
                 "max_image_edge": 1600,
                 "max_splats": 800_000,
                 "iterations": 12_000,
-                "sh_degree": self.sh_degree,
+                "sh_degree": 3,
             },
             "custom": {
                 "target_frames": self.target_frames,
@@ -141,7 +147,16 @@ class Settings(BaseSettings):
                 "sh_degree": self.sh_degree,
             },
         }
-        params = dict(presets.get(chosen, presets["balanced"]))
+        if (engine or self.reconstruction_engine) == "gsplat":
+            keys = ("target_frames", "max_image_edge", "max_splats", "iterations", "sh_degree")
+            budgets = {
+                "fast": (60, 1280, 400_000, 5_000, 2),
+                "balanced": (100, 1600, 800_000, 12_000, 3),
+                "high": (150, 1920, 1_200_000, 20_000, 3),
+            }
+            params = dict(zip(keys, budgets.get(chosen, budgets["balanced"]), strict=True))
+        else:
+            params = dict(presets.get(chosen, presets["balanced"]))
         if target_frames is not None:
             params["target_frames"] = max(30, min(200, target_frames))
         if max_splats is not None:

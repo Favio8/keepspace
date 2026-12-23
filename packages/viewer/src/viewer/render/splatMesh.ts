@@ -1,11 +1,12 @@
 /**
  * Three.js mesh that renders a SplatData buffer with the custom WebGL2 Gaussian shader.
- * Per-splat data lives in textures (center, 3D covariance, color, optional degree-1 SH); an instanced
- * quad attribute carries the depth-sorted splat index, re-sorted when the view changes.
+ * Per-splat data lives in textures (center, 3D covariance, color, optional SH degree 1–3 as
+ * RGBA32UI); an instanced quad attribute carries the depth-sorted splat index, re-sorted when
+ * the view changes.
  * 基于 Three.js 自研 WebGL2 高斯泼溅渲染：浮点纹理存储高斯参数 + 实例化四边形 + 深度排序。
  */
 import * as THREE from "three";
-import type { SplatData } from "../splat/splatData";
+import { shBytesPerSplat, type SplatData } from "../splat/splatData";
 import { QUAD_SIGMA, splatFragmentShader, splatVertexShader, TEX_WIDTH } from "./splatShaders";
 import { SplatSorter } from "./sorter";
 
@@ -23,10 +24,21 @@ function dataTexture(
   return tex;
 }
 
+/** RGBA32UI texture (`usampler2D`): integer formats are never filterable, so Nearest only. */
+function uintTexture(data: Uint32Array, width: number, height: number): THREE.DataTexture {
+  const tex = new THREE.DataTexture(data, width, height, THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
+  tex.internalFormat = "RGBA32UI";
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
  * Drops the CPU-side copy once three.js has uploaded the texture (≈52 B per splat for the
- * padded center / covariance / color arrays). The GPU copy is all the renderer needs; after a
- * WebGL context loss `SplatMesh.reupload()` rebuilds the arrays from `SplatData`.
+ * padded center / covariance / color arrays, + 16–48 B of SH). The GPU copy is all the renderer
+ * needs; after a WebGL context loss `SplatMesh.reupload()` rebuilds the arrays from `SplatData`.
  */
 function releaseAfterUpload(tex: THREE.DataTexture): void {
   tex.onUpdate = () => {
@@ -38,8 +50,8 @@ interface TextureArrays {
   centers: Float32Array;
   covs: Float32Array;
   colors: Uint8Array;
-  /** Degree-1 SH: 3 RGBA8 texels per splat (bands 0, 1, 2 in .rgb), or null for SH0 scenes. */
-  sh1: Uint8Array | null;
+  /** SH bytes packed into RGBA32UI texels (`shDegree` texels per splat), or null for SH0. */
+  sh: Uint32Array | null;
   centerH: number;
   covH: number;
   shH: number;
@@ -59,32 +71,40 @@ function buildTextureArrays(data: SplatData): TextureArrays {
   buildCovariances(data, covs);
   const colors = new Uint8Array(TEX_WIDTH * centerH * 4);
   colors.set(data.colors.subarray(0, n * 4));
-  const shH = Math.max(1, Math.ceil((n * 3) / TEX_WIDTH));
-  const sh1 = data.sh1 ? buildSh1Texels(data.sh1, n, shH) : null;
-  return { centers, covs, colors, sh1, centerH, covH, shH };
+  const degree = effectiveShDegree(data);
+  const shH = Math.max(1, Math.ceil((n * degree) / TEX_WIDTH));
+  const sh = degree > 0 ? buildShTexels(data.sh!, n, degree, shH) : null;
+  return { centers, covs, colors, sh, centerH, covH, shH };
 }
 
-/** Spreads the 9 SH1 bytes per splat over 3 RGBA texels (texel 3i + k = band k RGB, A unused). */
-function buildSh1Texels(src: Uint8Array, n: number, height: number): Uint8Array {
-  const out = new Uint8Array(TEX_WIDTH * height * 4);
-  for (let i = 0; i < n; i++) {
-    const s = i * 9;
-    const o = i * 12;
-    out[o] = src[s]!; out[o + 1] = src[s + 1]!; out[o + 2] = src[s + 2]!;
-    out[o + 4] = src[s + 3]!; out[o + 5] = src[s + 4]!; out[o + 6] = src[s + 5]!;
-    out[o + 8] = src[s + 6]!; out[o + 9] = src[s + 7]!; out[o + 10] = src[s + 8]!;
+/** SH degree actually renderable: 0 when the bands are missing or shorter than declared. */
+function effectiveShDegree(data: SplatData): number {
+  const d = data.shDegree;
+  return d > 0 && data.sh && data.sh.length >= data.count * shBytesPerSplat(d) ? d : 0;
+}
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/**
+ * Packs each splat's SH block (9 / 24 / 45 bytes for degree 1 / 2 / 3) into `degree` RGBA32UI
+ * texels of 16 bytes (4 bytes per uint, little-endian: block byte j sits in uint j >> 2 at bit
+ * 8·(j & 3)). Degree 1 → 1 texel (16 B), 2 → 2 texels (32 B), 3 → 3 texels (48 B) per splat.
+ */
+export function buildShTexels(src: Uint8Array, n: number, degree: number, height: number): Uint32Array {
+  const stride = shBytesPerSplat(degree);
+  const block = degree * 16;
+  const words = new Uint32Array(TEX_WIDTH * height * 4);
+  if (LITTLE_ENDIAN) {
+    const bytes = new Uint8Array(words.buffer);
+    for (let i = 0; i < n; i++) bytes.set(src.subarray(i * stride, (i + 1) * stride), i * block);
+    return words;
   }
-  return out;
-}
-
-/** 1×1 placeholder bound to `uSh1` for SH0 scenes (never sampled: `uHasSh1` is 0). */
-function dummySh1Texture(): THREE.DataTexture {
-  const tex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  return tex;
+  for (let i = 0; i < n; i++) {
+    const s = i * stride;
+    const o = (i * block) >> 2;
+    for (let j = 0; j < stride; j++) words[o + (j >> 2)]! |= src[s + j]! << ((j & 3) * 8);
+  }
+  return words;
 }
 
 /** Σ = R S Sᵀ Rᵀ, written as 6 unique values (xx, xy, xz, yy | yz, zz) into two RGBA texels. */
@@ -113,23 +133,29 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
   private readonly indexAttr: THREE.InstancedBufferAttribute;
   /** Per-splat data textures (CPU copy released after upload, rebuilt by `reupload()`). */
   private readonly textures: THREE.DataTexture[];
-  /** `uSh1`: the real SH1 texture (`textures[3]`) or a 1×1 dummy for SH0 scenes. */
+  /** `uSh`: the real SH texture (`textures[3]`) or a 1×1 RGBA32UI dummy for SH0 scenes. */
   private readonly shTexture: THREE.DataTexture;
   private readonly drawSize = new THREE.Vector2();
-  private readonly sortView = new THREE.Matrix4();
   private readonly invWorld = new THREE.Matrix4();
+  private readonly sortView = new THREE.Matrix4();
 
   constructor(data: SplatData) {
     const n = data.count;
-    const { centers, covs, colors, sh1, centerH, covH, shH } = buildTextureArrays(data);
+    const { centers, covs, colors, sh, centerH, covH, shH } = buildTextureArrays(data);
 
     const textures = [
       dataTexture(centers, centerH, THREE.FloatType),
       dataTexture(covs, covH, THREE.FloatType),
       dataTexture(colors, centerH, THREE.UnsignedByteType),
     ];
-    if (sh1) textures.push(dataTexture(sh1, shH, THREE.UnsignedByteType));
-    const shTexture = sh1 ? textures[3]! : dummySh1Texture();
+    let shTexture: THREE.DataTexture;
+    if (sh) {
+      shTexture = uintTexture(sh, TEX_WIDTH, shH);
+      releaseAfterUpload(shTexture);
+      textures.push(shTexture);
+    } else {
+      shTexture = uintTexture(new Uint32Array(4), 1, 1); // keeps its 16 bytes for context restores
+    }
 
     const geometry = new THREE.InstancedBufferGeometry();
     const k = QUAD_SIGMA;
@@ -154,8 +180,9 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
         uCenters: { value: textures[0] },
         uCovariances: { value: textures[1] },
         uColors: { value: textures[2] },
-        uSh1: { value: shTexture },
-        uHasSh1: { value: sh1 ? 1 : 0 },
+        uSh: { value: shTexture },
+        uShDegree: { value: sh ? data.shDegree : 0 },
+        uColorDomain: { value: data.colorDomain === "srgb" ? 0 : 1 },
         // Camera position in the mesh's local frame (SH directions live in the stored splat frame).
         uCameraPos: { value: new THREE.Vector3() },
         uViewport: { value: new THREE.Vector2(1, 1) },
@@ -229,16 +256,16 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
     return this.material.uniforms.uOpacity!.value as number;
   }
 
-  /** True when the scene carries degree-1 SH (view-dependent color). */
-  get hasSh1(): boolean {
-    return this.material.uniforms.uHasSh1!.value === 1;
+  /** SH degree rendered (0 = view-independent color; 1–3 = view-dependent bands). */
+  get shDegree(): number {
+    return this.material.uniforms.uShDegree!.value as number;
   }
 
   private beforeRender(renderer: THREE.WebGLRenderer, camera: THREE.Camera): void {
     renderer.getDrawingBufferSize(this.drawSize);
     const u = this.material.uniforms;
     (u.uViewport!.value as THREE.Vector2).copy(this.drawSize);
-    if (this.hasSh1) {
+    if (this.shDegree > 0) {
       // three.js has refreshed both world matrices for this frame before onBeforeRender.
       this.invWorld.copy(this.matrixWorld).invert();
       (u.uCameraPos!.value as THREE.Vector3).setFromMatrixPosition(camera.matrixWorld).applyMatrix4(this.invWorld);
@@ -256,14 +283,14 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
   /** Marks GPU textures, buffers and the program dirty (used after a WebGL context restore). */
   reupload(): void {
     // The CPU copies were released after the first upload: rebuild them from SplatData.
-    const { centers, covs, colors, sh1 } = buildTextureArrays(this.data);
-    const arrays = sh1 ? [centers, covs, colors, sh1] : [centers, covs, colors];
+    const { centers, covs, colors, sh } = buildTextureArrays(this.data);
+    const arrays: Array<Float32Array | Uint8Array | Uint32Array> = sh ? [centers, covs, colors, sh] : [centers, covs, colors];
     this.textures.forEach((t, k) => {
       (t.image as { data: unknown }).data = arrays[k];
       releaseAfterUpload(t);
       t.needsUpdate = true;
     });
-    if (this.shTexture !== this.textures[3]) this.shTexture.needsUpdate = true; // dummy keeps its 4 bytes
+    if (this.shTexture !== this.textures[3]) this.shTexture.needsUpdate = true; // dummy keeps its 16 bytes
     this.indexAttr.clearUpdateRanges();
     this.indexAttr.needsUpdate = true;
     const pos = this.geometry.getAttribute("position");

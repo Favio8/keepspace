@@ -8,6 +8,9 @@
  *    → pixels rendered → PIN_PLACED on a surface tap → ERR_NO_SURFACE_HIT on an empty-sky tap
  *    → CAMERA_SAVE_DEFAULT round trip → ERR_INVALID_MESSAGE on a bad message.
  *    + unaligned-header PLY (64 KB scratch reader) renders.
+ *    + Round 2: unclamped HDR DC (SPZ + PLY), SH degree 2 / 3 vs the exact Sloan reference from
+ *      two directions (SPZ v3 + PLY 24 / 45 f_rest), WebGL context loss → reupload, .splat sRGB
+ *      domain, screen-space bounding-box edge cull, close-range capture camera honoured.
  *    + SH degree 1 view-dependent color: synthetic SPZ v3 (shDegree 1 and 3) and PLY f_rest
  *      scenes render red from +Z and blue from −Z; an SH0 control looks identical from both.
  * 2. dist/ Desktop Console with no Worker: offline panel → "预览演示空间" → demo renders,
@@ -38,9 +41,39 @@ const CHROME = [
 if (!CHROME) throw new Error("No Chrome/Edge found; set CHROME_PATH");
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".ply": "application/octet-stream" };
+
+/**
+ * Minimal fake Worker under /fakeworker: a node whose /api/health advertises the "gsplat" cloud
+ * engine (engines_available) and one space with a real PSNR, for the console labeling checks.
+ */
+const FAKE_SPACE_ID = "sp_gsplat_01";
+const fakeReconstruction = { engine: "gsplat", preset: "high", frames_used: 130, splat_count: 9750, psnr: 29.43, duration_sec: 412, created_at: "2026-12-22T23:00:00+08:00" };
+function fakeWorker(rel, res) {
+  const json = (body) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+  const demoManifest = JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
+  const splat = `/vault/${FAKE_SPACE_ID}/scene.ply`;
+  if (rel === "/api/health") return json({ status: "ok", version: "1.0.0", engine: "brush", mock_mode: false, engines_available: ["brush", "gsplat", "mock"] });
+  if (rel === "/api/pairing/info") {
+    return json({ node_name: "verify-node", lan_ip: "127.0.0.1", port: 0, base_url: "http://127.0.0.1", token: "verify-token", qr_payload: "keepspace://pair", engine: "brush", mock_mode: false,
+      available_engines: ["mock", "brush"], gpu_info: "Fake GPU", cpu_percent: 3, memory_percent: 40, disk_free_bytes: 1e11, disk_total_bytes: 5e11, vault_path: "/vault", version: "1.0.0" });
+  }
+  if (rel === "/api/spaces") {
+    return json({ total: 1, spaces: [{ id: FAKE_SPACE_ID, title: "gsplat 云端重建", captured_at: "2026-12-22T23:00:00+08:00", location: null, cover_url: null, splat_url: splat, ambient_audio_url: null, pin_count: 0, has_raw_video: true, reconstruction: fakeReconstruction }] });
+  }
+  if (rel === `/api/spaces/${FAKE_SPACE_ID}`) {
+    return json({ schema_version: "1.0", id: FAKE_SPACE_ID, title: "gsplat 云端重建", captured_at: "2026-12-22T23:00:00+08:00", location: null,
+      assets: { splat: "scene.ply", ambient_audio: null, cover: null, raw_video: "raw.mp4" }, reconstruction: fakeReconstruction,
+      initial_camera: demoManifest.initial_camera, pins: [], has_raw_video: true, urls: { splat, ambient_audio: null, cover: null, raw_video: null } });
+  }
+  if (rel === "/api/jobs") return json({ jobs: [] });
+  if (rel === splat) return res.writeHead(200, { "Content-Type": "application/octet-stream" }).end(readFileSync(join(root, "dist/demo/scene.ply")));
+  res.writeHead(404, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { code: "ERR_NOT_FOUND", message: rel } }));
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://x");
   let rel = decodeURIComponent(url.pathname);
+  if (rel.startsWith("/fakeworker/")) return fakeWorker(rel.slice("/fakeworker".length), res);
   const base = rel.startsWith("/embed/") ? join(root, "dist-embed") : join(root, "dist");
   rel = rel.replace(/^\/embed\//, "/");
   if (rel.endsWith("/")) rel += "index.html";
@@ -251,7 +284,11 @@ const shBands = (dead) => {
   return [[0.9, -0.9, 0.9], dead ? z.map((v) => -v) : z, [-0.9, 0.9, -0.9]];
 };
 
-/** SPZ v3 of `shScenePoints()` with `shDegree` (0..3); degree ≥ 2 bands are filled with junk. */
+/**
+ * SPZ v3 of `shScenePoints()` with `shDegree` (0..3). Degree ≥ 2 bands are zero on live splats
+ * (so the ±Z colors stay those of degree 1) and junk on dead ones (catches a misaligned
+ * 24 / 45-byte compaction stride).
+ */
 function encodeShSpz(shDegree) {
   const pts = shScenePoints();
   const n = pts.length;
@@ -280,13 +317,13 @@ function encodeShSpz(shDegree) {
     out.writeUInt32LE((3 << 30) >>> 0, rot + i * 4); // identity: largest = w, others 0
     const b = shBands(dead);
     for (let k = 0; k < dim; k++) {
-      for (let c = 0; c < 3; c++) out[sh + (i * dim + k) * 3 + c] = k < 3 ? q(b[k][c]) : (k + c) % 2 ? 255 : 0;
+      for (let c = 0; c < 3; c++) out[sh + (i * dim + k) * 3 + c] = k < 3 ? q(b[k][c]) : !dead ? 128 : (k + c) % 2 ? 255 : 0;
     }
   });
   return gzipSync(out);
 }
 
-/** Standard 3DGS PLY of `shScenePoints()` with 45 channel-major f_rest (degree 3, K = 15). */
+/** Standard 3DGS PLY of `shScenePoints()` with 45 channel-major f_rest (degree 3, K = 15; bands ≥ 2 zero on live splats). */
 function encodeShPly() {
   const pts = shScenePoints();
   const K = 15;
@@ -299,7 +336,7 @@ function encodeShPly() {
     row[0] = p[0]; row[1] = p[1]; row[2] = p[2];
     const b = shBands(dead);
     for (let c = 0; c < 3; c++) {
-      for (let j = 0; j < K; j++) row[6 + c * K + j] = j < 3 ? b[j][c] : (j + c) % 2 ? 0.9 : -0.9;
+      for (let j = 0; j < K; j++) row[6 + c * K + j] = j < 3 ? b[j][c] : !dead ? 0 : (j + c) % 2 ? 0.9 : -0.9;
     }
     const o = 6 + 3 * K;
     row[o] = dead ? -30 : 4; // logit opacity
@@ -339,6 +376,157 @@ function tilePly(ply, times) {
   }
   const header = Buffer.from(head.slice(0, end).replace(/element vertex \d+/, `element vertex ${count}`), "latin1");
   return { ply: Buffer.concat([header, out]), count };
+}
+
+// ---------------- Round 2 fixtures: analytic SH 0–3, HDR DC, edge cull, .splat ----------------
+const SH_C0 = 0.28209479177387814;
+const SH_C1 = 0.4886025119029199;
+const SH_C2 = [1.0925484305920792, -1.0925484305920792, 0.31539156525252005, -1.0925484305920792, 0.5462742152960396];
+const SH_C3 = [-0.5900435899266435, 2.890611442640554, -0.4570457994644658, 0.3731763325901154, -0.4570457994644658, 1.445305721320277, -0.5900435899266435];
+const SH_DIM = [0, 3, 8, 15];
+const qSh = (v) => Math.max(0, Math.min(255, Math.round(v * 128 + 128)));
+const dqSh = (v) => (qSh(v) - 128) / 128;
+const dcByte = (fdc) => Math.max(0, Math.min(255, Math.round((fdc * 0.15 + 0.5) * 255)));
+const norm3 = (v) => { const l = Math.hypot(...v); return v.map((x) => x / l); };
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+/**
+ * Reference real-SH evaluation, transcribed from INRIA 3DGS `utils/sh_utils.py::eval_sh` (same
+ * terms as Brush `sh.wgsl` / gsplat `eval_sh`): rest[k] = 3DGS f_rest coefficient k (RGB),
+ * d = normalize(splat − eye). Returns the SH contribution (without the 0.5 + C0·dc base).
+ */
+function evalShRef(degree, rest, d) {
+  const [x, y, z] = d;
+  const basis = [];
+  if (degree >= 1) basis.push(-SH_C1 * y, SH_C1 * z, -SH_C1 * x);
+  if (degree >= 2) {
+    const xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
+    basis.push(SH_C2[0] * xy, SH_C2[1] * yz, SH_C2[2] * (2 * zz - xx - yy), SH_C2[3] * xz, SH_C2[4] * (xx - yy));
+    if (degree >= 3) {
+      basis.push(
+        SH_C3[0] * y * (3 * xx - yy), SH_C3[1] * xy * z, SH_C3[2] * y * (4 * zz - xx - yy),
+        SH_C3[3] * z * (2 * zz - 3 * xx - 3 * yy), SH_C3[4] * x * (4 * zz - xx - yy),
+        SH_C3[5] * z * (xx - yy), SH_C3[6] * x * (xx - 3 * yy),
+      );
+    }
+  }
+  const out = [0, 0, 0];
+  basis.forEach((bk, k) => { for (let c = 0; c < 3; c++) out[c] += bk * rest[k][c]; });
+  return out;
+}
+
+/** Display color the viewer must produce: max(0.5 + C0·dc + SH, 0), saturated by the 8-bit target. */
+function expectedRgb(dcBytes, degree, rest, d) {
+  const sh = evalShRef(degree, rest.map((k) => k.map(dqSh)), d);
+  return [0, 1, 2].map((c) => Math.round(Math.min(1, Math.max(0, 0.5 + SH_C0 * ((dcBytes[c] / 255 - 0.5) / 0.15) + sh[c])) * 255));
+}
+
+/**
+ * Dense, fully opaque wall of isotropic splats in the plane through the origin perpendicular to
+ * `normal` (a camera on that normal sees it head-on, so the screen center has d ≈ −normal).
+ * Every 4th splat is dead (α = 0) with different SH, catching a wrong compaction stride.
+ */
+function wallPoints(normal, { grid = 64, half = 0.9 } = {}) {
+  const n = norm3(normal);
+  const helper = Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  const u = norm3(cross3(helper, n));
+  const v = cross3(n, u);
+  const pts = [];
+  for (let gy = 0; gy < grid; gy++) {
+    for (let gx = 0; gx < grid; gx++) {
+      const s = (gx / (grid - 1) - 0.5) * 2 * half, t = (gy / (grid - 1) - 0.5) * 2 * half;
+      pts.push({ p: [0, 1, 2].map((a) => s * u[a] + t * v[a]), dead: (gy * grid + gx) % 4 === 3 });
+    }
+  }
+  return { pts, sigma: (2 * half) / (grid - 1) * 0.9 };
+}
+
+/** SPZ v3 wall: live splats use `dc` (3 bytes) + `rest` (SH_DIM[degree] × RGB coefficients). */
+function encodeWallSpz({ normal, degree, dc, rest, deadRest }) {
+  const { pts, sigma } = wallPoints(normal);
+  const n = pts.length;
+  const dim = SH_DIM[degree];
+  const fb = 12;
+  const out = Buffer.alloc(16 + n * (9 + 1 + 3 + 3 + 4 + dim * 3));
+  out.writeUInt32LE(0x5053474e, 0); out.writeUInt32LE(3, 4); out.writeUInt32LE(n, 8);
+  out.writeUInt8(degree, 12); out.writeUInt8(fb, 13); out.writeUInt8(0, 14);
+  const pos = 16, alpha = pos + n * 9, color = alpha + n, scale = color + n * 3, rot = scale + n * 3, sh = rot + n * 4;
+  const scaleByte = Math.round((Math.log(sigma) + 10) * 16);
+  pts.forEach(({ p, dead }, i) => {
+    for (let a = 0; a < 3; a++) {
+      const v = Math.round(p[a] * (1 << fb)) & 0xffffff;
+      out[pos + (i * 3 + a) * 3] = v & 0xff; out[pos + (i * 3 + a) * 3 + 1] = (v >> 8) & 0xff; out[pos + (i * 3 + a) * 3 + 2] = (v >> 16) & 0xff;
+      out[color + i * 3 + a] = dead ? 255 - dc[a] : dc[a];
+      out[scale + i * 3 + a] = scaleByte;
+    }
+    out[alpha + i] = dead ? 0 : 255;
+    out.writeUInt32LE((3 << 30) >>> 0, rot + i * 4);
+    const r = dead ? deadRest : rest;
+    for (let k = 0; k < dim; k++) for (let c = 0; c < 3; c++) out[sh + (i * dim + k) * 3 + c] = qSh(r[k][c]);
+  });
+  return gzipSync(out);
+}
+
+/** 3DGS PLY wall with f_dc (from the same DC bytes) and 3·SH_DIM[degree] channel-major f_rest. */
+function encodeWallPly({ normal, degree, dc, rest, deadRest }) {
+  const { pts, sigma } = wallPoints(normal);
+  const K = SH_DIM[degree];
+  const props = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", ...Array.from({ length: 3 * K }, (_, i) => `f_rest_${i}`),
+    "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+  const header = `ply\nformat binary_little_endian 1.0\nelement vertex ${pts.length}\n${props.map((p) => `property float ${p}`).join("\n")}\nend_header\n`;
+  const body = new Float32Array(pts.length * props.length);
+  // f_dc whose SPZ DC byte equals `dc` exactly (byte = round((f·0.15 + 0.5)·255)).
+  const fdc = dc.map((b) => (b / 255 - 0.5) / 0.15);
+  pts.forEach(({ p, dead }, i) => {
+    const row = new Array(props.length).fill(0);
+    row[0] = p[0]; row[1] = p[1]; row[2] = p[2];
+    for (let c = 0; c < 3; c++) row[3 + c] = dead ? -fdc[c] : fdc[c];
+    const r = dead ? deadRest : rest;
+    for (let c = 0; c < 3; c++) for (let j = 0; j < K; j++) row[6 + c * K + j] = r[j][c];
+    const o = 6 + 3 * K;
+    row[o] = dead ? -30 : 12;
+    row[o + 1] = row[o + 2] = row[o + 3] = Math.log(sigma);
+    row[o + 4] = 1;
+    body.set(row, i * props.length);
+  });
+  return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(body.buffer)]);
+}
+
+/** antimatter15 .splat (32 B/splat) wall with a direct RGBA8 display color. */
+function encodeWallSplat(normal, rgba) {
+  const { pts, sigma } = wallPoints(normal);
+  const live = pts.filter((p) => !p.dead);
+  const out = Buffer.alloc(live.length * 32);
+  live.forEach(({ p }, i) => {
+    const o = i * 32;
+    out.writeFloatLE(p[0], o); out.writeFloatLE(p[1], o + 4); out.writeFloatLE(p[2], o + 8);
+    out.writeFloatLE(sigma, o + 12); out.writeFloatLE(sigma, o + 16); out.writeFloatLE(sigma, o + 20);
+    rgba.forEach((v, c) => { out[o + 24 + c] = v; });
+    out[o + 28] = 255; out[o + 29] = 128; out[o + 30] = 128; out[o + 31] = 128; // w = 1
+  });
+  return out;
+}
+
+/** Deterministic pseudo-random SH coefficients in [−amp, amp]. */
+function seededRest(count, seed, amp) {
+  let s = seed >>> 0;
+  const rnd = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 2 ** 32) * 2 - 1;
+  return Array.from({ length: count }, () => [rnd() * amp, rnd() * amp, rnd() * amp]);
+}
+
+/**
+ * One large opaque white splat at view-space x such that its center projects to NDC x = 1.35 for
+ * a camera at (0, 0, 3) looking at the origin (fov 50°, 1440×900): outside the old 1.2·w center
+ * cull, but its 3.33σ footprint still covers the right edge of the screen.
+ */
+function encodeEdgeSplatPly(ndcX, aspect, sigma) {
+  const tanHalf = Math.tan((50 * Math.PI) / 360);
+  const x = ndcX * 3 * tanHalf * aspect;
+  const props = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+  const header = `ply\nformat binary_little_endian 1.0\nelement vertex 1\n${props.map((p) => `property float ${p}`).join("\n")}\nend_header\n`;
+  const fdc = (1 - 0.5) / SH_C0; // base 1.0 = white
+  const row = new Float32Array([x, 0, 0, fdc, fdc, fdc, 12, Math.log(sigma), Math.log(sigma), Math.log(sigma), 1, 0, 0, 0]);
+  return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(row.buffer)]);
 }
 
 // ---------------- 1. single-file embed.html + bridge ----------------
@@ -481,7 +669,7 @@ function tilePly(ply, times) {
   const sh3Spz = encodeShSpz(3);
   const spz3Front = await viewSh(sh3Spz, "sh3_spz_front", "spz", 3);
   const spz3Back = await viewSh(sh3Spz, "sh3_spz_back", "spz", -3);
-  check("SPZ shDegree 3: degree-1 bands extracted from the 45-byte stride",
+  check("SPZ shDegree 3 (45-byte stride, junk-SH dead splats compacted): degree-1 view colors intact",
     redFront(spz3Front) && blueBack(spz3Back), `+Z ${fmtRgb(spz3Front)} → −Z ${fmtRgb(spz3Back)}`);
 
   const sh1Ply = encodeShPly();
@@ -497,6 +685,128 @@ function tilePly(ply, times) {
   const gray = (v) => Math.max(...v.rgb) - Math.min(...v.rgb) < 12 && v.rgb[0] > 90;
   check("SH degree 0 control: identical gray from both sides (no SH path)",
     !sh0Front.err && !sh0Back.err && sh0Delta <= 6 && gray(sh0Front) && gray(sh0Back), `+Z ${fmtRgb(sh0Front)} vs −Z ${fmtRgb(sh0Back)}`);
+
+  // ================= Round 2: HDR DC, SH degree 2 / 3 analytic, edge cull, .splat, close camera =================
+  const loadStream = async (bytes, spaceId, format, cam, waitMs = 1600) => {
+    await p.evaluate("window.__out.length = 0; 0");
+    await p.evaluate(`window.__ksStreamStart(${bytes.length})`);
+    const b64 = bytes.toString("base64");
+    for (let o = 0; o < b64.length; o += 1 << 20) await p.evaluate(`window.__ksStreamChunk(${JSON.stringify(b64.slice(o, o + (1 << 20)))})`);
+    await p.evaluate(`window.__ksStreamFinish(${JSON.stringify({ spaceId, splatUrl: "", splatFormat: format, initialCamera: cam, pins: [] })})`);
+    await new Promise((r) => setTimeout(r, waitMs));
+    const err = await p.evaluate("window.__out.find(m=>m.type==='ERROR')");
+    return err ? JSON.stringify(err.payload) : null;
+  };
+  const CENTER_RECT = [704, 434, 32, 32];
+  /** Renders a wall seen head-on from `3·normal` and returns the mean RGB at screen center. */
+  const viewWall = async (bytes, spaceId, format, normal) => {
+    const n = norm3(normal);
+    const up = Math.abs(n[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+    const err = await loadStream(bytes, spaceId, format, { position: n.map((v) => v * 3), target: [0, 0, 0], up, fov: 50 });
+    const rgb = await p.meanRgb(await p.screenshot(`r2-${spaceId}.png`), CENTER_RECT);
+    return { rgb, err };
+  };
+  const maxDiff = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  const RGB_TOL = 6;
+
+  // ---- P0-2: unclamped HDR DC. R: base 1.30 + SH −0.30 → 1.00 (old clamp-first: 0.70);
+  //      G: base −0.29 + SH +0.45 → 0.16 (old: 0.45); B: base 0.50, no SH. ----
+  {
+    const normal = [0, 0, 1]; // camera on +Z → d = (0, 0, −1): degree-1 term = −C1 · k1
+    const dc = [dcByte((1.3 - 0.5) / SH_C0), 20, 128];
+    const rest = [[0, 0, 0], [0.3 / SH_C1, -0.921, 0], [0, 0, 0]];
+    const deadRest = [[0.9, 0.9, 0.9], [-0.9, 0.9, -0.9], [0.9, -0.9, 0.9]];
+    const d = [0, 0, -1];
+    const want = expectedRgb(dc, 1, rest, d);
+    const restQ = rest.map((k) => k.map(dqSh));
+    const sh = evalShRef(1, restQ, d);
+    const clampFirst = [0, 1, 2].map((c) => Math.round(Math.min(1, Math.max(0, Math.min(1, Math.max(0, 0.5 + SH_C0 * ((dc[c] / 255 - 0.5) / 0.15))) + sh[c])) * 255));
+    for (const [fmt, bytes] of [["spz", encodeWallSpz({ normal, degree: 1, dc, rest, deadRest })], ["ply", encodeWallPly({ normal, degree: 1, dc, rest, deadRest })]]) {
+      const got = await viewWall(bytes, `hdr_dc_${fmt}`, fmt, normal);
+      check(`HDR DC (${fmt.toUpperCase()}): base 1.30 + SH −0.30 renders 1.00, base −0.29 + SH +0.45 renders 0.16 (no premature clamp)`,
+        !got.err && maxDiff(got.rgb, want) <= RGB_TOL && got.rgb[0] >= 245 && got.rgb[0] - clampFirst[0] > 50 && clampFirst[1] - got.rgb[1] > 50,
+        `rgb(${got.rgb.join(",")}) vs exact rgb(${want.join(",")}); clamp-first pipeline would give rgb(${clampFirst.join(",")})${got.err ? ` ERROR ${got.err}` : ""}`);
+    }
+  }
+
+  // ---- P1-5: SH degree 2 & 3 match the Sloan / 3DGS reference from two view directions ----
+  {
+    const dc = [128, 128, 128];
+    const dirs = [[0.55, 0.45, 0.7], [-0.6, -0.35, 0.72]];
+    for (const degree of [2, 3]) {
+      // Seeded coefficients; degree 2 / 3 bands are weighted up so they dominate the shift.
+      const rest = seededRest(SH_DIM[degree], 0x5eed + degree, degree === 3 ? 0.24 : 0.32).map((k, i) => (i < 3 ? k.map((v) => v * 0.4) : k));
+      const deadRest = rest.map((k) => k.map((v) => -v * 2));
+      for (const fmt of ["spz", "ply"]) {
+        const bytesFor = (normal) => (fmt === "spz" ? encodeWallSpz : encodeWallPly)({ normal, degree, dc, rest, deadRest });
+        const views = [];
+        for (const [vi, normal] of dirs.entries()) {
+          const d = norm3(normal).map((v) => -v);
+          const want = expectedRgb(dc, degree, rest, d);
+          const deg1Only = expectedRgb(dc, 1, rest.slice(0, 3), d);
+          const got = await viewWall(bytesFor(normal), `sh${degree}_${fmt}_v${vi}`, fmt, normal);
+          views.push({ got, want, deg1Only });
+        }
+        const ok = views.every((v) => !v.got.err && maxDiff(v.got.rgb, v.want) <= RGB_TOL)
+          && views.some((v) => maxDiff(v.want, v.deg1Only) > 25) // higher bands really matter here
+          && maxDiff(views[0].got.rgb, views[1].got.rgb) > 25; // view-dependent shift
+        check(`SH degree ${degree} (${fmt === "spz" ? "SPZ v3" : `PLY ${3 * SH_DIM[degree]} f_rest`}): view-dependent color matches exact Sloan SH from 2 directions`,
+          ok, views.map((v, i) => `d${i} rgb(${v.got.rgb.join(",")}) vs exact rgb(${v.want.join(",")}) [deg-1 only rgb(${v.deg1Only.join(",")})]${v.got.err ? ` ERROR ${v.got.err}` : ""}`).join(" · "));
+      }
+    }
+  }
+
+  // ---- WebGL context loss → restore: SplatMesh.reupload() rebuilds every texture (incl. RGBA32UI SH) ----
+  {
+    const normal = [0.55, 0.45, 0.7];
+    const rest = seededRest(15, 0x5eed + 3, 0.24).map((k, i) => (i < 3 ? k.map((v) => v * 0.4) : k));
+    const want = expectedRgb([128, 128, 128], 3, rest, norm3(normal).map((v) => -v));
+    const before = await viewWall(encodeWallSpz({ normal, degree: 3, dc: [128, 128, 128], rest, deadRest: rest }), "ctx_loss_sh3", "spz", normal);
+    await p.evaluate("window.__out.length = 0; 0");
+    const lost = await p.evaluate(`(() => { const gl = document.querySelector("canvas").getContext("webgl2"); const ext = gl && gl.getExtension("WEBGL_lose_context"); if (!ext) return false; window.__loseExt = ext; ext.loseContext(); return true; })()`);
+    await new Promise((r) => setTimeout(r, 500));
+    const lostEvt = await p.evaluate("!!window.__out.find(m=>m.type==='ERROR'&&m.payload.code==='ERR_WEBGL_CONTEXT_LOST'&&m.payload.recoverable===true)");
+    await p.evaluate("window.__loseExt.restoreContext(); 0");
+    await new Promise((r) => setTimeout(r, 1500));
+    const after = await p.meanRgb(await p.screenshot("r2-context-restored.png"), CENTER_RECT);
+    check("WebGL context loss → restore re-uploads splat + RGBA32UI SH textures (same SH3 color)",
+      lost && lostEvt && !before.err && maxDiff(after, before.rgb) <= 3 && maxDiff(after, want) <= RGB_TOL,
+      `before rgb(${before.rgb.join(",")}) → restored rgb(${after.join(",")}), exact rgb(${want.join(",")}), lost event ${lostEvt}`);
+  }
+
+  // ---- srgb color domain: .splat RGBA8 colors render as-is (not decoded as SH DC) ----
+  {
+    const rgba = [200, 90, 30, 255];
+    const got = await viewWall(encodeWallSplat([0, 0, 1], rgba), "srgb_splat", "splat", [0, 0, 1]);
+    check(".splat colors stay in the direct sRGB domain", !got.err && maxDiff(got.rgb, rgba.slice(0, 3)) <= RGB_TOL,
+      `rgb(${got.rgb.join(",")}) vs rgb(${rgba.slice(0, 3).join(",")})${got.err ? ` ERROR ${got.err}` : ""}`);
+  }
+
+  // ---- P1-1: screen-space bounding-box cull keeps a large splat centred at NDC x = 1.35 ----
+  {
+    const edge = encodeEdgeSplatPly(1.35, 1440 / 900, 0.5);
+    const err = await loadStream(edge, "edge_cull", "ply", { position: [0, 0, 3], target: [0, 0, 0], up: [0, 1, 0], fov: 50 });
+    const shotEdge = await p.screenshot("r2-edge-cull.png");
+    const rightLit = await p.litRatio(shotEdge, [1340, 400, 100, 100]);
+    const leftLit = await p.litRatio(shotEdge, [0, 400, 400, 100]);
+    check("edge cull: large splat centred at NDC 1.35 (outside the old 1.2·w center cull) still draws its visible part",
+      !err && rightLit > 0.9 && leftLit < 0.02, `right-edge ${(rightLit * 100).toFixed(1)}% lit, far-left ${(leftLit * 100).toFixed(1)}% lit${err ? ` ERROR ${err}` : ""}`);
+  }
+
+  // ---- close-range capture camera INSIDE the scene bounds is honoured (not auto-framed) ----
+  {
+    const t = manifest.initial_camera.target;
+    const off = norm3(manifest.initial_camera.position.map((v, i) => v - t[i]));
+    const close = { position: t.map((v, i) => Math.round((v + off[i] * 1.2) * 1000) / 1000), target: t, up: [0, 1, 0], fov: 60 };
+    const err = await loadStream(plyBytes, "close_cam", "ply", close, 2000);
+    const lit = await p.litRatio(await p.screenshot("r2-close-camera.png"), [0, 0, 1440, 900]);
+    await sendHost("CAMERA_SAVE_DEFAULT", { requestId: "req-close" });
+    const saved = await p.waitFor("window.__out.find(m=>m.type==='CAMERA_SAVE_DEFAULT'&&m.payload.requestId==='req-close')", 3000).catch(() => null);
+    const pose = saved?.payload.camera;
+    const kept = pose && maxDiff(pose.position, close.position) < 1e-3 && Math.abs(pose.fov - 60) < 1e-3;
+    check("close-range capture camera (1.2 m from target, fov 60°, inside bounds) is kept and renders", !err && !!kept && lit > 0.3,
+      `${pose ? `pose ${JSON.stringify(pose.position)} fov ${pose.fov}` : "no pose"}, ${(lit * 100).toFixed(1)}% lit${err ? ` ERROR ${err}` : ""}`);
+  }
 
   // favicon.ico is requested by desktop Chrome itself (not by the bundle; WebViews never do).
   const external = p.requests.filter((u) => !u.startsWith(`${origin}/embed/embed.html`) && u !== `${origin}/favicon.ico` && !/^(data|blob):/.test(u));
@@ -581,6 +891,32 @@ function tilePly(ply, times) {
 
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console)", exceptions.length === 0, exceptions.join(" | "));
+  await p.close();
+}
+
+// ---------------- 2b. Console against a fake Worker advertising gsplat (engine labels + PSNR) ----------------
+{
+  const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakeworker`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
+  const psnr = await p.waitFor("document.querySelector('.ks-hud-info .ks-badge--psnr')?.textContent", 20000).catch(() => null);
+  check("HUD pill shows the real PSNR badge", psnr === "PSNR 29.4 dB", JSON.stringify(psnr));
+  await new Promise((r) => setTimeout(r, 1200));
+  await p.evaluate("document.activeElement && document.activeElement.blur(); 0");
+  await p.key("5");
+  const drawer = await p.waitFor(`(() => { const d = document.querySelector(".ks-drawer"); if (!d) return null;
+    const btns = [...d.querySelectorAll(".ks-dfield [data-engine]")].map((b) => ({ engine: b.dataset.engine, text: b.textContent.trim(), title: b.title, on: b.classList.contains("is-on") }));
+    const f = [...d.querySelectorAll(".ks-drawer__grid > *")].map((e) => e.getBoundingClientRect());
+    return { btns, hint: d.querySelector(".ks-dfield__hint")?.textContent, rows: new Set(f.map((r) => Math.round(r.top))).size, n: f.length }; })()`, 5000).catch(() => null);
+  const by = (en) => drawer?.btns.find((b) => b.engine === en);
+  check("drawer offers gsplat from /api/health engines_available, labeled 云端 GPU 极速 (gsplat · MCMC+SH3)",
+    !!drawer && by("gsplat")?.title === "云端 GPU 极速 (gsplat · MCMC+SH3)" && by("brush")?.title === "本地核显 (Brush)" && !!by("mock")
+      && drawer.hint === "云端 GPU 极速 (gsplat · MCMC+SH3)" && by("gsplat")?.on === true && drawer.n === 6 && drawer.rows === 2,
+    JSON.stringify(drawer));
+  await p.evaluate(`document.querySelector('.ks-drawer [data-engine="brush"]').click()`);
+  const hint = await p.waitFor(`document.querySelector(".ks-dfield__hint")?.textContent === "本地核显 (Brush)"`, 2000).catch(() => false);
+  check("selecting brush switches the engine hint to 本地核显 (Brush)", !!hint);
+  await p.screenshot("console-gsplat-drawer.png");
+  const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
+  check("no page exceptions (console + fake gsplat Worker)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();
 }
 

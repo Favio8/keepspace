@@ -229,6 +229,20 @@
   background: rgba(217, 119, 6, 0.16);
 }
 
+.ks-badge--psnr {
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+
+.ks-dfield__hint {
+  overflow: hidden;
+  margin-top: -2px;
+  color: var(--glass-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ks-hud-actions {
   display: flex;
   gap: 2px;

@@ -12,22 +12,49 @@ export interface SplatData {
   scales: Float32Array;
   /** normalized quaternion (w, x, y, z), length 4n */
   rotations: Float32Array;
-  /** sRGB color + linear opacity (sigmoid already applied), 0..255, length 4n */
+  /**
+   * RGB (meaning set by `colorDomain`) + linear opacity (sigmoid already applied), 0..255,
+   * length 4n.
+   */
   colors: Uint8Array;
+  /**
+   * How `colors[.rgb]` is encoded:
+   * - "sh_dc": the SPZ DC byte, byte / 255 = f_dc · 0.15 + 0.5, i.e. base color
+   *   0.5 + SH_C0 · f_dc spans [-0.44, +1.44] *unclamped* (SPZ, 3DGS PLY). The shader decodes
+   *   it, adds the SH bands and clamps only below 0, matching the Brush / gsplat forward pass.
+   * - "srgb": direct display color in [0, 1] (.splat, plain RGB point-cloud PLY).
+   */
+  colorDomain: ColorDomain;
   bounds: SplatBounds;
   /** SPZ FLAG_ANTIALIASED: trained with a 2D Mip filter; renderer applies opacity compensation. */
   antialiased?: boolean;
+  /** Spherical-harmonics degree carried in `sh` (0 = view-independent color only). */
+  shDegree: ShDegree;
   /**
-   * Degree-1 spherical harmonics (view-dependent color), length 9n, quantized like SPZ:
-   * byte = clamp(round(coeff * 128 + 128)), coeff = (byte - 128) / 128. Per splat the order is
-   * [b0_r, b0_g, b0_b, b1_r, b1_g, b1_b, b2_r, b2_g, b2_b] (3DGS bands 1..3, i.e. the y, z, x
-   * basis functions). Absent for SH0 scenes so they pay no extra RAM / VRAM / shader work.
+   * Higher-order SH bands, length n · shCoeffs(shDegree) · 3, quantized like SPZ:
+   * byte = clamp(round(coeff · 128 + 128)), coeff = (byte - 128) / 128. Per splat the order is
+   * coefficient-major, RGB interleaved: [k0_r, k0_g, k0_b, k1_r, …], k = 3DGS rest index
+   * (k0..2 degree 1, k3..7 degree 2, k8..14 degree 3). Absent for SH0 scenes.
    */
-  sh1?: Uint8Array;
+  sh?: Uint8Array;
 }
 
-/** Bytes of degree-1 SH per splat in `SplatData.sh1` (3 bands × RGB). */
-export const SH1_BYTES = 9;
+export type ColorDomain = "sh_dc" | "srgb";
+export type ShDegree = 0 | 1 | 2 | 3;
+
+/** Non-DC SH coefficients per color channel for a degree: 0, 3, 8, 15. */
+export function shCoeffs(degree: number): number {
+  return degree === 1 ? 3 : degree === 2 ? 8 : degree === 3 ? 15 : 0;
+}
+
+/** Bytes of SH per splat in `SplatData.sh` for a degree: 0, 9, 24, 45. */
+export const shBytesPerSplat = (degree: number): number => shCoeffs(degree) * 3;
+
+/** SPZ color scale: DC byte / 255 = f_dc · COLOR_SCALE + 0.5. */
+export const SPZ_COLOR_SCALE = 0.15;
+
+/** f_dc → SPZ DC byte (the "sh_dc" color domain). */
+export const encodeDcByte = (fdc: number): number => Math.round(clamp01(fdc * SPZ_COLOR_SCALE + 0.5) * 255);
 
 /** SPZ / KeepSpace SH quantization: coeff → byte (inverse of `(byte - 128) / 128`). */
 export const quantizeSh = (v: number): number => {
@@ -49,13 +76,15 @@ export const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
 
 export const clamp01 = (x: number): number => (x < 0 ? 0 : x > 1 ? 1 : x);
 
-export function allocSplatData(count: number): Omit<SplatData, "bounds"> {
+export function allocSplatData(count: number, colorDomain: ColorDomain = "sh_dc"): Omit<SplatData, "bounds"> {
   return {
     count,
     centers: new Float32Array(count * 3),
     scales: new Float32Array(count * 3),
     rotations: new Float32Array(count * 4),
     colors: new Uint8Array(count * 4),
+    colorDomain,
+    shDegree: 0,
   };
 }
 
@@ -97,7 +126,9 @@ export const BOUNDS_SAMPLES = 16_384;
  */
 export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData, "bounds"> {
   const n = d.count;
-  const { centers: c, scales: s, rotations: r, colors: col, sh1 } = d;
+  const { centers: c, scales: s, rotations: r, colors: col } = d;
+  const sh = d.sh && d.shDegree > 0 ? d.sh : null;
+  const shStride = shBytesPerSplat(d.shDegree);
   let k = 0;
   for (let i = 0; i < n; i++) {
     if (col[i * 4 + 3] === 0) continue;
@@ -106,7 +137,7 @@ export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData,
       s[k * 3] = s[i * 3]!; s[k * 3 + 1] = s[i * 3 + 1]!; s[k * 3 + 2] = s[i * 3 + 2]!;
       r[k * 4] = r[i * 4]!; r[k * 4 + 1] = r[i * 4 + 1]!; r[k * 4 + 2] = r[i * 4 + 2]!; r[k * 4 + 3] = r[i * 4 + 3]!;
       col[k * 4] = col[i * 4]!; col[k * 4 + 1] = col[i * 4 + 1]!; col[k * 4 + 2] = col[i * 4 + 2]!; col[k * 4 + 3] = col[i * 4 + 3]!;
-      if (sh1) sh1.copyWithin(k * SH1_BYTES, i * SH1_BYTES, (i + 1) * SH1_BYTES);
+      if (sh) sh.copyWithin(k * shStride, i * shStride, (i + 1) * shStride);
     }
     k++;
   }
@@ -114,7 +145,7 @@ export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData,
   const copy = n - k > n * 0.1;
   const cut = <T extends Float32Array | Uint8Array>(a: T, len: number): T => (copy ? a.slice(0, len) : a.subarray(0, len)) as T;
   const out = { ...d, count: k, centers: cut(c, k * 3), scales: cut(s, k * 3), rotations: cut(r, k * 4), colors: cut(col, k * 4) };
-  if (sh1) out.sh1 = cut(sh1, k * SH1_BYTES);
+  if (sh) out.sh = cut(sh, k * shStride);
   return out;
 }
 

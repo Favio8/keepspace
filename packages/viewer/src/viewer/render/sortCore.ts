@@ -1,20 +1,24 @@
 /**
- * 12-bit counting sort of splats by view depth (back-to-front), O(n), zero allocations.
- * 4,096 buckets × 4 B = 16 KB of counters: the histogram and prefix sum stay in a mobile
- * core's L1 cache (the former 65,536-bucket / 256 KB table thrashed it on every pass), while
- * the robust depth range below still gives ~5 mm buckets in a 10 m room.
+ * 16-bit LSD radix sort of splats by view depth (back-to-front), O(n), zero allocations.
+ * Two stable 8-bit passes over 256-bucket histograms (2 × 1 KB of counters, always L1-resident
+ * on mobile cores) give 65,536 depth levels: sub-millimetre steps across a 10 m room (16× finer
+ * than the former 4,096-bucket counting sort), so neighbouring splats practically never share a
+ * key and the blend order no longer flickers ("sort popping").
  * Shared by the inline Web Worker and the synchronous main-thread fallback.
  *
  * - Splats strictly behind the camera (view z > 0.05) are dropped; the caller draws only the
  *   first `visibleCount` instances.
- * - The 4,096 depth buckets span a robust range: actual [min, max] intersected with the
+ * - The 65,536 depth levels span a robust range: actual [min, max] intersected with the
  *   camera-relative scene sphere (center ± 2·radius), so one far floater cannot squeeze the
- *   whole room into a handful of buckets. Splats outside the range clamp to the end buckets.
- * 按视深做 12 位计数排序（远→近）：剔除相机背后的点并返回可见数量；深度桶按稳健场景范围映射。
+ *   whole room into a handful of levels. Splats outside the range clamp to the end levels.
+ * 按视深做 16 位基数排序（2 趟 8 位，远→近）：剔除相机背后的点并返回可见数量；深度按稳健场景范围映射。
  */
 export interface SortScratch {
   depths: Float32Array;
   keys: Uint16Array;
+  /** Intermediate order after the low-byte pass. */
+  tmp: Uint32Array;
+  /** counts[0..255]: low-byte histogram, counts[256..511]: high-byte histogram. */
   counts: Uint32Array;
 }
 
@@ -26,11 +30,12 @@ export interface SortBounds {
 /** View z above this (i.e. behind the camera) is culled from the draw list. */
 export const BEHIND_CAMERA_Z = 0.05;
 const ROBUST_RADIUS_SCALE = 2;
-export const SORT_BUCKETS = 4096;
-const MAX_KEY = SORT_BUCKETS - 1;
+export const SORT_BITS = 16;
+export const SORT_LEVELS = 1 << SORT_BITS;
+const MAX_KEY = SORT_LEVELS - 1;
 
 export function createScratch(count: number): SortScratch {
-  return { depths: new Float32Array(count), keys: new Uint16Array(count), counts: new Uint32Array(SORT_BUCKETS) };
+  return { depths: new Float32Array(count), keys: new Uint16Array(count), tmp: new Uint32Array(count), counts: new Uint32Array(512) };
 }
 
 /**
@@ -47,7 +52,7 @@ export function sortSplats(
   scratch: SortScratch,
   bounds?: SortBounds | null,
 ): number {
-  const { depths, keys, counts } = scratch;
+  const { depths, keys, tmp, counts } = scratch;
   const a = viewRow[0] ?? 0;
   const b = viewRow[1] ?? 0;
   const c = viewRow[2] ?? 0;
@@ -88,18 +93,30 @@ export function sortSplats(
     const f = (hi - d) * inv; // far first; clamp before |0 so huge values cannot wrap
     const k = f <= 0 ? 0 : f >= MAX_KEY ? MAX_KEY : f | 0;
     keys[i] = k;
-    counts[k]!++;
+    counts[k & 0xff]!++;
+    counts[256 + (k >>> 8)]!++;
     visible++;
   }
-  let sum = 0;
-  for (let k = 0; k < SORT_BUCKETS; k++) {
-    const v = counts[k]!;
-    counts[k] = sum;
-    sum += v;
+  // Exclusive prefix sums of both histograms.
+  let sumLo = 0;
+  let sumHi = 0;
+  for (let k = 0; k < 256; k++) {
+    const vl = counts[k]!;
+    counts[k] = sumLo;
+    sumLo += vl;
+    const vh = counts[256 + k]!;
+    counts[256 + k] = sumHi;
+    sumHi += vh;
   }
+  // Pass 1 (low byte): visible splats in index order → tmp.
   for (let i = 0; i < count; i++) {
     if (depths[i]! < minDepth) continue;
-    out[counts[keys[i]!]!++] = i;
+    tmp[counts[keys[i]! & 0xff]!++] = i;
+  }
+  // Pass 2 (high byte, stable): tmp → out, fully ordered by the 16-bit key.
+  for (let j = 0; j < visible; j++) {
+    const i = tmp[j]!;
+    out[counts[256 + (keys[i]! >>> 8)]!++] = i;
   }
   return visible;
 }

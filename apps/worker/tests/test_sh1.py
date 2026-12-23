@@ -31,7 +31,7 @@ def test_sh1_radiance_is_invariant_under_world_rotation():
 
 @pytest.mark.parametrize("stride", [3, 8, 15])
 def test_channel_major_ply_and_sh1_wire_bytes(tmp_path, stride):
-    # Both field order and the number of unused higher coefficients vary.
+    # Both field order and the number of higher coefficients vary.
     path = tmp_path / "brush.ply"
     fields = [f"f_rest_{i}" for i in reversed(range(3 * stride))] + ["z", "x", "y"]
     header = ["ply", "format binary_little_endian 1.0", "element vertex 3"]
@@ -53,14 +53,16 @@ def test_channel_major_ply_and_sh1_wire_bytes(tmp_path, stride):
     clean, _, counts = prune_and_canonicalize(cloud)
     assert counts["pruned_nonfinite"] == 1
     raw = gzip.decompress(encode_spz_v3(clean))
-    assert struct.unpack_from("<IIIBBBB", raw) == (SPZ_MAGIC, 3, 2, 1, 12, 0, 0)
+    assert struct.unpack_from("<IIIBBBB", raw) == (SPZ_MAGIC, 3, 2, {3:1, 8:2, 15:3}[stride], 12, 0, 0)
     expected = bytes([0, 8, 8, 120, 128, 128, 128, 136, 255,
                       255, 248, 248, 136, 144, 144, 152, 152, 160])
+    padding = bytes([128]) * (3 * (stride - 3))
+    expected = expected[:9] + padding + expected[9:] + padding
     assert raw[16 + 20 * 2:] == expected
     decoded = (np.frombuffer(expected, dtype=np.uint8).astype(np.float32) - 128) / 128
-    roundtrip = replace(clean, sh1=decoded.reshape(2, 3, 3))
+    roundtrip = replace(clean, sh_coeffs=decoded.reshape(2, stride, 3))
     assert gzip.decompress(encode_spz_v3(roundtrip)) == raw
-    dc = gzip.decompress(encode_spz_v3(replace(clean, sh1=None)))
+    dc = gzip.decompress(encode_spz_v3(replace(clean, sh_coeffs=None)))
     assert dc == raw[:12] + b"\x00" + raw[13:56]
 
     flip = np.diag([1, -1, -1])

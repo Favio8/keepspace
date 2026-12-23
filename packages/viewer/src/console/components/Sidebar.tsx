@@ -5,7 +5,7 @@
  */
 import type { JSX } from "preact";
 import { useRef } from "preact/hooks";
-import type { JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
+import type { EngineName, JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
 import type { UploadMeta } from "../../api/uploader";
 import type { UploadItem } from "../useUploads";
 import type { ConnState } from "../useWorker";
@@ -22,6 +22,8 @@ export interface SidebarProps {
   demo: boolean;
   mockMode: boolean;
   pairing: PairingInfo | null;
+  /** Engines offered for uploads (pairing list merged with /api/health). */
+  engines: EngineName[];
   spaces: SpaceSummary[];
   spacesLoaded: boolean;
   selectedId: string | null;
@@ -46,7 +48,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
   const uploadProps = {
     disabled: !online,
     disabledReason: p.demo ? "演示模式下无法上传" : "节点离线，无法上传",
-    engines: p.pairing?.available_engines ?? [],
+    engines: p.engines,
     defaultEngine: p.pairing?.engine ?? null,
     onSubmit: p.onUpload,
     incoming: p.incoming,

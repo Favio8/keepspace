@@ -2,7 +2,7 @@
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { SpaceDetail } from "../../api/types";
-import { formatCount, formatDate } from "../format";
+import { engineLabel, formatCount, formatDate, formatPsnr } from "../format";
 import { Icon, type IconName } from "./Icon";
 
 export interface SpaceEdit {
@@ -146,9 +146,9 @@ export function HudInfo({ space, format, readOnlyReason, onRename, onDelete }: H
       </div>
       <div class="ks-hud-info__badges">
         <span class="ks-badge num">{formatCount(r.splat_count)} splats</span>
-        <span class={`ks-badge ks-badge--engine${r.engine === "mock" ? " is-mock" : ""}`}>{r.engine}</span>
+        <span class={`ks-badge ks-badge--engine${r.engine === "mock" ? " is-mock" : ""}`} title={engineLabel(r.engine)}>{r.engine}</span>
         {format && <span class="ks-badge mono">.{format}</span>}
-        {r.psnr !== null && <span class="ks-badge num">PSNR {r.psnr.toFixed(1)}</span>}
+        {formatPsnr(r.psnr) && <span class="ks-badge num ks-badge--psnr" title="训练视角重建质量 (峰值信噪比)">{formatPsnr(r.psnr)}</span>}
       </div>
     </div>
   );

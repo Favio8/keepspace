@@ -68,6 +68,7 @@ class BrushEngine(BaseReconstructionEngine):
     """Cross-platform 3DGS engine using FFmpeg, CPU COLMAP, and Rust/WebGPU Brush."""
 
     name = "brush"
+    antialiased = False
 
     def _require_binary(self, name: str, configured: str, hint: str) -> str:
         resolved = resolve_binary(configured)
@@ -79,6 +80,9 @@ class BrushEngine(BaseReconstructionEngine):
             )
         return resolved
 
+    def _check_trainer(self, ctx: JobContext) -> None:
+        self._require_binary("brush", ctx.settings.brush_path, "Set BRUSH_PATH in .env.")
+
     def extract_frames(self, ctx: JobContext) -> FrameExtractionResult:
         ffmpeg_bin = self._require_binary(
             "ffmpeg",
@@ -86,7 +90,7 @@ class BrushEngine(BaseReconstructionEngine):
             "Install FFmpeg (e.g. `choco install ffmpeg`) or set FFMPEG_PATH in .env.",
         )
         self._require_binary("colmap", ctx.settings.colmap_path, "Set COLMAP_PATH in .env.")
-        self._require_binary("brush", ctx.settings.brush_path, "Set BRUSH_PATH in .env.")
+        self._check_trainer(ctx)
         ctx.report_stage("EXTRACTING", 5.0)
 
         target_frames = int(ctx.params.get("target_frames", ctx.settings.target_frames))
@@ -234,6 +238,18 @@ class BrushEngine(BaseReconstructionEngine):
             return False
 
     @staticmethod
+    @lru_cache(maxsize=16)
+    def _supports_view_graph_calibrator(colmap_bin: str) -> bool:
+        try:
+            result = subprocess.run(
+                [colmap_bin, "view_graph_calibrator", "-h"], capture_output=True,
+                encoding="utf-8", errors="replace", timeout=10, check=False,
+            )
+            return result.returncode == 0 and "--database_path" in result.stdout + result.stderr
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
     def _undistort(
         ctx: JobContext, colmap_bin: str, images: Path, sparse: Path
     ) -> tuple[Path, Path]:
@@ -342,6 +358,12 @@ class BrushEngine(BaseReconstructionEngine):
         total = len(frames.selected_frames)
         used_global = False
         if self._supports_global_mapper(colmap_bin):
+            if self._supports_view_graph_calibrator(colmap_bin):
+                rc = ctx.run_subprocess([
+                    colmap_bin, "view_graph_calibrator", "--database_path", str(db_path),
+                ])
+                if rc:
+                    ctx.log(f"WARNING: view_graph_calibrator exited {rc}, continuing with global_mapper")
             global_cmd = [
                 colmap_bin,
                 "global_mapper",
@@ -512,7 +534,8 @@ class BrushEngine(BaseReconstructionEngine):
         max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
         max_edge = int(ctx.params.get("max_image_edge", ctx.settings.max_image_edge))
         # Legacy dataset-only calls lack frame metadata and use DC color.
-        default_degree = 0 if ctx.preset == "fast" or frames is None else ctx.settings.sh_degree
+        default_degree = (ctx.settings.resolve_preset_params(ctx.preset, engine=self.name)["sh_degree"]
+                          if frames is not None else 0)
         sh_degree = ctx.params.get("sh_degree", default_degree)
         frame_count = len(frames.selected_frames) if frames is not None else 0
         refine_every = max(80, min(150, frame_count or 100))
@@ -524,7 +547,7 @@ class BrushEngine(BaseReconstructionEngine):
         export_every = min(2_000, iterations // 4) if preview else iterations
         export_dir = ctx.work_dir / "export"
         export_dir.mkdir(parents=True, exist_ok=True)
-        last_psnr: list[float | None] = [None]
+        last_psnr = eval_psnr = None
         progress_lock = threading.Lock()
         best_pct: list[float] = [2.0]
         has_real_progress: list[bool] = [False]
@@ -533,9 +556,12 @@ class BrushEngine(BaseReconstructionEngine):
         stop_training_helpers = threading.Event()
 
         def _on_line(line: str) -> None:
+            nonlocal last_psnr, eval_psnr
             pct, psnr = parse_brush_progress_line(line, iterations)
-            if psnr is not None:
-                last_psnr[0] = psnr
+            if psnr is not None and math.isfinite(psnr):
+                last_psnr = psnr
+                if re.search(r"eval|validation|test", line, re.I):
+                    eval_psnr = psnr
             if pct is not None:
                 elapsed = max(0.1, time.monotonic() - train_start)
                 eta_sec = max(1, int(elapsed * (100.0 - pct) / pct)) if 0.5 <= pct < 99.9 else None
@@ -666,7 +692,10 @@ class BrushEngine(BaseReconstructionEngine):
             if magic != SPZ_MAGIC or version not in (2, 3) or not splat_count:
                 raise EngineError("ERR_RECONSTRUCTION_FAILED", "Invalid SPZ header")
         ctx.report_stage("TRAINING", 100.0)
-        return TrainingResult(splat_path=splat_path, splat_count=splat_count, psnr=last_psnr[0])
+        return TrainingResult(
+            splat_path=splat_path, splat_count=splat_count,
+            psnr=eval_psnr if eval_psnr is not None else last_psnr,
+        )
 
     def compress_export(
         self,
@@ -692,6 +721,8 @@ class BrushEngine(BaseReconstructionEngine):
                 training.splat_path,
                 spz_dest,
                 alignment=poses.alignment,
+                antialiased=self.antialiased,
+                min_alpha=0.008,
                 max_splats=max_splats,
             )
             if updated_alignment is not None:

@@ -49,21 +49,40 @@ const arr = (v: THREE.Vector3): Vec3 => [round(v.x), round(v.y), round(v.z)];
 const round = (x: number): number => Math.round(x * 10000) / 10000;
 const dist3 = (a: Vec3, b: readonly number[]): number => Math.hypot(a[0] - b[0]!, a[1] - b[1]!, a[2] - b[2]!);
 
+/** Vertical FOV range accepted from a stored pose (real capture cameras sit around 35–65°). */
+const POSE_FOV_MIN = 10;
+const POSE_FOV_MAX = 120;
+
 /**
  * A stored `initial_camera` is trusted only when it actually frames the loaded scene:
- * finite, non-degenerate, target near the robust scene center and camera not absurdly far.
+ * finite, non-degenerate, sane FOV, target near the robust scene center and camera not
+ * absurdly far. Close-range real capture cameras are accepted on purpose: a camera standing
+ * INSIDE the scene bounds, 0.5–3 m from its target, is exactly what a room scan produces
+ * (OrbitControls merely clamps a pose closer than its minimum distance).
  * Otherwise the viewer falls back to `CameraRig.poseForBounds()`.
  */
 export function poseIsUsable(pose: CameraPose, bounds: SplatBounds | null): boolean {
   const all = [...pose.position, ...pose.target, ...pose.up, pose.fov];
   if (!all.every(Number.isFinite)) return false;
-  if (dist3(pose.position, pose.target) <= 1e-3) return false;
-  if (Math.hypot(pose.up[0], pose.up[1], pose.up[2]) < 1e-6) return false;
+  if (pose.fov < POSE_FOV_MIN || pose.fov > POSE_FOV_MAX) return false;
+  const dist = dist3(pose.position, pose.target);
+  if (dist <= 1e-3) return false;
+  const up = Math.hypot(pose.up[0], pose.up[1], pose.up[2]);
+  if (up < 1e-6) return false;
+  // Up exactly (anti)parallel to the view direction: lookAt has no defined roll there.
+  const dot = ((pose.target[0] - pose.position[0]) * pose.up[0] + (pose.target[1] - pose.position[1]) * pose.up[1]
+    + (pose.target[2] - pose.position[2]) * pose.up[2]) / (dist * up);
+  if (Math.abs(dot) > 0.999999) return false;
   if (!bounds) return true;
   const r = bounds.radius;
   if (dist3(pose.target, bounds.center) > Math.max(r * 3.5, 4.0)) return false;
   if (dist3(pose.position, bounds.center) > Math.max(r * 10.0, 25.0)) return false;
   return true;
+}
+
+/** OrbitControls close-up limit: small enough to inspect a pin on a desk even in a 30 m scene. */
+function minOrbitDistance(radius: number): number {
+  return Math.min(0.15, Math.max(0.01, radius * 0.005));
 }
 
 export class CameraRig {
@@ -105,7 +124,7 @@ export class CameraRig {
       return;
     }
     // Close-up limit small enough to inspect a pin on a desk even in a 30 m scene.
-    c.minDistance = Math.min(0.15, Math.max(0.01, this.sceneRadius * 0.005));
+    c.minDistance = minOrbitDistance(this.sceneRadius);
     // Covers every pose ViewerEngine.poseIsUsable() accepts (≤ max(10r, 25) + max(3.5r, 4)).
     c.maxDistance = Math.max(this.sceneRadius * 14, 30);
   }

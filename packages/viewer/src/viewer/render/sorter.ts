@@ -15,11 +15,12 @@ import type { SortRequest, SortResponse } from "./sortWorker";
 
 const SYNC_THRESHOLD = 60_000;
 /**
- * Re-sort once any view-direction component moved by ≥ 0.015 (≈ 0.9° of rotation). Below
- * that the back-to-front order is visually identical, and OrbitControls' damping tail
- * (dozens of sub-0.1° frames) no longer triggers a full O(n) sort per frame.
+ * Re-sort once any view-direction component moved by ≥ 0.005 (≈ 0.29° of rotation). Below
+ * that the back-to-front order is visually identical (with 65,536 depth levels a coarser
+ * threshold would let stale order show at layered edges), and OrbitControls' damping tail
+ * (dozens of sub-0.1° frames) still does not trigger a full O(n) sort per frame.
  */
-const DIR_EPS = 0.015;
+const DIR_EPS = 0.005;
 
 export type Row = [number, number, number, number];
 

@@ -31,7 +31,7 @@ def test_preset_defaults_and_thread_bounds(monkeypatch):
     for preset, values in (
         ("fast", (45, 960, 250_000, 3_500, 0)),
         ("balanced", (80, 1280, 500_000, 7_000, 1)),
-        ("high", (130, 1600, 800_000, 12_000, 1)),
+        ("high", (120, 1600, 800_000, 12_000, 3)),
     ):
         keys = ("target_frames", "max_image_edge", "max_splats", "iterations", "sh_degree")
         assert cfg.resolve_preset_params(preset) == dict(zip(keys, values, strict=True))
@@ -148,8 +148,8 @@ def _write_ply(path: Path, n: int):
     ("fast", True, False, 3500, 3500, 0),
     ("balanced", True, False, 7000, 1750, 1),
     ("balanced", False, False, 7000, 7000, 1),
-    ("high", True, True, 12000, 12000, 1),
-    ("high", True, False, 12000, 2000, 1),
+    ("high", True, True, 12000, 12000, 3),
+    ("high", True, False, 12000, 2000, 3),
 ])
 def test_convergence_flags_and_numeric_final_selection(
     job, monkeypatch, preset, enabled, reconstruct, steps, every, degree
@@ -170,6 +170,8 @@ def test_convergence_flags_and_numeric_final_selection(
         assert flags["--ssim-weight"] == "0.25"
         assert flags["--export-name"] == "export_{iter}.ply"
         assert flags["--export-every"] == str(every)
+        kwargs["on_line"]("Eval PSNR: 29.125 dB")
+        kwargs["on_line"]("STEP 500/7000 psnr=35")
         folder = Path(flags["--export-path"])
         for step in [steps, 999, 1100]:
             _write_ply(folder / f"export_{step}.ply", 3)
@@ -178,6 +180,7 @@ def test_convergence_flags_and_numeric_final_selection(
     monkeypatch.setattr(ctx, "run_subprocess", run)
     result = engine.train_splats(ctx, frames, poses)
     assert result.splat_path.name == f"export_{steps}.ply"
+    assert result.psnr == 29.125
     assert not any(t.name == f"brush-preview-{ctx.job_id}" for t in threading.enumerate())
 
 
@@ -295,6 +298,7 @@ def test_global_mapper_preferred_with_incremental_fallback(job, monkeypatch, glo
     engine, ctx, frames = job
     monkeypatch.setattr(engine, "_detect_colmap_flag_prefixes", lambda _: ("Ext", "Match", "Ext"))
     monkeypatch.setattr(engine, "_supports_global_mapper", lambda _: True)
+    monkeypatch.setattr(engine, "_supports_view_graph_calibrator", lambda _: True)
     monkeypatch.setattr(brush_engine, "compute_colmap_canonical_alignment", lambda _: None)
     seen: list[str] = []
 
@@ -302,7 +306,11 @@ def test_global_mapper_preferred_with_incremental_fallback(job, monkeypatch, glo
         seen.append(cmd[1])
         if cmd[1] == "sequential_matcher":
             assert "--SequentialMatching.overlap" in cmd
+        if cmd[1] == "view_graph_calibrator":
+            assert cmd[2:] == ["--database_path", str(ctx.work_dir / "colmap.db")]
+            return 1  # A failed optional calibration must not block either mapper.
         if cmd[1] == "global_mapper":
+            assert seen[-2] == "view_graph_calibrator"
             if not global_ok:
                 return 1
             model = ctx.work_dir / "sparse" / "0"

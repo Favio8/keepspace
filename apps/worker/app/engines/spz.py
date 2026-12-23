@@ -17,7 +17,7 @@ from app.engines.geometry import (
     CanonicalAlignment,
     compute_robust_bounds,
     finalize_alignment_with_points,
-    rotate_sh1,
+    rotate_sh,
     transform_gaussians,
 )
 
@@ -25,6 +25,7 @@ SPZ_MAGIC = 0x5053474E  # "NGSP" little-endian
 SPZ_VERSION = 3
 SPZ_FRACTIONAL_BITS = 12
 SPZ_COLOR_SCALE = 0.15
+FLAG_ANTIALIASED = 1
 SH_C0 = 0.28209479177387814
 
 # For each largest component index in (0=x, 1=y, 2=z, 3=w), the other three indices in ascending order.
@@ -67,7 +68,20 @@ class GaussianCloud:
     opacity: np.ndarray  # (N,) float32 (logit)
     log_scales: np.ndarray  # (N, 3) float32
     quats_wxyz: np.ndarray  # (N, 4) float32 (w, x, y, z)
-    sh1: np.ndarray | None = None  # (N, 3, 3) float32 [splat, basis, RGB]
+    sh_coeffs: np.ndarray | None = None  # (N, K, 3) float32 [splat, basis, RGB]
+
+    @property
+    def sh1(self) -> np.ndarray | None:
+        return None if self.sh_coeffs is None else self.sh_coeffs[:, :3]
+
+    @property
+    def sh_degree(self) -> int:
+        if self.sh_coeffs is None:
+            return 0
+        if (self.sh_coeffs.ndim != 3 or self.sh_coeffs.shape[0] != self.count
+                or self.sh_coeffs.shape[1:] not in ((3, 3), (8, 3), (15, 3))):
+            raise ValueError("Expected SH shape (N, 3|8|15, 3)")
+        return {3: 1, 8: 2, 15: 3}[self.sh_coeffs.shape[1]]
 
     @property
     def count(self) -> int:
@@ -166,15 +180,17 @@ def read_gaussian_ply(ply_path: Path) -> GaussianCloud:
     else:
         f_dc = np.zeros((num_vertices, 3), dtype=np.float32)
 
-    sh1 = None
+    sh_coeffs = None
     rest_count = sum(bool(re.fullmatch(r"f_rest_\d+", name)) for name in names)
-    if rest_count >= 9 and rest_count % 3 == 0:
+    if rest_count:
+        if rest_count not in (9, 24, 45) or any(f"f_rest_{i}" not in names for i in range(rest_count)):
+            raise ValueError("PLY requires contiguous f_rest fields for a complete SH degree")
         # PLY stores all orders of a single channel together. SPZ interleaves RGB.
         stride = rest_count // 3
-        sh1 = np.empty((num_vertices, 3, 3), dtype=np.float32)
+        sh_coeffs = np.empty((num_vertices, stride, 3), dtype=np.float32)
         for channel in range(3):
-            for basis in range(3):
-                sh1[:, basis, channel] = arr[f"f_rest_{channel * stride + basis}"]
+            for basis in range(stride):
+                sh_coeffs[:, basis, channel] = arr[f"f_rest_{channel * stride + basis}"]
 
     if "opacity" in names:
         opacity = arr["opacity"].astype(np.float32, copy=True)
@@ -202,7 +218,7 @@ def read_gaussian_ply(ply_path: Path) -> GaussianCloud:
         opacity=opacity,
         log_scales=log_scales,
         quats_wxyz=quats_wxyz,
-        sh1=sh1,
+        sh_coeffs=sh_coeffs,
     )
 
 
@@ -213,7 +229,7 @@ def _slice_cloud(cloud: GaussianCloud, mask_or_idx: np.ndarray) -> GaussianCloud
         opacity=cloud.opacity[mask_or_idx],
         log_scales=cloud.log_scales[mask_or_idx],
         quats_wxyz=cloud.quats_wxyz[mask_or_idx],
-        sh1=cloud.sh1[mask_or_idx] if cloud.sh1 is not None else None,
+        sh_coeffs=cloud.sh_coeffs[mask_or_idx] if cloud.sh_coeffs is not None else None,
     )
 
 
@@ -221,7 +237,7 @@ def prune_and_canonicalize(
     cloud: GaussianCloud,
     *,
     alignment: CanonicalAlignment | None = None,
-    min_alpha: float = 0.02,
+    min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     prune_floaters: bool = True,
     max_splats: int | None = None,
@@ -245,10 +261,10 @@ def prune_and_canonicalize(
         & np.all(np.isfinite(cloud.log_scales), axis=1)
         & np.all(np.isfinite(cloud.quats_wxyz), axis=1)
     )
-    if cloud.sh1 is not None:
-        finite_mask &= np.all(np.isfinite(cloud.sh1), axis=(1, 2))
+    if cloud.sh_coeffs is not None:
+        finite_mask &= np.all(np.isfinite(cloud.sh_coeffs), axis=(1, 2))
     counts["pruned_nonfinite"] = int(cloud.count - np.count_nonzero(finite_mask))
-    work = _slice_cloud(cloud, finite_mask)
+    work = _slice_cloud(cloud, finite_mask) if counts["pruned_nonfinite"] else cloud
     if work.count == 0:
         return work, alignment, counts
 
@@ -283,7 +299,7 @@ def prune_and_canonicalize(
             opacity=work.opacity,
             log_scales=new_ls,
             quats_wxyz=new_q,
-            sh1=rotate_sh1(work.sh1, effective_alignment.R_align) if work.sh1 is not None else None,
+            sh_coeffs=rotate_sh(work.sh_coeffs, effective_alignment.R_align) if work.sh_coeffs is not None else None,
         )
         scene_center = np.zeros(3, dtype=np.float64)
         r_core_eval = max(effective_alignment.r_core * effective_alignment.scale, 0.25)
@@ -394,22 +410,21 @@ def encode_spz_v3(
     *,
     fractional_bits: int = SPZ_FRACTIONAL_BITS,
     compresslevel: int = 6,
+    antialiased: bool = False,
 ) -> bytes:
     """Encode GaussianCloud into a gzip-compressed Niantic SPZ v3 binary payload."""
     if not isinstance(fractional_bits, (int, np.integer)) or not 0 <= fractional_bits <= 24:
         raise ValueError("SPZ fractional_bits must be an integer from 0 to 24")
     fractional_bits = int(fractional_bits)
     n = cloud.count
-    if cloud.sh1 is not None and cloud.sh1.shape != (n, 3, 3):
-        raise ValueError("Expected SH1 shape (N, 3, 3)")
     header = struct.pack(
         "<IIIBBBB",
         SPZ_MAGIC,
         SPZ_VERSION,
         n,
-        int(cloud.sh1 is not None),
+        cloud.sh_degree,
         int(fractional_bits),
-        0,  # flags
+        FLAG_ANTIALIASED if antialiased else 0,
         0,  # reserved
     )
 
@@ -449,11 +464,18 @@ def encode_spz_v3(
     # 5. Rotations: SPZ v3 smallest-three uint32
     rot_raw = _pack_spz_v3_rotations(cloud.quats_wxyz)
 
-    # 6. Degree-one coefficients, five-bit buckets in basis-major RGB order.
+    # Niantic quantizeSH rounds signed values away from zero on ties,
+    # then rounds to bucket centers. Bound temporary memory for million-splat SH3.
     sh_raw = b""
-    if cloud.sh1 is not None:
-        q = np.rint(np.clip(cloud.sh1, -1.0, 1.0) * 128.0 + 128.0)
-        sh_raw = np.clip(((q + 4.0) // 8.0) * 8.0, 0, 255).astype(np.uint8).tobytes()
+    if cloud.sh_coeffs is not None:
+        packed = np.empty(cloud.sh_coeffs.shape, dtype=np.uint8)
+        bucket = np.full((1, packed.shape[1], 1), 16, dtype=np.int16)
+        bucket[:, :3] = 8
+        for i in range(0, n, 32768):
+            values = np.clip(cloud.sh_coeffs[i:i+32768], -1., 1.) * 128.
+            q = np.copysign(np.floor(np.abs(values) + 0.5), values).astype(np.int16) + 128
+            packed[i:i+32768] = np.clip((q + bucket // 2) // bucket * bucket, 0, 255)
+        sh_raw = packed.tobytes()
 
     raw_payload = b"".join(
         [
@@ -474,10 +496,11 @@ def convert_ply_to_spz(
     spz_path: Path,
     *,
     alignment: CanonicalAlignment | None = None,
-    min_alpha: float = 0.02,
+    min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     max_splats: int | None = None,
     compresslevel: int = 6,
+    antialiased: bool = False,
 ) -> tuple[SpzExportStats, CanonicalAlignment | None]:
     """Read a 3DGS .ply, prune floaters, canonicalize to Y-up, and write gzipped SPZ v3 atomically."""
     input_bytes = ply_path.stat().st_size
@@ -493,7 +516,8 @@ def convert_ply_to_spz(
     )
     if not pruned.count:
         raise ValueError("No visible finite Gaussians to export")
-    spz_bytes = encode_spz_v3(pruned, compresslevel=compresslevel)
+    del cloud  # Release the full unpruned SH3 input before allocating encoding buffers.
+    spz_bytes = encode_spz_v3(pruned, compresslevel=compresslevel, antialiased=antialiased)
 
     spz_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = spz_path.with_name(f".{spz_path.name}.{secrets.token_hex(4)}.tmp")

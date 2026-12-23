@@ -6,7 +6,7 @@ import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { EngineName, PresetName } from "../../api/types";
 import { probeVideoDuration, type UploadMeta } from "../../api/uploader";
-import { formatBytes, isoWithOffset } from "../format";
+import { engineLabel, formatBytes, isoWithOffset } from "../format";
 import { toast } from "../toast";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
@@ -213,9 +213,12 @@ function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: Dia
             <span>重建引擎</span>
             <div class="ks-segmented">
               {engines.map((en) => (
-                <button type="button" key={en} class={engine === en ? "is-on" : ""} onClick={() => setEngine(en)}>{en}</button>
+                <button type="button" key={en} class={engine === en ? "is-on" : ""} title={engineLabel(en)} data-engine={en} onClick={() => setEngine(en)}>
+                  {engineLabel(en, "short")}
+                </button>
               ))}
             </div>
+            {engine && <small class="ks-field__hint">{engineLabel(engine)}</small>}
           </div>
         )}
         <label class="ks-check">

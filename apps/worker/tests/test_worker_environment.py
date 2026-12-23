@@ -88,7 +88,7 @@ def test_bundled_tools_and_accurate_engine_list(tmp_path, monkeypatch):
     monkeypatch.setattr(media.shutil, "which", lambda _: None)
     manager = pairing.PairingManager(make_settings(
         tmp_path, ffmpeg_path="ffmpeg", colmap_path="colmap", brush_path="brush",
-        reconstruction_engine="brush",
+        reconstruction_engine="brush", colab_enabled=False,
     ))
 
     def install(name):

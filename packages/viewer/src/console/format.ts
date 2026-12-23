@@ -28,6 +28,22 @@ export function formatCount(n: number): string {
   return n.toLocaleString("en-US");
 }
 
+/** Reconstruction engine labels: short (segmented buttons) and full (hint / tooltip). */
+const ENGINE_LABELS: Record<string, { short: string; full: string }> = {
+  gsplat: { short: "云端 GPU 极速", full: "云端 GPU 极速 (gsplat · MCMC+SH3)" },
+  brush: { short: "本地核显", full: "本地核显 (Brush)" },
+  mock: { short: "mock", full: "mock (演示引擎，不做真实重建)" },
+};
+
+export function engineLabel(engine: string, variant: "short" | "full" = "full"): string {
+  return ENGINE_LABELS[engine]?.[variant] ?? engine;
+}
+
+/** "PSNR 29.4 dB", or null when the Worker reported no (finite) PSNR. */
+export function formatPsnr(psnr: number | null | undefined): string | null {
+  return psnr != null && Number.isFinite(psnr) ? `PSNR ${psnr.toFixed(1)} dB` : null;
+}
+
 export function formatEta(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec < 0) return "—";
   if (sec < 60) return `${Math.round(sec)} 秒`;

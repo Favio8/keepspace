@@ -6,7 +6,7 @@
 import type { JSX } from "preact";
 import { useState } from "preact/hooks";
 import type { EngineName, PresetName, ReconstructRequest, SpaceDetail } from "../../api/types";
-import { formatCount } from "../format";
+import { engineLabel, formatCount, formatPsnr } from "../format";
 import { Icon } from "./Icon";
 
 // Mirrors the Worker's preset table (apps/worker/app/config.py `resolve_preset_params`).
@@ -61,17 +61,32 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
     <div class="ks-glass-panel ks-drawer" role="dialog" aria-label="引擎参数与重算">
       <header class="ks-glass-panel__head">
         <span>引擎参数与重算</span>
-        <span class="ks-drawer__current mono">当前 {space.reconstruction.engine} · {formatCount(space.reconstruction.splat_count)} splats</span>
+        <span class="ks-drawer__current mono" title={engineLabel(space.reconstruction.engine)}>
+          当前 {space.reconstruction.engine} · {formatCount(space.reconstruction.splat_count)} splats
+          {formatPsnr(space.reconstruction.psnr) && ` · ${formatPsnr(space.reconstruction.psnr)}`}
+        </span>
         <button type="button" class="ks-iconbtn ks-iconbtn--glass ks-iconbtn--sm" aria-label="收起" onClick={onClose}><Icon name="chevronDown" size={16} /></button>
       </header>
       <div class="ks-drawer__grid">
         <div class="ks-dfield">
           <span>引擎</span>
-          <div class="ks-segmented ks-segmented--dark">
+          <div class="ks-segmented ks-segmented--dark" role="radiogroup" aria-label="重建引擎">
             {engineList.map((en) => (
-              <button type="button" key={en} class={engine === en ? "is-on" : ""} onClick={() => setEngine(en)}>{en}</button>
+              <button
+                type="button"
+                key={en}
+                role="radio"
+                aria-checked={engine === en}
+                class={engine === en ? "is-on" : ""}
+                title={engineLabel(en)}
+                data-engine={en}
+                onClick={() => setEngine(en)}
+              >
+                {engineLabel(en, "short")}
+              </button>
             ))}
           </div>
+          <small class="ks-dfield__hint" data-engine-label={engine}>{engineLabel(engine)}</small>
         </div>
         <div class="ks-dfield">
           <span>预设{custom && <em> · 自定义</em>}</span>

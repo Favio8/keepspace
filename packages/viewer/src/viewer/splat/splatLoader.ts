@@ -1,6 +1,7 @@
 /**
  * antimatter15 `.splat` loader: 32 bytes per Gaussian —
- * position f32×3, linear scale f32×3, RGBA u8×4, quaternion u8×4 (w,x,y,z; (q*128)+128).
+ * position f32×3, linear scale f32×3, RGBA u8×4 (direct display color, "srgb" domain),
+ * quaternion u8×4 (w,x,y,z; (q*128)+128).
  * `.splat` 格式：每个高斯 32 字节。
  */
 import { allocSplatData, computeBounds, normalizeQuat, type SplatData } from "./splatData";
@@ -14,7 +15,7 @@ export function loadSplatFile(buffer: ArrayBuffer): SplatData {
   const n = buffer.byteLength / ROW;
   const f32 = new Float32Array(buffer);
   const u8 = new Uint8Array(buffer);
-  const out = allocSplatData(n);
+  const out = allocSplatData(n, "srgb"); // RGBA8 display colors, no SH
   const { centers, scales, rotations, colors } = out;
   for (let i = 0; i < n; i++) {
     const f = i * 8;

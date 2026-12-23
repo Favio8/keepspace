@@ -291,10 +291,13 @@ class JobContext:
         cwd: Path | None = None,
         on_line: Callable[[str], None] | None = None,
         env: dict[str, str] | None = None,
+        timeout: float | None = None,
+        log_output: bool = True,
     ) -> int:
         """Launch a subprocess, stream stdout/stderr to job.log, and support instant kill."""
         self.check_cancelled()
-        self.log(f"$ {' '.join(cmd)}")
+        if log_output:
+            self.log(f"$ {' '.join(cmd)}")
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
@@ -306,9 +309,19 @@ class JobContext:
             errors="replace",
             bufsize=1,
         )
+        expired = threading.Event()
+
+        def expire() -> None:
+            if proc.poll() is None:
+                expired.set()
+                kill_process_tree(proc)
+
+        timer = threading.Timer(timeout, expire) if timeout is not None else None
         with self._lock:
             self._active_procs.add(proc)
         try:
+            if timer is not None:
+                timer.start()
             self.check_cancelled()  # cancellation during Popen/registration
             assert proc.stdout is not None
             with self.log_path.open("a", encoding="utf-8", buffering=1) as stream:
@@ -316,13 +329,19 @@ class JobContext:
                     self.check_cancelled()
                     cleaned = raw_line.rstrip()
                     if cleaned:
-                        self.log(cleaned, stream=stream)
+                        if log_output:
+                            self.log(cleaned, stream=stream)
                         if on_line:
                             on_line(cleaned)
             return_code = proc.wait()
             self.check_cancelled()
+            if expired.is_set():
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Subprocess exceeded its time budget")
             return return_code
         finally:
+            if timer is not None:
+                timer.cancel()
+                timer.join()
             with self._lock:
                 self._active_procs.discard(proc)
             if proc.poll() is None:

@@ -22,6 +22,63 @@ class ColmapCameraPose:
     up: np.ndarray  # (3,) float64, unit true-sky direction (R^T [0, -1, 0])
     forward: np.ndarray  # (3,) float64, unit viewing direction (R^T [0, 0, 1])
     rotation: np.ndarray  # (3, 3) float64 world-to-camera R
+    camera_id: int = 0
+
+
+@dataclass(frozen=True)
+class ColmapCamera:
+    camera_id: int
+    model_id: int
+    width: int
+    height: int
+    params: tuple[float, ...]
+
+    @property
+    def fy(self) -> float:
+        return self.params[0 if self.model_id in (0, 2, 3, 8, 9) else 1]
+
+
+# COLMAP binary camera records have no length field. Include the additional
+# fisheye models so mixed-model datasets can still be traversed safely.
+_MODELS = {
+    0: ("SIMPLE_PINHOLE", 3), 1: ("PINHOLE", 4), 2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5), 4: ("OPENCV", 8), 5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12), 7: ("FOV", 5), 8: ("SIMPLE_RADIAL_FISHEYE", 4),
+    9: ("RADIAL_FISHEYE", 5), 10: ("THIN_PRISM_FISHEYE", 12),
+}
+
+
+def parse_colmap_cameras(sparse_model_dir: Path) -> dict[int, ColmapCamera]:
+    cameras = {}
+    binary = sparse_model_dir / "cameras.bin"
+    if binary.is_file():
+        data = binary.read_bytes()
+        offset = 8
+        try:
+            for _ in range(struct.unpack_from("<Q", data)[0]):
+                cid, mid, w, h = struct.unpack_from("<IiQQ", data, offset)
+                size = _MODELS[mid][1]
+                params = struct.unpack_from(f"<{size}d", data, offset + 24)
+                offset += 24 + 8 * size
+                cameras[cid] = ColmapCamera(cid, mid, w, h, params)
+            if cameras:
+                return cameras
+        except (KeyError, struct.error):
+            pass  # Unrecognized model or truncated file. Prefer a text backup.
+    path = sparse_model_dir / "cameras.txt"
+    if path.is_file():
+        ids = {name: mid for mid, (name, _) in _MODELS.items()}
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                cid, name, w, h, *params = line.partition("#")[0].split()
+                mid = ids[name]
+                if len(params) == _MODELS[mid][1]:
+                    cameras[int(cid)] = ColmapCamera(
+                        int(cid), mid, int(w), int(h), tuple(map(float, params))
+                    )
+            except (KeyError, ValueError):
+                continue
+    return cameras
 
 
 @dataclass
@@ -35,6 +92,7 @@ class CanonicalAlignment:
     initial_camera: CameraPose
     cameras: list[ColmapCameraPose]
     has_points: bool = True
+    intrinsics: dict[int, ColmapCamera] | None = None
 
 
 def _normalize_vec(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
@@ -117,6 +175,7 @@ def _pose_from_qt(
     name: str,
     qvec: tuple[float, float, float, float],
     tvec: tuple[float, float, float],
+    camera_id: int,
 ) -> ColmapCameraPose:
     R = quat_wxyz_to_rotmat(np.array(qvec, dtype=np.float64))
     t = np.array(tvec, dtype=np.float64)
@@ -131,6 +190,7 @@ def _pose_from_qt(
         up=up,
         forward=forward,
         rotation=R,
+        camera_id=camera_id,
     )
 
 
@@ -152,7 +212,7 @@ def parse_colmap_images(sparse_model_dir: Path) -> list[ColmapCameraPose]:
             offset += 32
             tx, ty, tz = struct.unpack_from("<3d", data, offset)
             offset += 24
-            _camera_id = struct.unpack_from("<I", data, offset)[0]
+            camera_id = struct.unpack_from("<I", data, offset)[0]
             offset += 4
 
             nul_idx = data.find(b"\x00", offset)
@@ -170,7 +230,9 @@ def parse_colmap_images(sparse_model_dir: Path) -> list[ColmapCameraPose]:
                 break
             offset += pts_bytes
 
-            poses.append(_pose_from_qt(image_id, name, (qw, qx, qy, qz), (tx, ty, tz)))
+            if not all(map(math.isfinite, (qw, qx, qy, qz, tx, ty, tz))):
+                continue
+            poses.append(_pose_from_qt(image_id, name, (qw, qx, qy, qz), (tx, ty, tz), camera_id))
         if poses:
             poses.sort(key=lambda p: (p.name, p.image_id))
             return poses
@@ -191,10 +253,13 @@ def parse_colmap_images(sparse_model_dir: Path) -> list[ColmapCameraPose]:
                 image_id = int(parts[0])
                 qw, qx, qy, qz = (float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]))
                 tx, ty, tz = (float(parts[5]), float(parts[6]), float(parts[7]))
+                camera_id = int(parts[8])
                 name = parts[9]
             except ValueError:
                 continue
-            poses.append(_pose_from_qt(image_id, name, (qw, qx, qy, qz), (tx, ty, tz)))
+            if not all(map(math.isfinite, (qw, qx, qy, qz, tx, ty, tz))):
+                continue
+            poses.append(_pose_from_qt(image_id, name, (qw, qx, qy, qz), (tx, ty, tz), camera_id))
         if poses:
             poses.sort(key=lambda p: (p.name, p.image_id))
             return poses
@@ -305,59 +370,58 @@ def _compute_initial_camera(
     R_align: np.ndarray,
     centroid: np.ndarray,
     scale: float,
-    r_core: float,
+    points: np.ndarray | None,
+    intrinsics: dict[int, ColmapCamera] | None,
 ) -> CameraPose:
-    """Derive a natural, upright initial Three.js camera pose from COLMAP camera trajectory."""
-    # A sphere of radius r fits a 52-degree frustum at d >= r / sin(26 degrees).
-    radius = r_core * scale
-    fit = max(0.35, 1.05 * radius / math.sin(math.radians(26)))
-    up = np.array([0., 1., 0.])
-    pos = np.array([0., 0.15 * fit, fit])
-    fov = 52.0
-    if cameras:
-        median = np.median([c.center for c in cameras], axis=0)
+    """Keep the capture center and aim down its optical axis at typical visible depth."""
+    fallback = CameraPose(position=[0., 0.9, 6.], target=[0., 0., 0.], up=[0., 1., 0.], fov=48.)
+    if not cameras:
+        return fallback
 
-        def score(cam: ColmapCameraPose) -> tuple[bool, bool, float]:
-            delta = centroid - cam.center
-            distance = float(np.linalg.norm(delta))
-            facing = float(delta @ cam.forward) > 0.0
-            return (
-                facing and distance * scale >= fit,
-                facing,
-                -float(np.linalg.norm(cam.center - median)),
-            )
+    middle = (len(cameras) - 1) / 2
+    mean = _normalize_vec(np.mean([c.forward for c in cameras], axis=0), np.zeros(3))
+    distances = np.linalg.norm([c.center - centroid for c in cameras], axis=1) * scale
+    typical = max(0.4, float(np.median(distances)))
 
-        rep = max(cameras, key=score)
-        pos = scale * (R_align @ (rep.center - centroid))
-        forward = _normalize_vec(R_align @ rep.forward, np.array([0., 0., -1.]))
-        distance = float(np.linalg.norm(pos))
-        # Retain a captured viewpoint where possible. Widen gently up to a natural
-        # photographic 58-degree vertical FOV, then pull back along the same view
-        # ray so close-range indoor captures avoid fisheye distortion and uncaptured
-        # peripheral borders.
-        if distance < 0.35 or pos @ forward >= 0:
-            pos = -forward * fit
-        elif distance < fit:
-            max_fov_deg = 58.0
-            minimum = 1.05 * radius / math.sin(math.radians(max_fov_deg / 2.0))
-            pos *= max(1.0, minimum / distance)
-            sin_arg = min(1.0, 1.05 * radius / float(np.linalg.norm(pos)))
-            fov = min(max_fov_deg, math.degrees(2.0 * math.asin(sin_arg)))
+    def score(i: int) -> tuple[bool, bool, float]:
+        c = cameras[i]
+        depth = float((centroid - c.center) @ c.forward) * scale
+        quality = (float(c.forward @ mean) - abs(i - middle) / len(cameras)
+                   - 0.35 * abs(distances[i] - typical) / typical)
+        return depth > 0, depth >= 0.4, quality
 
-        view = -pos / np.linalg.norm(pos)
-        if abs(float(view @ up)) > 0.999:
-            # lookAt is singular at a pole. Preserve captured screen-up there.
-            screen_up = R_align @ rep.up
-            projected = screen_up - (screen_up @ view) * view
-            axis = np.eye(3)[np.argmin(np.abs(view))]
-            up = _normalize_vec(projected, _normalize_vec(np.cross(view, axis), axis))
+    rep = cameras[max(range(len(cameras)), key=score)]
+    pos = scale * (R_align @ (rep.center - centroid))
+    forward = _normalize_vec(R_align @ rep.forward, np.array([0., 0., -1.]))
+    # Preserve roll and avoid lookAt singularities even for vertical shots.
+    screen_up = R_align @ rep.up
+    axis = np.eye(3)[np.argmin(np.abs(forward))]
+    up = _normalize_vec(screen_up - (screen_up @ forward) * forward,
+                        _normalize_vec(np.cross(forward, axis), axis))
+    camera = (intrinsics or {}).get(rep.camera_id)
+    fov = 48.
+    if camera and camera.height > 0 and math.isfinite(camera.fy) and camera.fy > 0:
+        angle = math.degrees(2 * math.atan2(camera.height / 2, camera.fy))
+        fov = min(62., max(36., angle))
 
-    return CameraPose(position=pos.tolist(), target=[0., 0., 0.], up=up.tolist(), fov=fov)
+    depth = float(-pos @ forward)
+    if points is not None:
+        rays = points - rep.center
+        z = rays @ rep.forward
+        radius = z * math.tan(math.radians(fov / 2))
+        visible = (z > 0) & (np.einsum("ij,ij->i", rays, rays) <= z*z + radius*radius)
+        if visible.sum() >= 3:
+            depth = float(np.median(z[visible])) * scale
+    target = pos + forward * max(0.4, depth)
+    if not np.isfinite([pos, target]).all() or np.linalg.norm(target - pos) <= 0.1:
+        return fallback
+    return CameraPose(position=pos.tolist(), target=target.tolist(), up=up.tolist(), fov=fov)
 
 
 def compute_canonical_alignment(
     cameras: list[ColmapCameraPose],
     points_3d: np.ndarray | None = None,
+    intrinsics: dict[int, ColmapCamera] | None = None,
 ) -> CanonicalAlignment:
     """Compute canonical gravity-aligned Y-up similarity transform and initial_camera."""
     cameras = [c for c in cameras if np.isfinite([c.center, c.up, c.forward]).all()]
@@ -382,7 +446,9 @@ def compute_canonical_alignment(
         r_core = 2.5
 
     scale = 2.5 / r_core
-    initial_camera = _compute_initial_camera(cameras, R_align, centroid, scale, r_core)
+    initial_camera = _compute_initial_camera(
+        cameras, R_align, centroid, scale, points_3d if has_points else None, intrinsics
+    )
     return CanonicalAlignment(
         R_align=R_align,
         centroid=centroid,
@@ -391,6 +457,7 @@ def compute_canonical_alignment(
         initial_camera=initial_camera,
         cameras=cameras,
         has_points=has_points,
+        intrinsics=intrinsics,
     )
 
 
@@ -401,7 +468,7 @@ def finalize_alignment_with_points(
     """Recompute centroid/scale/initial_camera from Gaussian centers when sparse points were absent."""
     if alignment.has_points or len(points_3d) < 3:
         return alignment
-    updated = compute_canonical_alignment(alignment.cameras, points_3d)
+    updated = compute_canonical_alignment(alignment.cameras, points_3d, alignment.intrinsics)
     return updated if updated.has_points else alignment
 
 
@@ -411,16 +478,58 @@ def compute_colmap_canonical_alignment(sparse_model_dir: Path) -> CanonicalAlign
     points_3d = parse_colmap_points3d(sparse_model_dir)
     if not cameras and len(points_3d) < 3:
         return None
-    return compute_canonical_alignment(cameras, points_3d if len(points_3d) >= 3 else None)
+    return compute_canonical_alignment(cameras, points_3d, parse_colmap_cameras(sparse_model_dir))
+
+
+SH_C1 = 0.4886025119029199
+SH_C2 = (1.0925484305920792, -1.0925484305920792, 0.31539156525252005,
+         -1.0925484305920792, 0.5462742152960396)
+SH_C3 = (-0.5900435899266435, 2.890611442640554, -0.4570457994644658,
+         0.3731763325901154, -0.4570457994644658, 1.445305721320277, -0.5900435899266435)
+
+
+def _sh_bands(d: np.ndarray):
+    """INRIA real SH basis in increasing m, excluding the invariant DC term."""
+    x, y, z = d.T
+    yield SH_C1 * np.column_stack((-y, z, -x))
+    xx, yy, zz = x*x, y*y, z*z
+    yield SH_C2 * np.column_stack((x*y, y*z, 2*zz-xx-yy, x*z, xx-yy))
+    yield SH_C3 * np.column_stack((
+        y*(3*xx-yy), x*y*z, y*(4*zz-xx-yy), z*(2*zz-3*xx-3*yy),
+        x*(4*zz-xx-yy), z*(xx-yy), x*(xx-3*yy),
+    ))
+
+
+def rotate_sh(sh_coeffs: np.ndarray, R: np.ndarray) -> np.ndarray:
+    """Solve Y(d) D = Y(R.T d) separately in each rotation-invariant band.
+
+    The 32 Fibonacci directions give full column rank through degree three.
+    This is exact interpolation in a closed subspace, not a sampled projection
+    of the radiance. Only the small rotation blocks need double precision.
+    """
+    if sh_coeffs.ndim != 3 or sh_coeffs.shape[1:] not in ((3, 3), (8, 3), (15, 3)):
+        raise ValueError("Expected SH shape (N, 3|8|15, 3)")
+    i = np.arange(32)
+    z = 1 - (2*i + 1) / len(i)
+    r = np.sqrt(1 - z*z)
+    phi = i * math.pi * (3 - math.sqrt(5))
+    d = np.column_stack((r*np.cos(phi), r*np.sin(phi), z))
+    dtype = np.result_type(sh_coeffs.dtype, np.float32)
+    result = np.empty(sh_coeffs.shape, dtype=dtype)
+    offset = 0
+    for basis, rotated in zip(_sh_bands(d), _sh_bands(d @ R)):
+        stop = offset + basis.shape[1]
+        block = np.linalg.lstsq(basis, rotated, rcond=None)[0]
+        block[np.abs(block) < 1e-14] = 0.
+        np.matmul(block.astype(dtype), sh_coeffs[:, offset:stop], out=result[:, offset:stop])
+        if stop == sh_coeffs.shape[1]:
+            break
+        offset = stop
+    return result
 
 
 def rotate_sh1(sh1: np.ndarray, R_align: np.ndarray) -> np.ndarray:
-    """Rotate RGB first-order SH coefficients in the 3DGS (-y, z, -x) basis."""
-    # B maps each RGB column to v = (-c1, -c_minus1, c0). Conjugate
-    # once so (R d) dot (R v) = d dot v for every viewing direction d.
-    B = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    rotation = B.T @ np.asarray(R_align, dtype=np.float32) @ B
-    return rotation @ sh1
+    return rotate_sh(sh1, R_align)
 
 
 def transform_gaussians(

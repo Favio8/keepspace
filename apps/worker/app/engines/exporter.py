@@ -65,7 +65,8 @@ def finalize_space_export(
     if training.splat_path.suffix.lower() not in {".spz", ".ply", ".splat"}:
         raise ValueError("Invalid splat extension")
     meta = ReconstructionMeta(
-        engine=ctx.engine_name, preset=ctx.preset, frames_used=len(frames.selected_frames),
+        engine=ctx.engine_name, preset=ctx.preset,
+        frames_used=poses.registered_images if poses.registered_images > 0 else len(frames.selected_frames),
         splat_count=training.splat_count, psnr=training.psnr,
         duration_sec=round(duration_sec, 2), created_at=utc_iso_now(),
     )

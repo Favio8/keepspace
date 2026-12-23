@@ -562,8 +562,8 @@ def test_vault_no_cache_headers_and_expired_upload_cleanup(tmp_path: Path) -> No
         assert int(head_res.headers.get("content-length", "0")) == len(ply_res.content)
 
 
-def test_close_range_camera_caps_fov_to_natural_photographic_range(tmp_path: Path) -> None:
-    """Close-range handheld indoor capture caps vertical FOV <= 58 deg instead of 90 deg fisheye."""
+def test_close_range_camera_preserves_capture_center(tmp_path: Path) -> None:
+    """Missing intrinsics use the natural indoor default without moving the camera."""
     rng = np.random.default_rng(321)
     # Camera close to the subject (distance ~ 2.0 while r_core ~ 2.5 -> distance < fit)
     cameras = [
@@ -577,9 +577,10 @@ def test_close_range_camera_caps_fov_to_natural_photographic_range(tmp_path: Pat
     alignment = compute_colmap_canonical_alignment(sparse_dir)
     assert alignment is not None
     cam = alignment.initial_camera
-    assert 45.0 <= cam.fov <= 58.0 + 1e-6
+    assert cam.fov == 48.
+    np.testing.assert_allclose(cam.position, -alignment.scale * (alignment.R_align @ alignment.centroid))
     dist = float(np.linalg.norm(np.array(cam.position) - np.array(cam.target)))
-    assert dist * math.sin(math.radians(cam.fov / 2.0)) >= 2.5
+    assert 0.4 <= dist < 5.4
 
 
 def test_giant_and_needle_floater_pruning() -> None:

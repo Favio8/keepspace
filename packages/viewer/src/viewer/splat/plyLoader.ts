@@ -1,8 +1,9 @@
 /**
  * Binary PLY loader for standard 3DGS exports (INRIA / Brush / gsplat / KeepSpace MockEngine).
  * Handles any property order, extra properties (normals, …) and both endiannesses.
- * f_rest_* (≥ 9, channel-major) keeps the degree-1 SH bands for view-dependent color.
- * Plain colored point clouds (red/green/blue, no scales) get isotropic splats.
+ * f_rest_* (9 / 24 / 45, channel-major) → SH degree 1 / 2 / 3, quantized to the SPZ byte domain.
+ * f_dc is stored as the SPZ DC byte ("sh_dc" domain, decoded unclamped on the GPU).
+ * Plain colored point clouds (red/green/blue, no scales) get isotropic "srgb" splats.
  * 解析标准 3DGS 二进制 PLY：x,y,z,f_dc_0..2,opacity,scale_0..2,rot_0..3（其它属性自动跳过）。
  */
 import {
@@ -10,11 +11,12 @@ import {
   clamp01,
   compactDeadSplats,
   computeBounds,
+  encodeDcByte,
   normalizeQuat,
-  SH_C0,
-  SH1_BYTES,
   quantizeSh,
+  shCoeffs,
   sigmoid,
+  type ShDegree,
   type SplatData,
 } from "./splatData";
 
@@ -94,23 +96,26 @@ function readValue(view: DataView, type: PlyType, o: number, le: boolean): numbe
 }
 
 /**
- * Degree-1 SH properties in `SplatData.sh1` order, or null when the PLY has no usable f_rest_*.
- * 3DGS stores f_rest channel-major: K = restCount / 3 coefficients per channel, so band j of
- * channel c is f_rest_{c·K + j}. Higher bands (j ≥ 3) are ignored.
+ * SH properties in `SplatData.sh` order (coefficient-major, RGB interleaved) plus the degree,
+ * or null when the PLY has no usable f_rest_*. 3DGS stores f_rest channel-major: K = N / 3
+ * coefficients per channel (N = 9 / 24 / 45 → degree 1 / 2 / 3), so coefficient j of channel c
+ * is f_rest_{c·K + j}. A non-standard K keeps the largest complete degree.
  */
-function degree1ShProps(props: PlyProperty[]): PlyProperty[] | null {
+function shProperties(props: PlyProperty[]): { degree: ShDegree; props: PlyProperty[] } | null {
   const rest = new Map<number, PlyProperty>();
   for (const p of props) {
     const m = /^f_rest_(\d+)$/.exec(p.name);
     if (m) rest.set(Number(m[1]), p);
   }
   const count = rest.size;
-  if (count < SH1_BYTES || count % 3 !== 0) return null;
+  if (count < 9 || count % 3 !== 0) return null;
   for (let i = 0; i < count; i++) if (!rest.has(i)) return null; // gaps: not a 3DGS SH layout
   const K = count / 3;
+  const degree: ShDegree = K >= 15 ? 3 : K >= 8 ? 2 : 1;
+  const coeffs = shCoeffs(degree);
   const out: PlyProperty[] = [];
-  for (let j = 0; j < 3; j++) for (let c = 0; c < 3; c++) out.push(rest.get(c * K + j)!);
-  return out;
+  for (let j = 0; j < coeffs; j++) for (let c = 0; c < 3; c++) out.push(rest.get(c * K + j)!);
+  return { degree, props: out };
 }
 
 /** Accepts an ArrayBuffer or any Uint8Array view (e.g. a streamed buffer) without copying. */
@@ -153,12 +158,18 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const isGaussian = sc.every(Boolean) && rot.every(Boolean);
   const hasDc = dc.every(Boolean);
   const hasRgb = rgb.every(Boolean);
-  const shProps = degree1ShProps(props);
+  // SH bands only make sense on top of a DC term.
+  const shInfo = hasDc ? shProperties(props) : null;
+  const shProps = shInfo?.props ?? null;
+  const shStride = shProps?.length ?? 0;
 
-  const out = allocSplatData(n);
+  const out = allocSplatData(n, hasDc ? "sh_dc" : "srgb");
   const { centers, scales, rotations, colors } = out;
-  const sh1 = shProps && hasDc ? new Uint8Array(n * SH1_BYTES) : undefined;
-  if (sh1) out.sh1 = sh1;
+  const sh = shInfo ? new Uint8Array(n * shStride) : undefined;
+  if (sh && shInfo) {
+    out.sh = sh;
+    out.shDegree = shInfo.degree;
+  }
   const le = header.littleEndian;
   const absOffset = bytes.byteOffset + offset;
 
@@ -173,7 +184,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
     const ko = k(op);
     const ks0 = k(sc[0]!), ks1 = k(sc[1]!), ks2 = k(sc[2]!);
     const kr0 = k(rot[0]!), kr1 = k(rot[1]!), kr2 = k(rot[2]!), kr3 = k(rot[3]!);
-    const kSh = sh1 && shProps ? shProps.map(k) : null;
+    const kSh = sh && shProps ? Int32Array.from(shProps, k) : null;
     /** Decodes rows [i0, i1) from `floats`, where row i starts at float index i * strideF + base. */
     const decodeRows = (floats: Float32Array, i0: number, i1: number, base: number): void => {
       for (let i = i0; i < i1; i++) {
@@ -181,11 +192,14 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
         centers[i * 3] = floats[b + kx]!;
         centers[i * 3 + 1] = floats[b + ky]!;
         centers[i * 3 + 2] = floats[b + kz]!;
-        if (kSh) for (let j = 0; j < SH1_BYTES; j++) sh1![i * SH1_BYTES + j] = quantizeSh(floats[b + kSh[j]!]!);
+        if (kSh) {
+          const o = i * shStride;
+          for (let j = 0; j < shStride; j++) sh![o + j] = quantizeSh(floats[b + kSh[j]!]!);
+        }
         if (hasDc) {
-          colors[i * 4] = Math.round(clamp01(0.5 + SH_C0 * floats[b + kd0]!) * 255);
-          colors[i * 4 + 1] = Math.round(clamp01(0.5 + SH_C0 * floats[b + kd1]!) * 255);
-          colors[i * 4 + 2] = Math.round(clamp01(0.5 + SH_C0 * floats[b + kd2]!) * 255);
+          colors[i * 4] = encodeDcByte(floats[b + kd0]!);
+          colors[i * 4 + 1] = encodeDcByte(floats[b + kd1]!);
+          colors[i * 4 + 2] = encodeDcByte(floats[b + kd2]!);
         } else if (hasRgb) {
           colors[i * 4] = Math.round(clamp01(floats[b + kc0]! / 255) * 255);
           colors[i * 4 + 1] = Math.round(clamp01(floats[b + kc1]! / 255) * 255);
@@ -229,12 +243,12 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
       centers[i * 3] = get(pos[0]!, base);
       centers[i * 3 + 1] = get(pos[1]!, base);
       centers[i * 3 + 2] = get(pos[2]!, base);
-      if (sh1 && shProps) for (let j = 0; j < SH1_BYTES; j++) sh1[i * SH1_BYTES + j] = quantizeSh(get(shProps[j]!, base));
+      if (sh && shProps) for (let j = 0; j < shStride; j++) sh[i * shStride + j] = quantizeSh(get(shProps[j]!, base));
       for (let c = 0; c < 3; c++) {
         const f = dc[c];
         const r = rgb[c];
-        const v = hasDc && f ? clamp01(0.5 + SH_C0 * get(f, base)) : hasRgb && r ? get(r, base) / 255 : 0.8;
-        colors[i * 4 + c] = Math.round(clamp01(v) * 255);
+        if (hasDc && f) colors[i * 4 + c] = encodeDcByte(get(f, base));
+        else colors[i * 4 + c] = Math.round(clamp01(hasRgb && r ? get(r, base) / 255 : 0.8) * 255);
       }
       colors[i * 4 + 3] = Math.round(clamp01(op ? sigmoid(get(op, base)) : 1) * 255);
       if (isGaussian) {

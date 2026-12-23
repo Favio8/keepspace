@@ -48,7 +48,7 @@ def test_top_down_alignment_and_tiny_core():
     view = np.subtract(cam.target, cam.position)
     assert np.linalg.norm(np.cross(view, cam.up)) > 0.99 * np.linalg.norm(view)
     assert np.dot(cam.up, fit.R_align @ cameras[0].up) > 0
-    assert np.linalg.norm(view) * math.sin(math.radians(cam.fov / 2)) >= 2.5
+    assert np.linalg.norm(view) == pytest.approx(6.)
     assert cam.position[1] > 0
     assert np.isfinite(compute_canonical_alignment([], np.zeros((3, 3))).scale)
 
@@ -61,7 +61,8 @@ def test_camera_prefers_valid_captured_view():
     fit = compute_canonical_alignment([pose(0.1, -1), pose(2, 1), pose(4, -1)], cloud)
     np.testing.assert_allclose(fit.initial_camera.position, [0., 0., 10.])
     fallback = compute_canonical_alignment([pose(2, 1)], cloud)
-    assert fallback.initial_camera.position[2] > 0
+    assert fallback.initial_camera.position[2] == -5.
+    assert np.linalg.norm(np.subtract(fallback.initial_camera.target, fallback.initial_camera.position)) == pytest.approx(0.4)
     assert np.linalg.norm(compute_canonical_alignment([], cloud).initial_camera.position) > 5.7
 
 

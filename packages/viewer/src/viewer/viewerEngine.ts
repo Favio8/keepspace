@@ -4,8 +4,9 @@
  *
  * Rendering is demand-driven: the rAF loop runs only while something changes (camera input,
  * damping, flights, fades, worker sort results, resizes, the time-sliced occlusion pass or a
- * pending resolution restore) and sleeps otherwise or while the page is hidden. While the
- * camera moves the drawing buffer drops to ≤ 1.25× DPR and returns to ≤ 2× once settled.
+ * pending resolution restore) and sleeps otherwise or while the page is hidden. The drawing
+ * buffer stays at ≤ 2× DPR while frames keep up and steps down (1.75 → 1.5 → 1.25×) only when
+ * the smoothed frame time stays above 22 ms; full resolution returns once the camera settles.
  * 查看器内核：桌面控制台与嵌入式 WebView 共用同一套渲染/拾取/图钉/音频逻辑。
  */
 import * as THREE from "three";
@@ -52,9 +53,21 @@ const OCCLUSION_PINS_PER_FRAME = 2;
 const OCCLUSION_SETTLE_MS = 220;
 /** Drawing-buffer reallocation is deferred until the container stops resizing. */
 const RESIZE_DEBOUNCE_MS = 120;
-/** Dynamic resolution: pixel ratio cap while the camera moves, restored this long after. */
-const DRS_MOVING_RATIO = 1.25;
-const DRS_SETTLE_MS = 120;
+/** Dynamic resolution: frame-time-adaptive pixel-ratio ladder (see `updateResolution`). */
+const DRS_STEPS = [2, 1.75, 1.5, 1.25] as const;
+/** Smoothed frame time above this for DRS_FRAMES consecutive frames → one step down. */
+const DRS_SLOW_MS = 22;
+/** Smoothed frame time below this for DRS_FRAMES consecutive frames → one step up. */
+const DRS_FAST_MS = 14;
+const DRS_FRAMES = 3;
+/** EMA weight of the newest frame interval. */
+const DRS_EMA = 0.25;
+/** Nominal 60 Hz frame interval (EMA seed after a pause or a resolution step). */
+const DRS_NOMINAL_MS = 1000 / 60;
+/** Gaps longer than this are loop wake-ups, not frame times. */
+const DRS_MAX_SAMPLE_MS = 250;
+/** Full resolution is restored this long after the camera stops. */
+const DRS_SETTLE_MS = 150;
 const MAX_PIXEL_RATIO = 2;
 
 export class ViewerEngine {
@@ -83,6 +96,11 @@ export class ViewerEngine {
   /** Pixel ratio currently applied to the renderer, and the full-quality target. */
   private ratio = 1;
   private maxRatio = 1;
+  /** Smoothed interval between consecutive rendered frames (ms). */
+  private frameMs = DRS_NOMINAL_MS;
+  private lastFrameAt = 0;
+  private slowFrames = 0;
+  private fastFrames = 0;
   private readonly onVisibility = (): void => {
     if (!document.hidden) this.invalidate();
   };
@@ -469,20 +487,65 @@ export class ViewerEngine {
     this.invalidate();
   }
 
-  /** Dynamic resolution scaling: cheaper buffer while moving, full quality once settled. */
+  /**
+   * Frame-time-adaptive resolution. Interaction stays at the full crisp ratio (≤ 2× DPR) while
+   * frames keep up; only when the smoothed frame time exceeds DRS_SLOW_MS for DRS_FRAMES frames
+   * does the ratio step down one rung (2 → 1.75 → 1.5 → 1.25), and it steps back up after
+   * DRS_FRAMES frames under DRS_FAST_MS. Once the camera settles the full ratio returns at once.
+   */
   private updateResolution(now: number): void {
     if (!this.renderer || this.contextLost) return;
-    const moving = this.rig.animating || now - this.lastMove < DRS_SETTLE_MS;
-    const want = moving ? Math.min(this.maxRatio, DRS_MOVING_RATIO) : this.maxRatio;
+    const ladder = this.ratioLadder();
+    let rung = ladder.findIndex((r) => r <= this.ratio + 1e-6);
+    if (rung < 0) rung = 0;
+    const settled = !this.rig.animating && now - this.lastMove >= DRS_SETTLE_MS;
+    let next = rung;
+    if (settled) {
+      next = 0;
+      this.slowFrames = this.fastFrames = 0;
+    } else if (this.frameMs > DRS_SLOW_MS) {
+      this.fastFrames = 0;
+      if (++this.slowFrames >= DRS_FRAMES) next = Math.min(ladder.length - 1, rung + 1);
+    } else if (this.frameMs < DRS_FAST_MS) {
+      this.slowFrames = 0;
+      if (++this.fastFrames >= DRS_FRAMES) next = Math.max(0, rung - 1);
+    } else {
+      this.slowFrames = this.fastFrames = 0;
+    }
+    const want = ladder[next]!;
     if (want === this.ratio) return;
     this.ratio = want;
     this.renderer.setPixelRatio(want);
+    // A step (and the buffer reallocation it causes) restarts the measurement.
+    this.slowFrames = this.fastFrames = 0;
+    this.frameMs = DRS_NOMINAL_MS;
     this.dirty = true;
+  }
+
+  /** Full ratio first, then every DRS step below it (a 1× display has nothing to drop). */
+  private ratioLadder(): number[] {
+    const top = this.maxRatio;
+    return [top, ...DRS_STEPS.filter((s) => s < top - 1e-6)];
+  }
+
+  /** Feeds the frame-time EMA from consecutive rendered frames (pauses are ignored). */
+  private sampleFrame(now: number): void {
+    const dt = now - this.lastFrameAt;
+    if (this.lastFrameAt > 0 && dt > 0 && dt < DRS_MAX_SAMPLE_MS) this.frameMs += (dt - this.frameMs) * DRS_EMA;
+    this.lastFrameAt = now;
+  }
+
+  /** Current pixel ratio and smoothed frame time. For QA. */
+  get resolution(): { ratio: number; maxRatio: number; frameMs: number } {
+    return { ratio: this.ratio, maxRatio: this.maxRatio, frameMs: Math.round(this.frameMs * 10) / 10 };
   }
 
   private readonly tick = (now: number): void => {
     this.raf = 0;
-    if (this.disposed || document.hidden) return; // visibilitychange wakes us up again
+    if (this.disposed || document.hidden) {
+      this.lastFrameAt = 0;
+      return; // visibilitychange wakes us up again
+    }
     if (this.rig.update(now)) this.markMoved();
     if (this.fade && this.mesh) {
       const t = Math.max(0, Math.min(1, (now - this.fade.start) / this.fade.ms));
@@ -494,10 +557,13 @@ export class ViewerEngine {
     if (!this.occlusionDone && now - this.lastMove > OCCLUSION_SETTLE_MS) this.stepOcclusion();
     if (this.dirty && this.renderer && !this.contextLost) {
       this.dirty = false;
+      this.sampleFrame(now);
       // Sort before render so a main-thread sort lands in this very frame.
       this.mesh?.prepare(this.rig.camera);
       this.renderer.render(this.scene, this.rig.camera);
       this.pins.update(this.rig.camera, this.width, this.height);
+    } else {
+      this.lastFrameAt = 0; // idle frame: the next rendered frame starts a fresh interval
     }
     // Keep ticking only while something is still in motion; otherwise sleep until woken.
     if (this.contextLost) return;

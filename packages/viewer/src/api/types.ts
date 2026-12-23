@@ -16,6 +16,8 @@ export interface HealthInfo {
   version: string;
   engine: EngineName;
   mock_mode: boolean;
+  /** Engines this node can run right now (newer Workers; e.g. "gsplat" when a cloud GPU is up). */
+  engines_available?: EngineName[];
 }
 
 export interface PairingInfo {

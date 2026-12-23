@@ -7,7 +7,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiClient, ApiError } from "../api/client";
-import { ACTIVE_JOB_STATES, type HealthInfo, type JobStatus, type PairingInfo, type SpaceSummary } from "../api/types";
+import { ACTIVE_JOB_STATES, type EngineName, type HealthInfo, type JobStatus, type PairingInfo, type SpaceSummary } from "../api/types";
 
 export type ConnState = "connecting" | "online" | "offline" | "unauthorized";
 
@@ -20,6 +20,11 @@ export interface WorkerHook {
   spaces: SpaceSummary[];
   spacesLoaded: boolean;
   jobs: JobStatus[];
+  /**
+   * Engines offered for new jobs: the pairing list merged with `/api/health`
+   * `engines_available` (where newer Workers advertise e.g. "gsplat" cloud GPU training).
+   */
+  engines: EngineName[];
   connect(): Promise<void>;
   submitToken(token: string): Promise<void>;
   /** Saves a user-typed node address (`keepspace.apiBase`) and reconnects to it. */
@@ -149,15 +154,24 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, [conn, refreshJobs, refreshSpaces]);
 
-  // Telemetry every 8 s
+  // Telemetry every 8 s (health too: engine availability, e.g. a cloud GPU coming online).
+  const healthSnap = useRef("");
   useEffect(() => {
     if (conn !== "online") return;
     const t = window.setInterval(() => {
       if (hidden()) return;
       api.pairingInfo().then(setPairing, handleErr);
+      api.health().then((h) => {
+        const snap = JSON.stringify(h);
+        if (snap === healthSnap.current) return;
+        healthSnap.current = snap;
+        setHealth(h);
+      }, () => undefined);
     }, 8000);
     return () => window.clearInterval(t);
   }, [api, conn, handleErr]);
+
+  const engines = useMemo(() => mergeEngines(pairing?.available_engines, health?.engines_available), [pairing, health]);
 
   // Jobs: 1.5 s while anything is running, 6 s otherwise
   const anyActive = jobs.some(isActive);
@@ -187,5 +201,15 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => window.clearInterval(t);
   }, [api, conn, connect]);
 
-  return { api, conn, connError, health, pairing, spaces, spacesLoaded, jobs, connect, submitToken, changeBase, refreshSpaces, refreshJobs };
+  return { api, conn, connError, health, pairing, spaces, spacesLoaded, jobs, engines, connect, submitToken, changeBase, refreshSpaces, refreshJobs };
+}
+
+/** Union of both engine lists, de-duplicated, pairing order first. */
+export function mergeEngines(...lists: Array<readonly EngineName[] | null | undefined>): EngineName[] {
+  const out: EngineName[] = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const e of list as readonly unknown[]) if (typeof e === "string" && e !== "" && !out.includes(e as EngineName)) out.push(e as EngineName);
+  }
+  return out;
 }

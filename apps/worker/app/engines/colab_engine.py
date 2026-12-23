@@ -1,0 +1,438 @@
+"""Local FFmpeg/COLMAP and Vault publication around one leased Colab GPU."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import logging
+import math
+import re
+import subprocess
+import time
+import zipfile
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
+
+import numpy as np
+from PIL import Image, UnidentifiedImageError
+
+from app.config import Settings
+from app.engines.base import (
+    EngineError, FrameExtractionResult, JobContext, PoseEstimationResult, TrainingResult,
+)
+from app.engines.brush_engine import BrushEngine
+from app.engines.filters import count_ply_vertices
+from app.storage import storage_lock
+from app.vault import atomic_write_bytes
+
+logger = logging.getLogger(__name__)
+_SESSION = re.compile(r"ks-[a-zA-Z0-9_-]{1,10}")
+_STEP = re.compile(r"\bSTEP (\d+)/(\d+) splats=\d+ loss=[\d.eE+-]+ psnr=[\d.eE+-]+")
+_QUOTA = re.compile(
+    r"\b(?:400|503)\b|quota|allocation refused|rejected accelerator|temporarily unavailable",
+    re.I,
+)
+_FAILED = "ERR_RECONSTRUCTION_FAILED"
+_CHUNK = 1_500_000  # 1.5 MB raw -> 2.0 MB base64 JSON (fast & immune to 30s proxy write timeout).
+
+
+def wsl_path(path: Path | str) -> str:
+    win = PureWindowsPath(path)
+    if win.is_absolute() and re.fullmatch("[A-Za-z]:", win.drive):
+        return f"/mnt/{win.drive[0].lower()}/{win.as_posix()[3:]}"
+    if str(path).startswith("/"):
+        return str(path)
+    raise ValueError(f"Expected an absolute local drive path: {path}")
+
+
+def _command(distro: str, *args: str) -> list[str]:
+    # Login PATH includes pipx/uv's ~/.local/bin and mirrored WSL proxy. Never interpolate user paths into shell code.
+    prefix = ["wsl.exe", *(["-d", distro] if distro else []), "-e", "bash", "-lc"]
+    return [*prefix, 'export PATH="$HOME/.local/bin:$PATH"; export PYTHONUNBUFFERED=1; exec colab "$@"', "colab", *args]
+
+
+@lru_cache(maxsize=8)
+def colab_available(distro: str) -> bool:
+    try:
+        result = subprocess.run(_command(distro, "version"), capture_output=True, timeout=8)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _leases(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(
+        _SESSION.fullmatch(name) and isinstance(distro, str) for name, distro in data.items()
+    ):
+        raise ValueError("Invalid Colab lease file")
+    return data
+
+
+def _update_lease(path: Path, name: str, distro: str | None) -> None:
+    with storage_lock(path):
+        leases = _leases(path)
+        if distro is not None:
+            if not _SESSION.fullmatch(name) or name in leases:
+                raise EngineError(_FAILED, "Cannot reserve Colab session name")
+            leases[name] = distro
+        else:
+            leases.pop(name, None)
+        atomic_write_bytes(path, json.dumps(leases, sort_keys=True).encode())
+
+
+def _confirmed_absent(name: str, output: str) -> bool:
+    lines = output.strip().splitlines()
+    if lines == ["[colab] No active sessions found on server."]:
+        return True
+    # An unknown [?] assignment may be an interrupted allocation with lost
+    # CLI metadata. Never stop it or claim successful cleanup.
+    for line in lines:
+        session = re.match(r"^\[([^]]+)\] \S+ \| Hardware:", line)
+        if not session or session[1] in ("?", name):
+            return False
+    return bool(lines)
+
+
+def _stop(path: Path, name: str, distro: str) -> bool:
+    """Cleanup deliberately bypasses the cancelled JobContext and expired job timer."""
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            _command(distro, *args), capture_output=True, timeout=25,
+            encoding="utf-8", errors="replace", check=False,
+        )
+
+    for attempt in range(3):
+        try:
+            # Idempotent recovery: a crash after stop but before lease removal
+            # means the CLI will return "not found". Verify with the server.
+            run("stop", "-s", name)
+            listing = run("sessions")
+            if listing.returncode == 0 and _confirmed_absent(name, listing.stdout):
+                _update_lease(path, name, None)
+                return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            logger.exception("Colab cleanup error for %s", name)
+        if attempt < 2:
+            time.sleep(1 + attempt)
+    logger.error("Could not confirm termination of %s. Retaining lease for recovery.", name)
+    return False
+
+
+def recover_colab_leases(settings: Settings) -> None:
+    path = settings.resolved_data_dir / "colab_leases.json"
+    try:
+        leases = _leases(path)
+    except (OSError, ValueError):
+        logger.exception("Unable to read Colab leases. Preserving %s", path)
+        return
+    for name, distro in leases.items():
+        _stop(path, name, distro)
+
+
+def _dataset(ctx: JobContext, frames: FrameExtractionResult, poses: PoseEstimationResult) -> Path:
+    root = ctx.work_dir / "undistorted"
+    if poses.dataset_dir != root or poses.alignment is None or not poses.alignment.cameras:
+        raise EngineError(_FAILED, "gsplat requires a valid undistorted COLMAP model")
+    names = {f.name for f in frames.selected_frames}
+    files = [Path("sparse/0") / f"{part}.bin" for part in ("cameras", "images", "points3D")]
+    for camera in poses.alignment.cameras:
+        if camera.name not in names or not re.fullmatch(r"frame_\d+\.jpg", camera.name):
+            raise EngineError(_FAILED, "Unexpected registered image name")
+        files.append(Path("images") / camera.name)
+    archive = ctx.work_dir / "dataset.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as output:
+        for relative in files:
+            ctx.check_cancelled()
+            source = root / relative
+            if source.resolve() != source.absolute() or not source.is_file():
+                raise EngineError(_FAILED, f"Missing or redirected dataset file: {relative}")
+            if source.suffix.lower() in {".jpg", ".jpeg"} and source.stat().st_size > 160_000:
+                try:
+                    with Image.open(source) as img:
+                        buf = io.BytesIO()
+                        img.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+                    raw_jpg = buf.getvalue()
+                    if len(raw_jpg) < source.stat().st_size:
+                        output.writestr(relative.as_posix(), raw_jpg, compress_type=zipfile.ZIP_STORED)
+                        continue
+                except (OSError, UnidentifiedImageError):
+                    pass
+            compress = zipfile.ZIP_STORED if source.suffix.lower() in {".jpg", ".jpeg"} else zipfile.ZIP_DEFLATED
+            output.write(source, relative.as_posix(), compress_type=compress)
+    ctx.log(f"Packaged dataset.zip ({archive.stat().st_size / (1024 * 1024):.1f} MiB)")
+    return archive
+
+
+def _write_ply_from_npz(npz_path: Path, ply_path: Path) -> None:
+    """Reconstruct standard binary INRIA PLY locally from compact float16/int8 NPZ transfer."""
+    with np.load(npz_path) as data:
+        means = data["means"].astype(np.float32, copy=False)
+        sh0 = data["sh0"].astype(np.float32, copy=False)
+        opacities = data["opacities"].astype(np.float32, copy=False)
+        scales = data["scales"].astype(np.float32, copy=False)
+        quats = data["quats"].astype(np.float32, copy=False)
+        shn_q = data["shN_q"]
+        shn_scale = float(data["shN_scale"])
+        shn = (shn_q.astype(np.float32) * shn_scale) if shn_q.size else np.zeros((len(means), 0, 3), dtype=np.float32)
+    n = len(means)
+    rest = shn.transpose(0, 2, 1).reshape(n, -1)
+    fields = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
+    fields += [f"f_rest_{i}" for i in range(rest.shape[1])]
+    fields += ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+    header = ["ply", "format binary_little_endian 1.0", f"element vertex {n}"]
+    header.extend(f"property float {name}" for name in fields)
+    with ply_path.open("wb") as f:
+        f.write(("\n".join(header) + "\nend_header\n").encode("ascii"))
+        for start in range(0, n, 65536):
+            s = slice(start, start + 65536)
+            xyz = means[s]
+            rows = np.column_stack((
+                xyz, np.zeros_like(xyz), sh0[s], rest[s],
+                opacities[s], scales[s], quats[s],
+            ))
+            rows.astype("<f4", copy=False).tofile(f)
+
+
+_GPU_SM = {"T4": "sm75", "L4": "sm89", "A100": "sm80", "H100": "sm90", "G4": "sm89"}
+
+
+def _split_for_upload(path: Path, suffix: str = ".zip") -> list[tuple[Path, bool]]:
+    """Return list of (local_file, should_unlink) chunks for parallel upload."""
+    if path.stat().st_size <= _CHUNK:
+        return [(path, False)]
+    pieces: list[tuple[Path, bool]] = []
+    with path.open("rb") as src:
+        index = 0
+        while part := src.read(_CHUNK):
+            piece = Path(f"{path}.{index:04d}") if suffix == "" else path.with_suffix(f"{suffix}.{index:04d}")
+            piece.write_bytes(part)
+            pieces.append((piece, True))
+            index += 1
+    return pieces
+
+
+class ColabEngine(BrushEngine):
+    """Share the local stages with Brush, replacing only its trainer and preflight."""
+
+    name = "gsplat"
+    antialiased = True
+
+    def _check_trainer(self, ctx: JobContext) -> None:
+        if not ctx.settings.colab_enabled or not colab_available(ctx.settings.colab_wsl_distro):
+            raise EngineError("ERR_ENGINE_BINARY_MISSING", "Enable Colab and install its CLI in WSL")
+
+    def train_splats(
+        self, ctx: JobContext, frames: FrameExtractionResult, poses: PoseEstimationResult,
+    ) -> TrainingResult:
+        cfg = ctx.settings
+        if not cfg.colab_enabled:
+            raise EngineError("ERR_ENGINE_BINARY_MISSING", "Colab is disabled")
+        ctx.report_stage("TRAINING", 0.)
+        dataset = _dataset(ctx, frames, poses)
+        script = Path(__file__).with_name("remote_gsplat_train.py")
+        launcher = ctx.work_dir / "launch.py"
+        launcher.write_text(
+            'import runpy\n_ = runpy.run_path("/content/remote_gsplat_train.py", run_name="__main__")\n',
+            encoding="utf-8",
+        )
+        params = cfg.resolve_preset_params(ctx.preset, engine=self.name) | ctx.params
+        name = f"ks-{ctx.job_id[-10:]}"
+        path = cfg.resolved_data_dir / "colab_leases.json"
+        distro = cfg.colab_wsl_distro
+        deadline = time.monotonic() + cfg.colab_timeout_sec
+        eval_psnr = None
+        started = time.monotonic()
+
+        def command(action: str, *args: str, attempt_timeout: float | None = None) -> bool:
+            quota = False
+            tail: list[str] = []
+
+            def line(text: str) -> None:
+                nonlocal quota, eval_psnr
+                stripped = text.strip()
+                if stripped:
+                    tail.append(stripped)
+                    if len(tail) > 5:
+                        tail.pop(0)
+                if action == "new" and _QUOTA.search(text):
+                    quota = True
+                if action != "exec":
+                    return
+                if match := _STEP.search(text):
+                    step, total = map(int, match.groups())
+                    if 0 < step <= total:
+                        ctx.log(match.group())
+                        eta = (time.monotonic() - started) * (total - step) / step
+                        ctx.report_stage("TRAINING", 5 + 90 * step / total, max(1, round(eta)))
+                if match := re.search(r"EVAL_PSNR=(\d+(?:\.\d+)?)", text):
+                    eval_psnr = float(match[1])
+                    ctx.log(match.group())
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EngineError(_FAILED, "Colab job timed out")
+            limit = min(remaining, attempt_timeout) if attempt_timeout is not None else remaining
+            ctx.log(f"Colab {action} ({name})")
+            rc = ctx.run_subprocess(
+                _command(distro, action, "-s", name, *args),
+                timeout=limit, on_line=line, log_output=False,
+            )
+            if rc and not quota:
+                detail = f" ({tail[-1][:200]})" if tail else ""
+                raise EngineError(_FAILED, f"Colab {action} failed (exit {rc}){detail}. Check WSL Colab CLI logs.")
+            return rc == 0
+
+        def transfer(action: str, *args: str) -> None:
+            for attempt in range(3):
+                try:
+                    command(action, *args)
+                    return
+                except EngineError:
+                    if attempt == 2:
+                        raise
+                    ctx.check_cancelled()
+                    ctx.log(f"Retrying Colab {action} (attempt {attempt + 2}/3)")
+                    time.sleep(2 * (attempt + 1))
+
+        def download(filename: str) -> Path:
+            dest = ctx.work_dir / filename
+            transfer("download", "content/" + filename, wsl_path(dest))
+            return dest
+
+        ctx.check_cancelled()
+        _update_lease(path, name, distro)
+        try:
+            gpus = [cfg.colab_gpu]
+            if cfg.colab_gpu not in ("L4", "T4"):
+                gpus.append("L4")
+            if cfg.colab_gpu != "T4":
+                gpus.append("T4")
+            allocated_gpu = ""
+            for gpu in gpus:
+                for attempt in range(3):
+                    try:
+                        if command("new", "--gpu", gpu):
+                            allocated_gpu = gpu
+                            ctx.log(f"Allocated {gpu}")
+                            break
+                        ctx.log(f"Colab refused {gpu} quota")
+                        break
+                    except EngineError as exc:
+                        if attempt == 2 or not re.search(r"ssl|eof|connection|timed out|reset", str(exc), re.I):
+                            raise
+                        ctx.check_cancelled()
+                        ctx.log(f"Retrying Colab new --gpu {gpu} after transient error (attempt {attempt + 2}/3)")
+                        time.sleep(2 * (attempt + 1))
+                if allocated_gpu:
+                    break
+            else:
+                raise EngineError(_FAILED, "No requested Colab GPU available")
+
+            # Upload precompiled gsplat CUDA kernel cache if available for this GPU SM (saves ~12 min JIT).
+            cache_pieces: list[tuple[Path, bool]] = []
+            cache_name = ""
+            sm_tag = _GPU_SM.get(allocated_gpu.upper(), "")
+            cache_dir = cfg.resolved_data_dir / "colab_cache"
+            if sm_tag and cache_dir.is_dir():
+                matches = sorted(cache_dir.glob(f"gsplat_cuda_*_{sm_tag}.so.gz"))
+                if matches:
+                    cache_file = matches[-1]
+                    cache_name = cache_file.name
+                    cache_pieces = _split_for_upload(cache_file, suffix="")
+                    ctx.log(f"Uploading cached CUDA kernel {cache_name} ({cache_file.stat().st_size / (1024 * 1024):.1f} MiB)")
+
+            upload_pieces = _split_for_upload(dataset)
+            all_uploads = [
+                (piece, "content/" + piece.name, should_unlink) for piece, should_unlink in upload_pieces
+            ] + [
+                (
+                    piece,
+                    "content/" + ("gsplat_cache.so.gz" if not should_unlink else f"gsplat_cache.so.gz.{piece.name.rsplit('.', 1)[-1]}"),
+                    should_unlink,
+                )
+                for piece, should_unlink in cache_pieces
+            ]
+            try:
+                if len(all_uploads) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(all_uploads))) as pool:
+                        futs = [
+                            pool.submit(transfer, "upload", wsl_path(piece), remote_target)
+                            for piece, remote_target, _ in all_uploads
+                        ]
+                        for fut in futs:
+                            fut.result()
+                else:
+                    transfer("upload", wsl_path(all_uploads[0][0]), all_uploads[0][1])
+            finally:
+                for piece, _, should_unlink in all_uploads:
+                    if should_unlink:
+                        piece.unlink(missing_ok=True)
+            transfer("upload", wsl_path(script), "content/" + script.name)
+            started = time.monotonic()
+            exec_args = [
+                "-f", wsl_path(launcher), "--timeout", "0",
+                "--env", f"KS_STEPS={params['iterations']}",
+                "--env", f"KS_CAP={params['max_splats']}",
+                "--env", f"KS_SH={params['sh_degree']}",
+            ]
+            if cache_name:
+                exec_args.extend(["--env", f"KS_CACHE_NAME={cache_name}"])
+            command("exec", *exec_args)
+            ctx.report_stage("TRAINING", 96.)
+            metrics = json.loads(download("metrics.json").read_text(encoding="utf-8"))
+            parts = int(metrics.get("parts", 0))
+            if not 0 <= parts <= 256:
+                raise EngineError(_FAILED, "Invalid PLY part count")
+            fmt = str(metrics.get("format", "")).lower()
+            gz = bool(metrics.get("gzip", False))
+            if fmt == "npz":
+                remote_base = "scene.npz"
+            elif gz:
+                remote_base = "scene.ply.gz"
+            else:
+                remote_base = "scene.ply"
+            if parts:
+                part_names = [f"{remote_base}.{i:04d}" for i in range(parts)]
+                if parts > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, parts)) as pool:
+                        downloaded = list(pool.map(download, part_names))
+                else:
+                    downloaded = [download(part_names[0])]
+                assembled = ctx.work_dir / remote_base
+                with assembled.open("wb") as out:
+                    for part in downloaded:
+                        out.write(part.read_bytes())
+                        part.unlink()
+            else:
+                assembled = download(remote_base)
+            if fmt == "npz":
+                ply = ctx.work_dir / "scene.ply"
+                _write_ply_from_npz(assembled, ply)
+                assembled.unlink(missing_ok=True)
+            elif gz:
+                ply = ctx.work_dir / "scene.ply"
+                with gzip.open(assembled, "rb") as src, ply.open("wb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        dst.write(chunk)
+                assembled.unlink(missing_ok=True)
+            else:
+                ply = assembled
+        finally:
+            if not _stop(path, name, distro):
+                ctx.log(f"WARNING: Unable to verify Colab shutdown of {name}. Lease retained.")
+
+        ctx.check_cancelled()
+        count = count_ply_vertices(ply)
+        psnr = metrics.get("psnr", eval_psnr)
+        if type(psnr) not in (float, int):
+            raise EngineError(_FAILED, "Missing held-out Colab PSNR")
+        if not math.isfinite(psnr) or count <= 0 or count != metrics.get("splats"):
+            raise EngineError(_FAILED, "Invalid Colab metrics or incomplete PLY")
+        ctx.report_stage("TRAINING", 100.)
+        return TrainingResult(ply, count, psnr)
