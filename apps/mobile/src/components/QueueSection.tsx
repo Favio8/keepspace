@@ -1,19 +1,24 @@
 /**
  * "上传与重建队列": local resumable chunk uploads (pause / resume / retry / remove) and
- * remote Worker jobs (staged deterministic progress, ETA, log tail, cancel -> DELETE /api/jobs/{id}).
+ * remote Worker jobs (staged deterministic progress, ETA, live `STEP x/y · PSNR` badge while
+ * training, log tail, cancel -> DELETE /api/jobs/{id}). Failed jobs get a plain-language headline,
+ * one concrete fixing tip and "重新拍摄 / 查看节点 / 忽略" actions; dismissals persist in SQLite.
  * Unpaired phones get a direct "去配对" path instead of a misleading "waiting for network".
  */
 import { Ionicons } from '@expo/vector-icons';
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { checkNode, isOnline } from '../services/nodeService';
 import { cancelJob } from '../services/syncService';
 import { MANUAL_PAUSE, pauseTask, removeTask, resumeTask, uploadPercent, uploadedBytes } from '../services/uploadQueue';
+import { createStore, useStore } from '../state/store';
+import { getSetting, setSetting } from '../storage/database';
 import { colors, mono, radius, shadow, spacing, TOUCH_MIN } from '../theme/tokens';
 import { ACTIVE_JOB_STATES, type JobState, type JobStatus } from '../types/contracts';
 import type { UploadTask, UploadTaskStatus } from '../types/local';
 import { formatBytes, formatPercent, formatSeconds } from '../utils/format';
+import { diagnoseFailure, formatTelemetry, parseTrainingTelemetry } from '../utils/jobDiagnostics';
 import { ProgressBar, StagedProgressBar } from './ProgressBar';
 import { showToast } from './Toast';
 
@@ -178,11 +183,31 @@ function UploadCard({
   );
 }
 
-function JobCard({ job, online, onDismiss }: { job: JobStatus; online: boolean; onDismiss?: () => void }): JSX.Element {
+function JobCard({
+  job,
+  online,
+  onDismiss,
+  onRecapture,
+  onOpenNode,
+}: {
+  job: JobStatus;
+  online: boolean;
+  onDismiss?: () => void;
+  onRecapture?: () => void;
+  onOpenNode?: () => void;
+}): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
   const active = ACTIVE_JOB_STATES.includes(job.status);
   const failed = job.status === 'FAILED';
+  const diagnosis = failed ? diagnoseFailure(job) : null;
+  const telemetry = useMemo(
+    () => (job.status === 'TRAINING' ? parseTrainingTelemetry(job.log_tail) : null),
+    [job.status, job.log_tail],
+  );
+  const live = telemetry ? formatTelemetry(telemetry) : null;
+  // Failed cards show the raw Worker message only in the expandable log, never as the headline.
+  const logLines = failed && job.error_message ? [...job.log_tail, job.error_message] : job.log_tail;
 
   const confirmCancel = (): void => {
     Alert.alert('取消重建？', '节点将停止该任务并释放 CPU/GPU，原始视频仍保留在节点上，可稍后重算。', [
@@ -218,7 +243,7 @@ function JobCard({ job, online, onDismiss }: { job: JobStatus; online: boolean; 
             {job.title}
           </Text>
           <Text style={[styles.status, { color: failed ? colors.error : colors.amber }]} numberOfLines={1}>
-            {job.stage_label || JOB_LABEL[job.status]}
+            {diagnosis ? diagnosis.headline : job.stage_label || JOB_LABEL[job.status]}
             <Text style={styles.engine}>
               {'  '}
               {job.engine} · {job.preset}
@@ -231,38 +256,73 @@ function JobCard({ job, online, onDismiss }: { job: JobStatus; online: boolean; 
             <Text style={styles.etaValue}>{formatSeconds(job.eta_sec)}</Text>
           </View>
         ) : null}
-        {onDismiss ? (
-          <Pressable
-            style={({ pressed }) => [styles.dismiss, pressed && { backgroundColor: colors.inkSoft }]}
-            onPress={onDismiss}
-            accessibilityRole="button"
-            accessibilityLabel="隐藏失败任务"
-          >
-            <Ionicons name="close" size={16} color={colors.stone} />
-          </Pressable>
-        ) : null}
       </View>
 
-      {failed ? (
-        <Text style={[styles.note, { color: colors.error }]} numberOfLines={3}>
-          {job.error_code ? `${job.error_code} · ` : ''}
-          {job.error_message ?? '重建未完成'}
-        </Text>
+      {diagnosis ? (
+        <View style={styles.diagnosis}>
+          <Ionicons name="bulb-outline" size={15} color={colors.amber} />
+          <View style={styles.diagnosisText}>
+            <Text style={styles.tip}>{diagnosis.tip}</Text>
+            {job.error_code ? (
+              <Text style={styles.code} numberOfLines={1}>
+                {job.error_code}
+              </Text>
+            ) : null}
+          </View>
+        </View>
       ) : (
-        <StagedProgressBar state={job.status} stageProgress={job.stage_progress} progress={job.progress} />
+        <>
+          {live ? (
+            <View style={styles.liveRow} accessibilityLabel={`训练进度 ${live.steps}${live.psnr ? `，画质 ${live.psnr}` : ''}`}>
+              <View style={styles.livePill}>
+                <View style={styles.liveDot} />
+                <Text style={styles.liveText} numberOfLines={1}>
+                  {live.steps}
+                </Text>
+                {live.psnr ? (
+                  <>
+                    <Text style={styles.liveSep}>·</Text>
+                    <Text style={styles.livePsnr} numberOfLines={1}>
+                      {live.psnr}
+                    </Text>
+                  </>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+          <StagedProgressBar state={job.status} stageProgress={job.stage_progress} progress={job.progress} />
+        </>
       )}
 
-      {job.log_tail.length > 0 ? (
-        <Pressable onPress={() => setExpanded((v) => !v)} style={styles.log} accessibilityRole="button">
+      {logLines.length > 0 ? (
+        <Pressable
+          onPress={() => setExpanded((v) => !v)}
+          style={styles.log}
+          accessibilityRole="button"
+          accessibilityLabel={expanded ? '收起节点日志' : '展开节点日志'}
+        >
           <Ionicons name={expanded ? 'chevron-down' : 'chevron-forward'} size={12} color={colors.stone} />
           <View style={{ flex: 1 }}>
-            {(expanded ? job.log_tail.slice(-8) : job.log_tail.slice(-1)).map((line, i) => (
+            {(expanded ? logLines.slice(-8) : logLines.slice(-1)).map((line, i) => (
               <Text key={`${i}-${line}`} style={styles.logLine} numberOfLines={expanded ? 3 : 1}>
                 {line}
               </Text>
             ))}
           </View>
         </Pressable>
+      ) : null}
+
+      {failed ? (
+        <View style={styles.actions}>
+          {diagnosis?.action === 'recapture' && onRecapture ? (
+            <IconAction icon="videocam-outline" label="重新拍摄" tone="primary" onPress={onRecapture} />
+          ) : null}
+          {diagnosis?.action === 'node' && onOpenNode ? (
+            <IconAction icon="desktop-outline" label="查看节点" tone="primary" onPress={onOpenNode} />
+          ) : null}
+          <View style={{ flex: 1 }} />
+          {onDismiss ? <IconAction icon="close-circle-outline" label="忽略" onPress={onDismiss} /> : null}
+        </View>
       ) : null}
 
       {active ? (
@@ -290,12 +350,44 @@ export interface QueueSectionProps {
   paired: boolean;
   /** Opens pairing (Node tab + scanner) from an upload card that is waiting for a node. */
   onPair?: () => void;
+  /** "重新拍摄" on a failed job whose fix is a better capture (low overlap, blur, …). */
+  onRecapture?: () => void;
+  /** "查看节点" on a failed job whose fix is on the computer (missing engine, full disk). */
+  onOpenNode?: () => void;
 }
 
 const FAILED_WINDOW_MS = 24 * 3600 * 1000;
+const DISMISSED_KEY = 'dismissed_failed_jobs';
+const DISMISSED_MAX = 60;
 
-function QueueSectionImpl({ tasks, jobs, online, paired, onPair }: QueueSectionProps): JSX.Element | null {
-  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+/** Dismissed failed jobs survive app restarts, so a failure never clutters the gallery for good. */
+const dismissedStore = createStore<{ ids: readonly string[] }>({ ids: [] });
+let dismissedLoaded = false;
+
+function loadDismissed(): void {
+  if (dismissedLoaded) return;
+  dismissedLoaded = true;
+  getSetting(DISMISSED_KEY)
+    .then((raw) => {
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const saved = parsed.filter((v): v is string => typeof v === 'string');
+      dismissedStore.set((prev) => ({ ids: Array.from(new Set([...prev.ids, ...saved])).slice(0, DISMISSED_MAX) }));
+    })
+    .catch(() => undefined);
+}
+
+function dismissJob(jobId: string): void {
+  const ids = [jobId, ...dismissedStore.get().ids.filter((id) => id !== jobId)].slice(0, DISMISSED_MAX);
+  dismissedStore.set({ ids });
+  void setSetting(DISMISSED_KEY, JSON.stringify(ids)).catch(() => undefined);
+}
+
+function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, onOpenNode }: QueueSectionProps): JSX.Element | null {
+  const dismissedIds = useStore(dismissedStore, (s) => s.ids);
+  const dismissed = useMemo(() => new Set(dismissedIds), [dismissedIds]);
+  useEffect(loadDismissed, []);
 
   const visibleJobs = useMemo(
     () =>
@@ -326,7 +418,9 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair }: QueueSectionP
           key={j.job_id}
           job={j}
           online={online}
-          onDismiss={j.status === 'FAILED' ? () => setDismissed((prev) => new Set(prev).add(j.job_id)) : undefined}
+          onDismiss={j.status === 'FAILED' ? () => dismissJob(j.job_id) : undefined}
+          onRecapture={onRecapture}
+          onOpenNode={onOpenNode}
         />
       ))}
     </View>
@@ -391,13 +485,31 @@ const styles = StyleSheet.create({
     padding: spacing.sm,
   },
   logLine: { ...mono, fontSize: 11, color: colors.stone },
-  dismiss: {
-    width: TOUCH_MIN,
-    height: TOUCH_MIN,
-    marginRight: -spacing.md,
-    marginVertical: -spacing.sm,
-    borderRadius: TOUCH_MIN / 2,
-    alignItems: 'center',
-    justifyContent: 'center',
+  diagnosis: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    padding: spacing.md,
+    borderRadius: radius.sm,
+    backgroundColor: colors.amberSoft,
   },
+  diagnosisText: { flex: 1, minWidth: 0, gap: 2 },
+  tip: { fontSize: 13, lineHeight: 19, color: colors.ink },
+  code: { ...mono, fontSize: 10, color: colors.stoneLight },
+  liveRow: { flexDirection: 'row', marginTop: -spacing.xs, marginBottom: -spacing.xs },
+  livePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 24,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.pill,
+    backgroundColor: colors.paper,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    maxWidth: '100%',
+  },
+  liveDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.amber },
+  liveText: { ...mono, fontSize: 12, fontWeight: '600', color: colors.ink, flexShrink: 1 },
+  liveSep: { fontSize: 12, color: colors.stoneLight },
+  livePsnr: { ...mono, fontSize: 12, fontWeight: '700', color: colors.online },
 });

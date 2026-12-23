@@ -54,6 +54,10 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
   };
   const pct = typeof progress === 'number' ? Math.round(progress * 100) : null;
   const deferred = !item.cached && !!item.remoteSplatBytes;
+  const recon = item.manifest?.reconstruction ?? item.remote?.reconstruction ?? null;
+  const psnr = recon && typeof recon.psnr === 'number' && Number.isFinite(recon.psnr) && recon.psnr > 0 ? recon.psnr : null;
+  // One quiet eyebrow: real PSNR when known, else the real engine name (never "mock").
+  const quality = psnr !== null ? `${psnr.toFixed(1)} dB` : recon && recon.engine !== 'mock' ? String(recon.engine) : null;
 
   return (
     <Animated.View style={[styles.card, { width, height, transform: [{ scale }] }]}>
@@ -115,6 +119,14 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
         </View>
 
         <View style={styles.bottom}>
+          {quality ? (
+            <View style={styles.qPill}>
+              {psnr !== null ? <View style={styles.qDot} /> : null}
+              <Text style={styles.qText} numberOfLines={1}>
+                {psnr !== null && recon && recon.engine !== 'mock' ? `${recon.engine} · ${quality}` : quality}
+              </Text>
+            </View>
+          ) : null}
           <Text style={styles.title} numberOfLines={2}>
             {item.title}
           </Text>
@@ -195,6 +207,22 @@ const styles = StyleSheet.create({
   },
   pinText: { ...mono, fontSize: 11, fontWeight: '700', color: colors.white },
   bottom: { position: 'absolute', left: spacing.md, right: spacing.md, bottom: spacing.md },
+  qPill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: '100%',
+    height: 16,
+    paddingHorizontal: 6,
+    marginBottom: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.glassDark,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.hairlineDark,
+  },
+  qDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: colors.online },
+  qText: { ...mono, fontSize: 9, lineHeight: 12, color: colors.onDarkMuted, flexShrink: 1 },
   title: { fontSize: 15, fontWeight: '700', color: colors.onDark, lineHeight: 20 },
   metaRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4, gap: spacing.sm },
   date: { ...mono, fontSize: 11, color: colors.onDarkMuted },

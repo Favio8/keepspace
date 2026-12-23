@@ -109,28 +109,41 @@ def select_sharp_frames(
             },
         )
 
-    if dedup_mad_threshold > 0 and len(passing) > target_frames:
-        distinct = [passing[0]]
-        for item in passing[1:]:
-            # Compare with the last retained view so slow motion can accumulate.
-            previous = scores[distinct[-1][0]][1]
+    # Relax only after the strict scene-level gate. Even when there are plenty
+    # of sharp frames they may all come from just one end of the pan.
+    floor = min(blur_threshold, max(12.0, blur_threshold * 0.35))
+    eligible = [item for item in scored if item[2] >= floor]
+    if dedup_mad_threshold > 0 and len(eligible) > target_frames:
+        distinct = [eligible[0]]
+        previous = scores[eligible[0][0]][1]
+        for item in eligible[1:]:
+            # Anchor each group at its first view, even if a later frame is
+            # sharper. Otherwise a slow pan getting brighter never accumulates.
             if np.mean(np.abs(scores[item[0]][1] - previous)) >= dedup_mad_threshold:
                 distinct.append(item)
+                previous = scores[item[0]][1]
+            elif item[2] > distinct[-1][2]:
+                distinct[-1] = item
         if len(distinct) >= target_frames:
-            passing = distinct
+            eligible = distinct
 
-    desired = min(target_frames, len(passing))
-    # Window uniformly over the surviving sequence so deduped pauses never
-    # starve pan transitions and force high-texture frame clustering.
-    n_passing = len(passing)
-    chosen: list[tuple[int, Path, float]] = []
-    for win in range(desired):
-        start = int(win * n_passing / desired)
-        end = max(start + 1, int((win + 1) * n_passing / desired))
-        best = max(passing[start:end], key=lambda x: x[2])
-        chosen.append(best)
+    # Use original timestamps, not the rank among survivors. Split crowded
+    # windows evenly when another window is entirely blank or a static pause.
+    desired = min(target_frames, len(eligible))
+    if not desired:
+        return [], []
+    windows: list[list[tuple[int, Path, float]]] = [[] for _ in range(desired)]
+    for item in eligible:
+        windows[item[0] * desired // len(scored)].append(item)
+    windows = [window for window in windows if window]
+    while len(windows) < desired:
+        largest = max(range(len(windows)), key=lambda i: len(windows[i]))
+        window = windows[largest]
+        mid = len(window) // 2
+        windows[largest:largest+1] = [window[:mid], window[mid:]]
 
-    chosen.sort(key=lambda x: x[0])
+    chosen = [max(window, key=lambda item: item[2]) for window in windows]
+
     return [item[1] for item in chosen], [(item[1], item[2]) for item in chosen]
 
 

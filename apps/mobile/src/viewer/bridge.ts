@@ -80,6 +80,7 @@ export type HostControl =
   | { ks_host: 'stream_probe'; token: string; ok: boolean }
   | { ks_host: 'stream_ack'; token: string; seq: number }
   | { ks_host: 'stream_error'; token: string; message: string }
+  | { ks_host: 'sway'; ok: boolean; on: boolean }
   | { ks_host: 'load'; phase: 'start' | 'progress' | 'end'; loaded: number; total: number | null; ok: boolean };
 
 export function parseHostControl(raw: string): HostControl | null {
@@ -104,6 +105,8 @@ export function parseHostControl(raw: string): HostControl | null {
       return typeof v.token === 'string'
         ? { ks_host: 'stream_error', token: v.token, message: typeof v.message === 'string' ? v.message : 'stream failed' }
         : null;
+    case 'sway':
+      return { ks_host: 'sway', ok: v.ok === true, on: v.on === true };
     case 'load': {
       const phase = v.phase === 'start' || v.phase === 'progress' || v.phase === 'end' ? v.phase : null;
       if (!phase) return null;
@@ -173,4 +176,14 @@ export function streamProbeScript(token: string): string {
 export function streamStepScript(token: string, seq: number, expr: string): string {
   const t = JSON.stringify(token);
   return `(function(){var post=${POST_FN};function fail(e){post({ks_host:'stream_error',token:${t},message:String((e&&e.message)||e)});}function ack(){post({ks_host:'stream_ack',token:${t},seq:${seq}});}try{var r=${expr};if(r&&typeof r.then==='function'){r.then(ack,fail);}else{ack();}}catch(e){fail(e);}})();true;`;
+}
+
+/**
+ * Volumetric sway (空间微动展示): runs `window.__ksSetSway(on)` when the viewer bundle exposes it
+ * and reports `{ks_host:'sway', ok, on}`. An older viewer without the hook answers ok:false and
+ * nothing else happens, so the toggle degrades to a no-op instead of throwing.
+ */
+export function swayScript(on: boolean): string {
+  const v = on ? 'true' : 'false';
+  return `(function(){var post=${POST_FN};var ok=false;try{if(typeof window.__ksSetSway==='function'){window.__ksSetSway(${v});ok=true;}}catch(e){ok=false;}post({ks_host:'sway',ok:ok,on:${v}});})();true;`;
 }

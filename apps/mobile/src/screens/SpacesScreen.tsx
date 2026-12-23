@@ -280,7 +280,15 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
 
   const header = (
     <View onLayout={onHeaderLayout}>
-      <QueueSection tasks={activeUploads} jobs={sync.jobs} online={online} paired={paired} onPair={onPair} />
+      <QueueSection
+        tasks={activeUploads}
+        jobs={sync.jobs}
+        online={online}
+        paired={paired}
+        onPair={onPair}
+        onRecapture={onCapture}
+        onOpenNode={onOpenNode}
+      />
       {showOnboarding ? null : (
         <View style={styles.galleryHead}>
           <Text style={styles.galleryTitle} numberOfLines={1}>

@@ -150,9 +150,9 @@ class Settings(BaseSettings):
         if (engine or self.reconstruction_engine) == "gsplat":
             keys = ("target_frames", "max_image_edge", "max_splats", "iterations", "sh_degree")
             budgets = {
-                "fast": (60, 1280, 400_000, 5_000, 2),
-                "balanced": (100, 1600, 800_000, 12_000, 3),
-                "high": (150, 1920, 1_200_000, 20_000, 3),
+                "fast": (60, 1280, 350_000, 5_000, 2),
+                "balanced": (100, 1600, 600_000, 10_000, 3),
+                "high": (150, 1920, 1_000_000, 18_000, 3),
             }
             params = dict(zip(keys, budgets.get(chosen, budgets["balanced"]), strict=True))
         else:

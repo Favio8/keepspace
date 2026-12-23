@@ -1,6 +1,7 @@
 """Standalone Colab entry point. No Worker, repository checkout or local paths required."""
 
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -9,11 +10,50 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 import zipfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+
+def write_status(root, status):
+    tmp = root / "status.json.tmp"
+    tmp.write_text(json.dumps(status, allow_nan=False), encoding="utf-8")
+    tmp.replace(root / "status.json")
+
+
+def supervise(root):
+    """One supervisor per fresh VM, even if the launch acknowledgement is lost."""
+    import fcntl
+
+    with (root / "train.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        path = root / "status.json"
+        if path.exists():
+            return
+        status = dict(state="running", step=0, total=int(os.environ["KS_STEPS"]),
+                      splats=0, loss=None, psnr=None, eval_psnr=None, error=None)
+        write_status(root, status)
+        try:
+            # A separate child lets us report OOM/SIGKILL as a terminal state.
+            result = subprocess.run([sys.executable, "-u", __file__], cwd=root)
+            status = json.loads(path.read_text(encoding="utf-8"))
+            if result.returncode:
+                with (root / "train.log").open("rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 1024))
+                    tail = log.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Training exited {result.returncode}: {tail[-500:]}")
+            metrics = json.loads((root / "metrics.json").read_text(encoding="utf-8"))
+            status.update(state="done", eval_psnr=metrics["psnr"], splats=metrics["splats"])
+        except Exception as exc:
+            traceback.print_exc()
+            status.update(state="failed", error=str(exc))
+        write_status(root, status)
 
 
 def unpack_dataset(root):
@@ -148,6 +188,12 @@ def make_ssim(device):
     return ssim
 
 
+def learning_rates(rates, step, steps):
+    progress = step / max(steps - 1, 1)
+    return {key: rates[key] * factor ** (-progress)
+            for key, factor in (("means", 100), ("scales", 3), ("shN", 2))}
+
+
 def train(root, steps, cap, degree, device="cuda"):
     import torch
     from gsplat import rasterization
@@ -188,7 +234,7 @@ def train(root, steps, cap, degree, device="cuda"):
     params = nn.ParameterDict({key: nn.Parameter(t.to(device)) for key, t in initial.items()})
     rates = dict(means=1.6e-4, scales=5e-3, quats=1e-3, opacities=5e-2, sh0=2.5e-3, shN=1.25e-4)
     optimizers = {k: torch.optim.Adam([p], lr=rates[k], eps=1e-15) for k, p in params.items()}
-    strategy = MCMCStrategy(cap_max=cap, noise_lr=5e5, refine_stop_iter=int(steps * 0.9))
+    strategy = MCMCStrategy(cap_max=cap, noise_lr=5e5, refine_stop_iter=int(steps * 0.85))
     strategy.check_sanity(params, optimizers)
     state = strategy.initialize_state()
     # Residual affine about identity. Held-out images never receive appearance corrections.
@@ -215,25 +261,35 @@ def train(root, steps, cap, degree, device="cuda"):
         if step % len(train_ids) == 0:
             rng.shuffle(train_ids)
         i = train_ids[step % len(train_ids)]
-        lr = rates["means"] * 0.01 ** (step / steps)
-        optimizers["means"].param_groups[0]["lr"] = lr
+        current = learning_rates(rates, step, steps)
+        for key, lr in current.items():
+            optimizers[key].param_groups[0]["lr"] = lr
         pred, gt, info = render(i, min(degree, step // 1000))
         delta = affine[i]
         corrected = pred + nn.functional.linear(pred, delta[:, :3], delta[:, 3])
+        scales = params["scales"].exp()
+        ratio = scales.amax(dim=-1) / scales.amin(dim=-1).clamp_min(1e-12)
         loss = (0.8 * (corrected - gt).abs().mean() + 0.2 * (1 - ssim(corrected, gt))
                 + 0.01 * params["opacities"].sigmoid().mean()
-                + 0.01 * params["scales"].exp().mean() + 0.01 * delta.square().mean())
+                + 0.01 * scales.mean() + 0.01 * delta.square().mean()
+                + 1e-3 * nn.functional.relu(ratio - 10.).mean())
         loss.backward()
         for optimizer in [*optimizers.values(), exposure]:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-        strategy.step_post_backward(params, optimizers, state, step, info, lr=lr)
+        # gsplat 1.5.3 injects position noise even past refine_stop_iter.
+        if step < strategy.refine_stop_iter:
+            strategy.step_post_backward(params, optimizers, state, step, info, lr=current["means"])
         if step == 0 or (step + 1) % 50 == 0 or step + 1 == steps:
             value = loss.item()
             if not math.isfinite(value):
                 raise ValueError("Training diverged")
+            quality = psnr(corrected.detach(), gt).item()
+            write_status(root, dict(state="running", step=step+1, total=steps,
+                                    splats=len(params["means"]), loss=value, psnr=quality,
+                                    eval_psnr=None, error=None))
             print(f"STEP {step+1}/{steps} splats={len(params['means'])} loss={value:.6f} "
-                  f"psnr={psnr(corrected.detach(), gt).item():.3f}", flush=True)
+                  f"psnr={quality:.3f}", flush=True)
 
     with torch.no_grad():
         scores = []
@@ -271,22 +327,41 @@ def train(root, steps, cap, degree, device="cuda"):
     metrics = dict(psnr=score, splats=int(np.count_nonzero(keep)), train_sec=elapsed,
                    gpu_name=torch.cuda.get_device_name() if device == "cuda" else device,
                    format="npz", parts=split_file(npz_path))
-    (root / "metrics.json").write_text(json.dumps(metrics, allow_nan=False), encoding="utf-8")
+    return metrics
+
+
+def cache_filename(major, minor):
+    import torch
+
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    cu_tag = f"cu{(torch.version.cuda or '').replace('.', '')}"
+    return f"gsplat_cuda_{py_tag}_{cu_tag}_sm{major}{minor}.so.gz"
+
+
+def package_cuda_cache(root, kernel, name):
+    archive = root / "new_cuda_cache.so.gz"
+    with kernel.open("rb") as src, gzip.open(archive, "wb", compresslevel=3) as out:
+        shutil.copyfileobj(src, out)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    parts = split_file(archive)
+    if not parts:
+        archive.replace(root / "new_cuda_cache.so.gz.0000")
+        parts = 1
+    return dict(cuda_cache_name=name, cuda_cache_parts=parts, cuda_cache_sha256=digest)
 
 
 def restore_cuda_cache(root, major, minor):
     """Restore precompiled gsplat_cuda.so and preload as gsplat.csrc (skips ninja/nvcc completely)."""
     import importlib.util
-    import torch
 
+    started = time.monotonic()
     cache_name = os.environ.get("KS_CACHE_NAME", "")
-    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
-    cu_tag = f"cu{(torch.version.cuda or '').replace('.', '')}"
-    sm_tag = f"sm{major}{minor}"
-    expected = f"gsplat_cuda_{py_tag}_{cu_tag}_{sm_tag}.so.gz"
-    if cache_name and cache_name != expected:
+    expected = cache_filename(major, minor)
+    if not cache_name:
+        return False
+    if cache_name != expected:
         print(f"Skipping mismatched CUDA cache {cache_name} (need {expected})", flush=True)
-        return
+        return False
     archive = root / "gsplat_cache.so.gz"
     parts = sorted(root.glob("gsplat_cache.so.gz.*"))
     if not archive.exists() and parts:
@@ -295,10 +370,9 @@ def restore_cuda_cache(root, major, minor):
                 with part.open("rb") as src:
                     shutil.copyfileobj(src, out)
     if not archive.is_file():
-        return
-    target_dir = Path.home() / ".cache" / "torch_extensions" / f"{py_tag}_{cu_tag}" / "gsplat_cuda"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / "gsplat_cuda.so"
+        return False
+    # Keep a rejected binary outside torch's JIT directory.
+    target = root / "gsplat_cuda.so"
     with gzip.open(archive, "rb") as src, target.open("wb") as dst:
         shutil.copyfileobj(src, dst, length=1024 * 1024)
     os.chmod(target, 0o755)
@@ -308,9 +382,12 @@ def restore_cuda_cache(root, major, minor):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             sys.modules["gsplat.csrc"] = mod
-            print(f"Preloaded cached gsplat CUDA kernel ({expected}) in 0s", flush=True)
+            elapsed = time.monotonic() - started
+            print(f"Preloaded cached gsplat CUDA kernel ({expected}) in {elapsed:.3f}s", flush=True)
+            return True
     except Exception as exc:
         print(f"Cached CUDA preload failed ({exc}); falling back to JIT", flush=True)
+    return False
 
 
 def main():
@@ -328,10 +405,27 @@ def main():
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                     "gsplat==1.5.3", "ninja", "scipy"], check=True)
     root = Path("/content")
-    restore_cuda_cache(root, major, minor)
+    restored = False
+    try:
+        restored = restore_cuda_cache(root, major, minor)
+    except Exception as exc:
+        print(f"Skipping unreadable CUDA cache: {exc}", flush=True)
     unpack_dataset(root)
-    train(root, int(os.environ["KS_STEPS"]), int(os.environ["KS_CAP"]), int(os.environ["KS_SH"]))
+    metrics = train(root, int(os.environ["KS_STEPS"]), int(os.environ["KS_CAP"]), int(os.environ["KS_SH"]))
+    if not restored:
+        try:
+            from torch.utils.cpp_extension import _get_build_directory
+
+            kernel = Path(_get_build_directory("gsplat_cuda", verbose=False)) / "gsplat_cuda.so"
+            if kernel.is_file():
+                metrics.update(package_cuda_cache(root, kernel, cache_filename(major, minor)))
+        except Exception as exc:
+            print(f"Could not package CUDA cache: {exc}", flush=True)
+    (root / "metrics.json").write_text(json.dumps(metrics, allow_nan=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    main()
+    if "--supervise" in sys.argv:
+        supervise(Path("/content"))
+    else:
+        main()

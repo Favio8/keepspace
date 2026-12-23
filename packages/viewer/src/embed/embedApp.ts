@@ -4,7 +4,7 @@
  * 嵌入式纯画布模式：无任何桌面 UI，完全由 bridge 消息驱动。
  */
 import { HostBridge } from "../bridge/hostBridge";
-import { BRIDGE_PROTOCOL, type HostToViewerMessage, type LoadSpacePayload } from "../bridge/protocol";
+import { BRIDGE_PROTOCOL, type CameraPose, type HostToViewerMessage, type LoadSpacePayload } from "../bridge/protocol";
 import { parseHostMessage } from "../bridge/validate";
 import { SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
 import { ViewerEngine } from "../viewer/viewerEngine";
@@ -16,7 +16,7 @@ export const VIEWER_VERSION = "1.0.0";
 declare global {
   interface Window {
     /** Convenience hook for `injectJavaScript`: `window.KeepSpaceViewer.receive(raw)`. */
-    KeepSpaceViewer?: { receive(raw: string | object): void; version: string };
+    KeepSpaceViewer?: { receive(raw: string | object): void; version: string; inspect(): ViewerInspection };
     /**
      * Chunked binary receiver (offline Android WebView): avoids one giant postMessage string.
      *   __ksStreamStart(totalBytes)            → allocate one Uint8Array of the decoded size
@@ -30,7 +30,22 @@ declare global {
     __ksStreamChunk?: (base64Slice: string) => number;
     __ksStreamFinish?: (loadSpaceMsg: string | object) => boolean;
     __ksStreamAbort?: () => void;
+    /**
+     * Volumetric sway toggle for the host (outside keepspace-bridge/v1, like `__ksStream*`):
+     *   __ksSetSway(true | false) → returns whether sway is now running. Any drag / pinch / wheel
+     *   or SET_MODE pin switches it off again; there is no bridge message for it.
+     */
+    __ksSetSway?: (enabled: boolean) => boolean;
   }
+}
+
+/** Read-only viewer state for host diagnostics / QA (`KeepSpaceViewer.inspect()`). */
+export interface ViewerInspection {
+  hdr: boolean;
+  swaying: boolean;
+  intro: boolean;
+  exposure: number;
+  camera: CameraPose;
 }
 
 /** Stream assembler: base64 slices → one pre-sized Uint8Array (grows only if the host lied). */
@@ -164,6 +179,13 @@ export function startEmbed(root: HTMLElement): void {
   window.KeepSpaceViewer = {
     version: VIEWER_VERSION,
     receive: (raw) => window.dispatchEvent(new MessageEvent("message", { data: raw })),
+    // Reads the rig directly (never lands a running intro the way getCameraPose() does).
+    inspect: () => ({ hdr: engine.hdrActive, swaying: engine.isSwaying, intro: engine.introActive, exposure: engine.exposure, camera: engine.peekCameraPose() }),
+  };
+
+  window.__ksSetSway = (enabled) => {
+    engine.setSway(enabled === true);
+    return engine.isSwaying;
   };
 
   // ---- chunked binary receiver (in addition to the standard LOAD_SPACE path) ----

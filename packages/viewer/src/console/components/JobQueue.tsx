@@ -1,6 +1,8 @@
 /**
  * Live background job queue: deterministic staged progress (10% 抽帧 / 30% 位姿 / 55% 训练 /
  * 5% 导出), ETA, cancel (DELETE /api/jobs/{id}) and an expandable monospace log tail.
+ * Training jobs show a live `STEP x/y · PSNR` chip parsed from the log tail; failed jobs show a
+ * plain-language recovery hint for the known `error_code`s next to the raw error.
  * Active uploads are listed on top with their own chunk progress. With nothing running the
  * panel folds into a 38 px summary bar (click to expand) so the space list keeps the height.
  * 后台任务队列：分阶段确定性进度条，拒绝假加载圈。
@@ -30,6 +32,71 @@ const STATE_LABEL: Record<JobStatus["status"], string> = {
   CANCELLED: "已取消",
 };
 
+/** Plain-language recovery hints for the job-state error codes in docs/CONTRACTS.md. */
+export const JOB_ERROR_HINTS: Record<string, string> = {
+  ERR_SFM_LOW_REGISTRATION: "相机位姿解算失败：相邻画面重叠不足。请放慢移动速度，绕主体完整环拍一圈，保持相邻画面约 60% 以上重叠后重新拍摄。",
+  ERR_TOO_BLURRY: "清晰画面不足 20 帧：光线偏暗或运动模糊。请在光线充足处拍摄，手持更平稳（可开启防抖），然后重新上传。",
+  ERR_RECONSTRUCTION_FAILED: "训练引擎异常退出。可在「引擎与重算」中换用其他引擎或较低预设重试；展开日志可查看具体原因。",
+  ERR_ENGINE_BINARY_MISSING: "节点缺少 ffmpeg / COLMAP / Brush 等依赖程序。请在 Worker 节点安装后重启，或在「引擎与重算」中切换到可用引擎。",
+};
+
+export interface TrainingTelemetry {
+  step: number | null;
+  total: number | null;
+  psnr: number | null;
+}
+
+const STEP_RE = /\bstep\s*[:#]?\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)/i;
+const PSNR_RE = /\bpsnr\s*[=:]\s*(-?\d+(?:\.\d+)?)/i;
+const EVAL_PSNR_RE = /\bEVAL_PSNR\s*[=:]\s*(\d+(?:\.\d+)?)/i;
+
+/**
+ * Latest training progress from the log tail: the newest `STEP x/y … psnr=z` line, with a newer
+ * `EVAL_PSNR=z` (held-out evaluation) taking precedence over the per-step PSNR.
+ */
+export function parseTrainingTelemetry(lines: readonly string[]): TrainingTelemetry | null {
+  let stepAt = -1;
+  let evalAt = -1;
+  let step: RegExpExecArray | null = null;
+  let evalPsnr: number | null = null;
+  for (let i = lines.length - 1; i >= 0 && (stepAt < 0 || evalAt < 0); i--) {
+    const line = lines[i] ?? "";
+    if (evalAt < 0) {
+      const m = EVAL_PSNR_RE.exec(line);
+      if (m) {
+        evalAt = i;
+        evalPsnr = Number(m[1]);
+      }
+    }
+    if (stepAt < 0) {
+      const m = STEP_RE.exec(line);
+      if (m) {
+        stepAt = i;
+        step = m;
+      }
+    }
+  }
+  const num = (s: string | undefined): number | null => {
+    const v = Number((s ?? "").replace(/,/g, ""));
+    return Number.isFinite(v) ? v : null;
+  };
+  const stepPsnr = stepAt >= 0 ? num(PSNR_RE.exec(lines[stepAt] ?? "")?.[1]) : null;
+  const psnr = evalPsnr !== null && evalAt >= stepAt ? evalPsnr : stepPsnr ?? evalPsnr;
+  const total = step ? num(step[2]) : null;
+  if (!step && psnr === null) return null;
+  return { step: step ? num(step[1]) : null, total: total && total > 0 ? total : null, psnr: psnr !== null && psnr > 0 && psnr < 100 ? psnr : null };
+}
+
+/** `4,200 / 10,000 步 · PSNR 31.8 dB` (either half may be missing). */
+export function formatTelemetry(t: TrainingTelemetry): string | null {
+  const parts: string[] = [];
+  if (t.step !== null) parts.push(t.total !== null ? `${t.step.toLocaleString("en-US")} / ${t.total.toLocaleString("en-US")} 步` : `${t.step.toLocaleString("en-US")} 步`);
+  if (t.psnr !== null) parts.push(`PSNR ${t.psnr.toFixed(1)} dB`);
+  return parts.length ? parts.join(" · ") : null;
+}
+
+const TELEMETRY_STATES: readonly JobStatus["status"][] = ["TRAINING", "EXPORTING", "COMPLETED"];
+
 function StagedBar({ progress, status }: { progress: number; status: JobStatus["status"] }): JSX.Element {
   const p = status === "COMPLETED" ? 100 : Math.max(0, Math.min(100, progress));
   return (
@@ -53,6 +120,8 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
   const [busy, setBusy] = useState(false);
   const logRef = useRef<HTMLPreElement>(null);
   const active = ACTIVE_JOB_STATES.includes(job.status);
+  const telemetry = TELEMETRY_STATES.includes(job.status) ? formatTelemetry(parseTrainingTelemetry(job.log_tail) ?? { step: null, total: null, psnr: null }) : null;
+  const hint = job.status === "FAILED" ? (job.error_code && JOB_ERROR_HINTS[job.error_code]) || "任务未能完成，展开下方日志查看具体原因。" : null;
 
   useEffect(() => {
     if (!confirm) return;
@@ -71,12 +140,20 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
         <span class="ks-job__pct num">{Math.round(job.status === "COMPLETED" ? 100 : job.progress)}%</span>
       </header>
       <StagedBar progress={job.progress} status={job.status} />
+      {telemetry && (
+        <div class="ks-job__telemetry">
+          <span class={`ks-job__chip${job.status === "TRAINING" ? " is-live" : ""}`} title="训练步数 · 峰值信噪比 (越高越清晰)">{telemetry}</span>
+        </div>
+      )}
       <div class="ks-job__meta">
         <span class={`ks-job__state ks-job__state--${job.status.toLowerCase()}`}>{job.stage_label || STATE_LABEL[job.status]}</span>
         {active && job.eta_sec !== null && <span class="num">剩余 {formatEta(job.eta_sec)}</span>}
         <span class="ks-job__engine mono">{job.engine}·{job.preset}</span>
       </div>
-      {job.status === "FAILED" && (
+      {hint && (
+        <p class="ks-job__hint"><Icon name="alert" size={13} /><span>{hint}</span></p>
+      )}
+      {job.status === "FAILED" && (job.error_code || job.error_message) && (
         <p class="ks-job__error"><b class="mono">{job.error_code}</b> {job.error_message}</p>
       )}
       <div class="ks-job__actions">

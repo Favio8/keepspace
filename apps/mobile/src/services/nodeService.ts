@@ -19,6 +19,8 @@ export interface NodeState {
   pairing: PairingInfo | null;
   lastCheckedAt: number | null;
   lastError: string | null;
+  /** Bumped on every successful pairing (QR, deep link, manual), even when the creds are unchanged. */
+  pairedAt: number | null;
 }
 
 export interface PrefsState {
@@ -33,6 +35,7 @@ export const nodeStore = createStore<NodeState>({
   pairing: null,
   lastCheckedAt: null,
   lastError: null,
+  pairedAt: null,
 });
 
 export const prefsStore = createStore<PrefsState>({ gyroParallax: true });
@@ -126,7 +129,8 @@ export async function testAndSaveConnection(rawUrl: string, token: string): Prom
   } catch {
     health = { status: 'ok', version: info.version, engine: info.engine, mock_mode: info.mock_mode };
   }
-  nodeStore.set({ creds, connection: 'online', pairing: info, health, lastCheckedAt: Date.now(), lastError: null });
+  const now = Date.now();
+  nodeStore.set({ creds, connection: 'online', pairing: info, health, lastCheckedAt: now, lastError: null, pairedAt: now });
   onlineListeners.forEach((l) => l());
   return info;
 }

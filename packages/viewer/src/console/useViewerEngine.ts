@@ -11,6 +11,10 @@ export interface ViewerUiState {
   audioAvailable: boolean;
   audioPlaying: boolean;
   webgl2: boolean;
+  /** Volumetric sway running. */
+  swaying: boolean;
+  /** RGBA16F HDR accumulation active (false = 8-bit fallback). */
+  hdr: boolean;
 }
 
 export interface ViewerHandlers {
@@ -27,6 +31,8 @@ const INITIAL: ViewerUiState = {
   audioAvailable: false,
   audioPlaying: false,
   webgl2: true,
+  swaying: false,
+  hdr: false,
 };
 
 export function useViewerEngine(
@@ -60,13 +66,14 @@ export function useViewerEngine(
       onPinPlaced: (pos) => h.current.onPinPlaced(pos),
       onPinSelected: (pin) => h.current.onPinSelected(pin),
       onAudioChange: (available, playing) => patch({ audioAvailable: available, audioPlaying: playing }),
+      onSwayChange: (on) => patch({ swaying: on }),
       onError: (code, message) => {
         if (code === "ERR_LOAD_FAILED") patch({ phase: "error", error: message });
         h.current.onError(code, message);
       },
     });
     engine.current = e;
-    patch({ webgl2: e.webgl2 });
+    patch({ webgl2: e.webgl2, hdr: e.hdrActive });
     return () => {
       e.dispose();
       engine.current = null;

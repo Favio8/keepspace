@@ -168,7 +168,7 @@ def test_colmap_help_cached_and_brush_cwd_isolated(tmp_path, monkeypatch):
     with pytest.raises(EngineError, match="feature_extractor"):
         engine.estimate_poses(ctx, SimpleNamespace(frames_dir=tmp_path))
     cmd = run.call_args.args[0]
-    assert cmd[cmd.index("--SiftExtraction.max_num_features") + 1] == "4096"
+    assert cmd[cmd.index("--SiftExtraction.max_num_features") + 1] == "6144"
     with pytest.raises(EngineError, match="Brush training"):
         engine.train_splats(ctx, None, PoseEstimationResult(tmp_path, None, 1, 1))
     cwd = run.call_args.kwargs["cwd"]

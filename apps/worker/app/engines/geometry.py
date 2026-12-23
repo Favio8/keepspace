@@ -313,6 +313,14 @@ def parse_colmap_points3d(sparse_model_dir: Path) -> np.ndarray:
     return np.empty((0, 3), dtype=np.float64)
 
 
+def _scene_core(pts: np.ndarray) -> np.ndarray:
+    if len(pts) < 10:
+        return pts
+    lo, hi = np.percentile(pts, [10, 90], axis=0)
+    core = pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
+    return core if len(core) else pts
+
+
 def compute_robust_bounds(points: np.ndarray) -> tuple[np.ndarray, float]:
     """Compute robust scene centroid (median of p10..p90 core) and p80 core radius."""
     pts = np.asarray(points, dtype=np.float64)
@@ -324,15 +332,7 @@ def compute_robust_bounds(points: np.ndarray) -> tuple[np.ndarray, float]:
     if len(pts) == 0:
         return np.zeros(3, dtype=np.float64), 2.5
 
-    if len(pts) >= 10:
-        lo = np.percentile(pts, 10.0, axis=0)
-        hi = np.percentile(pts, 90.0, axis=0)
-        in_core = np.all((pts >= lo) & (pts <= hi), axis=1)
-        core_pts = pts[in_core] if np.any(in_core) else pts
-    else:
-        core_pts = pts
-
-    centroid = np.median(core_pts, axis=0).astype(np.float64)
+    centroid = np.median(_scene_core(pts), axis=0).astype(np.float64)
     dists = np.linalg.norm(pts - centroid[None, :], axis=1)
     r_core = float(np.percentile(dists, 80.0))
     if not math.isfinite(r_core) or r_core <= 1e-12:
@@ -382,13 +382,44 @@ def _compute_initial_camera(
     mean = _normalize_vec(np.mean([c.forward for c in cameras], axis=0), np.zeros(3))
     distances = np.linalg.norm([c.center - centroid for c in cameras], axis=1) * scale
     typical = max(0.4, float(np.median(distances)))
+    core = _scene_core(points) if points is not None else None
+    if core is not None and len(core) > 4000:
+        core = core[np.linspace(0, len(core) - 1, 4000, dtype=int)]
 
-    def score(i: int) -> tuple[bool, bool, float]:
+    def vertical_fov(c: ColmapCameraPose) -> float:
+        camera = (intrinsics or {}).get(c.camera_id)
+        if camera and camera.height > 0 and math.isfinite(camera.fy) and camera.fy > 0:
+            angle = math.degrees(2 * math.atan2(camera.height / 2, camera.fy))
+            return min(62., max(36., angle))
+        return 48.
+
+    def score(i: int) -> tuple[float, float]:
         c = cameras[i]
         depth = float((centroid - c.center) @ c.forward) * scale
-        quality = (float(c.forward @ mean) - abs(i - middle) / len(cameras)
-                   - 0.35 * abs(distances[i] - typical) / typical)
-        return depth > 0, depth >= 0.4, quality
+        middle_bias = -abs(i - middle) / len(cameras)
+        alignment = float(c.forward @ mean)
+        distance = (distances[i] - typical) / typical
+        if core is None or not len(core):
+            return float(depth > 0) + float(depth >= 0.4), alignment + middle_bias - 0.35 * abs(distance)
+
+        rays = core - c.center
+        z = rays @ c.forward
+        front = z * scale > 1e-6
+        if not front.any():
+            return -math.inf, middle_bias
+        # The viewer uses vertical FOV and the capture roll. Keep a 15%
+        # margin on both wide and narrow screens, including clipped points
+        # in the centering estimate so a half-visible subject scores poorly.
+        height = z[front] * math.tan(math.radians(vertical_fov(c) / 2))
+        x = (rays[front] @ np.cross(c.forward, c.up)) / height
+        y = (rays[front] @ c.up) / height
+        quality = 0.25 * alignment + 0.2 / (1 + distance**2) + 0.2 * float(R_align[1] @ c.up)
+        for aspect in (16 / 9, 4 / 3):
+            u = x / aspect
+            coverage = np.count_nonzero((np.abs(u) <= 0.85) & (np.abs(y) <= 0.85)) / len(core)
+            centering = 1 - abs(np.clip(u, -2, 2).mean()) - 0.5 * abs(np.clip(y, -2, 2).mean())
+            quality += 0.5 * (5 * coverage + centering)
+        return quality, middle_bias
 
     rep = cameras[max(range(len(cameras)), key=score)]
     pos = scale * (R_align @ (rep.center - centroid))
@@ -398,11 +429,7 @@ def _compute_initial_camera(
     axis = np.eye(3)[np.argmin(np.abs(forward))]
     up = _normalize_vec(screen_up - (screen_up @ forward) * forward,
                         _normalize_vec(np.cross(forward, axis), axis))
-    camera = (intrinsics or {}).get(rep.camera_id)
-    fov = 48.
-    if camera and camera.height > 0 and math.isfinite(camera.fy) and camera.fy > 0:
-        angle = math.degrees(2 * math.atan2(camera.height / 2, camera.fy))
-        fov = min(62., max(36., angle))
+    fov = vertical_fov(rep)
 
     depth = float(-pos @ forward)
     if points is not None:

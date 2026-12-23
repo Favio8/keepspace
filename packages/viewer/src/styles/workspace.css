@@ -265,8 +265,47 @@
 }
 
 .ks-hud-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); color: #fff; }
-.ks-hud-btn.is-active { color: #fbbf24; }
+.ks-hud-btn.is-active { color: #fbbf24; background: rgba(251, 191, 36, 0.1); }
+.ks-hud-btn.is-active:hover:not(:disabled) { color: #fcd34d; background: rgba(251, 191, 36, 0.16); }
 .ks-hud-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* 画面调节 (exposure) popover, hanging under the top-right HUD pill. */
+.ks-exposure-wrap { position: relative; display: flex; }
+
+.ks-exposure {
+  position: absolute;
+  top: calc(100% + 11px);
+  right: -5px;
+  z-index: 7;
+  display: grid;
+  gap: 8px;
+  width: 216px;
+  padding: 12px 14px 12px;
+  border-radius: 14px;
+  /* Nested inside the pill's backdrop root: a denser tint keeps it legible. */
+  background: rgba(22, 21, 20, 0.9);
+  font-size: 12px;
+  animation: ks-fade 180ms ease;
+}
+
+.ks-exposure__head { display: flex; align-items: baseline; justify-content: space-between; color: var(--glass-text-muted); }
+.ks-exposure__head b { color: #fbbf24; font-size: 12.5px; font-weight: 600; }
+.ks-exposure__range { width: 100%; margin: 2px 0 0; accent-color: #f59e0b; cursor: pointer; }
+.ks-exposure__scale { display: flex; justify-content: space-between; color: var(--glass-text-muted); font-size: 10px; }
+
+.ks-exposure__reset {
+  justify-self: end;
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(245, 245, 244, 0.85);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ks-exposure__reset:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
+.ks-exposure__reset:disabled { opacity: 0.4; cursor: default; }
 
 /* Ambient waveform */
 .ks-wave {

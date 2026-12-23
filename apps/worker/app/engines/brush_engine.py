@@ -9,6 +9,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import replace
@@ -159,9 +160,10 @@ class BrushEngine(BaseReconstructionEngine):
             min_sharp_frames=ctx.settings.min_sharp_frames,
             blur_threshold=ctx.settings.blur_variance_threshold,
         )
+        backfilled = sum(score < ctx.settings.blur_variance_threshold for _, score in scored_selected)
         ctx.log(
-            f"Laplacian filter selected {len(selected)}/{len(candidates)} sharp frames "
-            f"(threshold={ctx.settings.blur_variance_threshold:.1f})"
+            f"Laplacian filter selected {len(selected)}/{len(candidates)} frames "
+            f"(threshold={ctx.settings.blur_variance_threshold:.1f}, backfilled={backfilled})"
         )
 
         cover_path = ctx.work_dir / "cover.jpg"
@@ -324,7 +326,7 @@ class BrushEngine(BaseReconstructionEngine):
                     f"--{ext_prefix}.num_threads",
                     threads,
                     f"--{limit_prefix}.max_num_features",
-                    "4096",
+                    "6144",
                 ],
             ),
             (
@@ -357,116 +359,94 @@ class BrushEngine(BaseReconstructionEngine):
 
         total = len(frames.selected_frames)
 
-        def _clear_sparse() -> None:
-            for child in list(sparse_root.iterdir()):
-                if child.is_dir():
-                    retry_locked(lambda p=child: shutil.rmtree(p))
-                else:
-                    retry_locked(lambda p=child: p.unlink())
+        min_ratio = ctx.settings.sfm_min_registration_ratio
 
-        def _solve_sparse() -> tuple[Path, int, int]:
-            used_global = False
-            model_dir: Path | None = None
-            reg = 0
-            pts = 0
-            if self._supports_global_mapper(colmap_bin):
-                if self._supports_view_graph_calibrator(colmap_bin):
-                    rc_cal = ctx.run_subprocess([
-                        colmap_bin, "view_graph_calibrator", "--database_path", str(db_path),
-                    ])
-                    if rc_cal:
-                        ctx.log(f"WARNING: view_graph_calibrator exited {rc_cal}, continuing with global_mapper")
-                global_cmd = [
-                    colmap_bin,
-                    "global_mapper",
-                    "--database_path",
-                    str(db_path),
-                    "--image_path",
-                    str(frames.frames_dir),
-                    "--output_path",
-                    str(sparse_root),
-                    "--GlobalMapper.num_threads",
-                    threads,
-                    "--GlobalMapper.gp_use_gpu",
-                    "0",
-                    "--GlobalMapper.ba_ceres_use_gpu",
-                    "0",
+        def usable(reg: int, pts: int) -> bool:
+            ratio = reg / total if total else 0.
+            return reg > 0 and (ratio >= min_ratio or (
+                reg >= 24 and ratio >= 0.42 and pts >= 2500
+            ))
+
+        # Reserve each attempt separately until we know which model won. Brush
+        # scans recursively, so remove all alternates before undistortion.
+        models: list[tuple[int, int, Path]] = []
+
+        def solve(output: Path) -> None:
+            global_mapper = self._supports_global_mapper(colmap_bin)
+            if global_mapper and self._supports_view_graph_calibrator(colmap_bin):
+                rc = ctx.run_subprocess([
+                    colmap_bin, "view_graph_calibrator", "--database_path", str(db_path),
+                ])
+                if rc:
+                    ctx.log(f"WARNING: view_graph_calibrator exited {rc}, continuing with global_mapper")
+
+            for mapper in (["global_mapper", "mapper"] if global_mapper else ["mapper"]):
+                sparse_root.mkdir(exist_ok=True)
+                options = [
+                    "--GlobalMapper.num_threads", threads,
+                    "--GlobalMapper.gp_use_gpu", "0",
+                    "--GlobalMapper.ba_ceres_use_gpu", "0",
+                ] if mapper == "global_mapper" else ["--Mapper.num_threads", threads]
+                rc = ctx.run_subprocess([
+                    colmap_bin, mapper, "--database_path", str(db_path),
+                    "--image_path", str(frames.frames_dir),
+                    "--output_path", str(sparse_root), *options,
+                ])
+                dest = output / mapper
+                if rc:
+                    ctx.log(f"WARNING: COLMAP {mapper} exited {rc}")
+                    retry_locked(lambda: sparse_root.rename(dest))
+                    continue
+
+                model, reg, pts = select_and_promote_best_colmap_model(sparse_root, log=ctx.log)
+                retry_locked(lambda: sparse_root.rename(dest))
+                if reg:
+                    models.append((reg, pts, dest / model.relative_to(sparse_root)))
+                if reg and reg >= min_ratio * total:
+                    break
+                if mapper == "global_mapper":
+                    ctx.log(f"WARNING: global_mapper registered {reg}/{total}, trying incremental mapper")
+
+        with tempfile.TemporaryDirectory(dir=ctx.work_dir, prefix="sfm-") as temp:
+            first = Path(temp) / "sequential"
+            first.mkdir()
+            solve(first)
+            registered = max((reg for reg, _, _ in models), default=0)
+            if 0 < total <= 120 and registered / total < 0.70:
+                ctx.log(f"Sequential matching registered {registered}/{total}, retrying with exhaustive_matcher")
+                matcher = [
+                    colmap_bin, "exhaustive_matcher", "--database_path", str(db_path),
+                    f"--{match_prefix}.use_gpu", "0", f"--{match_prefix}.num_threads", threads,
                 ]
-                rc_glob = ctx.run_subprocess(global_cmd)
-                if rc_glob == 0:
-                    try:
-                        model_dir, reg, pts = select_and_promote_best_colmap_model(
-                            sparse_root, log=ctx.log
-                        )
-                        if total > 0 and (reg / total) >= ctx.settings.sfm_min_registration_ratio:
-                            used_global = True
-                        else:
-                            ctx.log(
-                                f"WARNING: COLMAP global_mapper registered only {reg}/{total} images; "
-                                "falling back to incremental mapper"
-                            )
-                    except EngineError as exc:
-                        ctx.log(f"WARNING: COLMAP global_mapper produced no valid model ({exc}); falling back to mapper")
+                rc = ctx.run_subprocess([*matcher, f"--{match_prefix}.guided_matching", "1"])
+                if rc:
+                    ctx.log("WARNING: Guided matching failed, retrying standard exhaustive matching")
+                    rc = ctx.run_subprocess(matcher)
+                if not rc:
+                    rescue = Path(temp) / "exhaustive"
+                    rescue.mkdir()
+                    solve(rescue)
                 else:
-                    ctx.log(f"WARNING: COLMAP global_mapper exited {rc_glob}; falling back to incremental mapper")
+                    ctx.log("WARNING: Exhaustive matching failed, retaining sequential model")
 
-                if not used_global:
-                    _clear_sparse()
-
-            if not used_global:
-                mapper_cmd = [
-                    colmap_bin,
-                    "mapper",
-                    "--database_path",
-                    str(db_path),
-                    "--image_path",
-                    str(frames.frames_dir),
-                    "--output_path",
-                    str(sparse_root),
-                    "--Mapper.num_threads",
-                    threads,
-                ]
-                rc_map = ctx.run_subprocess(mapper_cmd)
-                if rc_map != 0:
-                    raise EngineError(
-                        code="ERR_RECONSTRUCTION_FAILED",
-                        message=f"COLMAP mapper failed with exit code {rc_map}",
-                        details={"stage": "SFM", "step": "mapper", "exit_code": rc_map},
-                    )
-                model_dir, reg, pts = select_and_promote_best_colmap_model(
-                    sparse_root, log=ctx.log
-                )
-            assert model_dir is not None
-            return model_dir, reg, pts
-
-        sparse_model_dir, registered, points3d_count = _solve_sparse()
-        if (
-            total > 0
-            and total <= 100
-            and (registered / total) < ctx.settings.sfm_min_registration_ratio
-        ):
-            ctx.log(
-                f"Sequential matching registered {registered}/{total} images; "
-                "retrying with exhaustive_matcher to bridge blurry/fast-pan gaps"
+            ctx.report_stage("SFM", 95.0)
+            registered, points3d_count, best = max(
+                models, key=lambda m: (usable(m[0], m[1]), m[0], m[1]),
+                default=(0, 0, None),
             )
-            rc_ex = ctx.run_subprocess([
-                colmap_bin,
-                "exhaustive_matcher",
-                "--database_path",
-                str(db_path),
-                f"--{match_prefix}.use_gpu",
-                "0",
-                f"--{match_prefix}.num_threads",
-                threads,
-            ])
-            if rc_ex == 0:
-                _clear_sparse()
-                sparse_model_dir, registered, points3d_count = _solve_sparse()
+            if best is None or not usable(registered, points3d_count):
+                validate_colmap_registration(registered, total, min_ratio=min_ratio)
+                raise EngineError("ERR_SFM_LOW_REGISTRATION", "No registered COLMAP model")
+            ratio = registered / total
+            if ratio < min_ratio:
+                ctx.log(
+                    f"WARNING: Partial trajectory coverage ({registered}/{total}, {ratio:.1%}, "
+                    f"{points3d_count} 3D points). Proceeding with the reconstructed segment only."
+                )
+            sparse_root.mkdir(exist_ok=True)
+            sparse_model_dir = sparse_root / "0"
+            retry_locked(lambda: best.rename(sparse_model_dir))
 
-        ctx.report_stage("SFM", 95.0)
-        ratio = validate_colmap_registration(
-            registered, total, min_ratio=ctx.settings.sfm_min_registration_ratio
-        )
         ctx.log(
             f"COLMAP registered {registered}/{total} images "
             f"({ratio * 100:.1f}%, {points3d_count} 3D points)"

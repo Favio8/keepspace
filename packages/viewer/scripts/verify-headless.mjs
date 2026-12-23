@@ -16,6 +16,11 @@
  * 2. dist/ Desktop Console with no Worker: offline panel → "预览演示空间" → demo renders,
  *    stage stacking isolation, toasts inside the workspace, idle render loop sleeps,
  *    shortcuts (5 / M / Esc), drawer grid without gaps, narrow 900 px / 760 px layouts.
+ * Round 3: RGBA16F accumulation (1.44 wall behind a black veil keeps its 1.44× ratio; a page without
+ *    EXT_color_buffer_(half_)float falls back to 8-bit with exact colors), opening micro-dolly
+ *    (lands exactly, pointer cancels, reduced motion skips), `__ksSetSway` sway (bounded figure-8,
+ *    drag / pin mode stop it), console O / P / 画面调节 + 1440–820 px layouts, JobQueue STEP / PSNR
+ *    telemetry and the ERR_SFM_LOW_REGISTRATION recovery hint.
  * Screenshots land in .verify/. Set CHROME_PATH to override the browser.
  * 无第三方依赖的无头浏览器端到端校验。
  */
@@ -48,7 +53,19 @@ const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".
  */
 const FAKE_SPACE_ID = "sp_gsplat_01";
 const fakeReconstruction = { engine: "gsplat", preset: "high", frames_used: 130, splat_count: 9750, psnr: 29.43, duration_sec: 412, created_at: "2026-12-22T23:00:00+08:00" };
-function fakeWorker(rel, res) {
+/** Round 3: one TRAINING job with STEP / psnr log lines, one FAILED (low registration), one COMPLETED with EVAL_PSNR. */
+const fakeJob = (over) => ({ space_id: "sp_job", title: "客厅环拍", engine: "gsplat", preset: "high", stage_label: "", progress: 0, stage_progress: 0, eta_sec: null,
+  error_code: null, error_message: null, log_tail: [], created_at: "2026-12-23T01:00:00+08:00", updated_at: "2026-12-23T01:05:00+08:00", ...over });
+const FAKE_JOBS = [
+  fakeJob({ job_id: "job_train", space_id: "sp_train", title: "客厅环拍 · 训练中", status: "TRAINING", stage_label: "3D 高斯训练", progress: 63.1, stage_progress: 42, eta_sec: 240,
+    log_tail: ["[sfm] registered 128/130 images", "STEP 4100/10000 splats=1201337 loss=0.014200 psnr=31.620", "STEP 4200/10000 splats=1210001 loss=0.013900 psnr=31.842"] }),
+  fakeJob({ job_id: "job_fail", space_id: "sp_fail", title: "走廊 · 失败", status: "FAILED", stage_label: "相机位姿解算", progress: 22,
+    error_code: "ERR_SFM_LOW_REGISTRATION", error_message: "COLMAP registered 21/80 images (26%)", log_tail: ["[sfm] mapper finished", "ERROR [ERR_SFM_LOW_REGISTRATION]: 21/80 registered"] }),
+  fakeJob({ job_id: "job_done", space_id: "sp_done", title: "书桌 · 完成", status: "COMPLETED", progress: 100,
+    log_tail: ["STEP 7000/7000 splats=880000 loss=0.010000 psnr=33.100", "EVAL_PSNR=27.512000"] }),
+];
+
+function fakeWorker(rel, res, { jobs = [] } = {}) {
   const json = (body) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   const demoManifest = JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
   const splat = `/vault/${FAKE_SPACE_ID}/scene.ply`;
@@ -65,7 +82,7 @@ function fakeWorker(rel, res) {
       assets: { splat: "scene.ply", ambient_audio: null, cover: null, raw_video: "raw.mp4" }, reconstruction: fakeReconstruction,
       initial_camera: demoManifest.initial_camera, pins: [], has_raw_video: true, urls: { splat, ambient_audio: null, cover: null, raw_video: null } });
   }
-  if (rel === "/api/jobs") return json({ jobs: [] });
+  if (rel === "/api/jobs") return json({ jobs });
   if (rel === splat) return res.writeHead(200, { "Content-Type": "application/octet-stream" }).end(readFileSync(join(root, "dist/demo/scene.ply")));
   res.writeHead(404, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { code: "ERR_NOT_FOUND", message: rel } }));
 }
@@ -74,6 +91,7 @@ const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://x");
   let rel = decodeURIComponent(url.pathname);
   if (rel.startsWith("/fakeworker/")) return fakeWorker(rel.slice("/fakeworker".length), res);
+  if (rel.startsWith("/fakejobs/")) return fakeWorker(rel.slice("/fakejobs".length), res, { jobs: FAKE_JOBS });
   const base = rel.startsWith("/embed/") ? join(root, "dist-embed") : join(root, "dist");
   rel = rel.replace(/^\/embed\//, "/");
   if (rel.endsWith("/")) rel += "index.html";
@@ -191,6 +209,15 @@ async function openPage(url, preload, { block = [] } = {}) {
     for (let i = 0; i < d.length; i += 4) { s[0] += d[i]; s[1] += d[i + 1]; s[2] += d[i + 2]; }
     return s.map((v) => Math.round(v / (w * h)));
   })()`);
+  /** Fraction of pixels inside `rect` whose RGB differs by more than 24 between two screenshots. */
+  const diffRatio = (pngA, pngB, rect) => evaluate(`(async () => {
+    const load = async (b64) => { const img = new Image(); img.src = "data:image/png;base64," + b64; await img.decode();
+      const c = document.createElement("canvas"); c.width = img.width; c.height = img.height; const g = c.getContext("2d"); g.drawImage(img, 0, 0);
+      const [x, y, w, h] = ${JSON.stringify(rect)}; return g.getImageData(x, y, w, h).data; };
+    const a = await load("${pngA}"), b = await load("${pngB}"); let n = 0;
+    for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) n++;
+    return n / (a.length / 4);
+  })()`);
   const setFiles = async (selector, files) => {
     const { root: doc } = await s("DOM.getDocument", { depth: 1 });
     const { nodeId } = await s("DOM.querySelector", { nodeId: doc.nodeId, selector });
@@ -200,7 +227,15 @@ async function openPage(url, preload, { block = [] } = {}) {
   const key = async (k, code = k) => {
     for (const type of ["keyDown", "keyUp"]) await s("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: k.length === 1 ? k.toUpperCase().charCodeAt(0) : k === "Escape" ? 27 : 0 });
   };
-  return { evaluate, waitFor, click, screenshot, litRatio, meanRgb, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
+  const mouse = (type, x, y, buttons = type === "mouseReleased" ? 0 : 1) =>
+    s("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" && buttons === 0 ? "none" : "left", buttons, clickCount: 1 });
+  const drag = async (x0, y0, x1, y1, steps = 6) => {
+    await mouse("mouseMoved", x0, y0, 0);
+    await mouse("mousePressed", x0, y0);
+    for (let i = 1; i <= steps; i++) await mouse("mouseMoved", x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps);
+    await mouse("mouseReleased", x1, y1);
+  };
+  return { evaluate, waitFor, click, mouse, drag, cdp: s, screenshot, litRatio, meanRgb, diffRatio, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
 }
 
 const results = [];
@@ -529,6 +564,66 @@ function encodeEdgeSplatPly(ndcX, aspect, sigma) {
   return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(row.buffer)]);
 }
 
+/**
+ * Round 3 HDR accumulation fixture: an opaque gray back wall (z = 0) with base color `back`
+ * (1.44 = brighter than white, or the 1.00 control) behind a translucent black veil (z = 0.4,
+ * per-splat opacity `veilAlpha`). Displayed = back · (1 − A_veil). An 8-bit pipeline clamps the
+ * back wall to 1.0 before the veil darkens it; RGBA16F keeps 1.44 until the final composite, so
+ * HDR / control ≈ 1.44 while the 8-bit fallback gives ≈ 1.00.
+ */
+function encodeVeilPly(back, veilAlpha) {
+  const grid = 64, half = 0.9;
+  const sigma = ((2 * half) / (grid - 1)) * 0.9;
+  const props = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+  const layers = [[0, back, 12], [0.4, 0, Math.log(veilAlpha / (1 - veilAlpha))]];
+  const n = layers.length * grid * grid;
+  const header = `ply\nformat binary_little_endian 1.0\nelement vertex ${n}\n${props.map((p) => `property float ${p}`).join("\n")}\nend_header\n`;
+  const body = new Float32Array(n * props.length);
+  let o = 0;
+  for (const [z, base, logit] of layers) {
+    const fdc = (base - 0.5) / SH_C0;
+    for (let gy = 0; gy < grid; gy++) {
+      for (let gx = 0; gx < grid; gx++) {
+        const x = (gx / (grid - 1) - 0.5) * 2 * half, y = (gy / (grid - 1) - 0.5) * 2 * half;
+        body.set([x, y, z, fdc, fdc, fdc, logit, Math.log(sigma), Math.log(sigma), Math.log(sigma), 1, 0, 0, 0], o);
+        o += props.length;
+      }
+    }
+  }
+  return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(body.buffer)]);
+}
+
+/** Streams `bytes` into an embed page through __ksStream* and waits `waitMs`; returns an ERROR payload or null. */
+async function streamInto(page, bytes, spaceId, format, cam, waitMs = 1600) {
+  await page.evaluate("window.__out.length = 0; 0");
+  await page.evaluate(`window.__ksStreamStart(${bytes.length})`);
+  const b64 = bytes.toString("base64");
+  for (let o = 0; o < b64.length; o += 1 << 20) await page.evaluate(`window.__ksStreamChunk(${JSON.stringify(b64.slice(o, o + (1 << 20)))})`);
+  await page.evaluate(`window.__ksStreamFinish(${JSON.stringify({ spaceId, splatUrl: "", splatFormat: format, initialCamera: cam, pins: [] })})`);
+  if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+  const err = await page.evaluate("window.__out.find(m=>m.type==='ERROR')");
+  return err ? JSON.stringify(err.payload) : null;
+}
+
+const vsub = (a, b) => a.map((v, i) => v - b[i]);
+const vlen = (v) => Math.hypot(...v);
+const angleDeg = (a, b) => (Math.acos(Math.max(-1, Math.min(1, a.reduce((s, v, i) => s + v * b[i], 0) / (vlen(a) * vlen(b))))) * 180) / Math.PI;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const maxDiff3 = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+/** Preload for an embed page on a GPU without half-float render targets. */
+const NO_HALF_FLOAT_FBO = `(() => { const block = /^EXT_color_buffer_(half_)?float$/; const P = WebGL2RenderingContext.prototype;
+  const ge = P.getExtension; P.getExtension = function (n) { return block.test(n) ? null : ge.call(this, n); };
+  const gs = P.getSupportedExtensions; P.getSupportedExtensions = function () { return (gs.call(this) || []).filter((n) => !block.test(n)); }; })();`;
+const EMBED_PRELOAD = "window.__out=[];window.ReactNativeWebView={postMessage:(m)=>window.__out.push(JSON.parse(m))};";
+const VEIL_CAM = { position: [0, 0, 3], target: [0, 0, 0], up: [0, 1, 0], fov: 50 };
+const VEIL_ALPHA = 0.13;
+/** Mean of the three channels at screen center for the veil fixture with back-wall base `back`. */
+async function veilLevel(page, back, name) {
+  const err = await streamInto(page, encodeVeilPly(back, VEIL_ALPHA), name, "ply", VEIL_CAM);
+  const rgb = await page.meanRgb(await page.screenshot(`r3-${name}.png`), [704, 434, 32, 32]);
+  return { v: (rgb[0] + rgb[1] + rgb[2]) / 3, rgb, err };
+}
+
 // ---------------- 1. single-file embed.html + bridge ----------------
 {
   const html = readFileSync(join(root, "dist-embed/embed.html"), "utf8");
@@ -808,11 +903,148 @@ function encodeEdgeSplatPly(ndcX, aspect, sigma) {
       `${pose ? `pose ${JSON.stringify(pose.position)} fov ${pose.fov}` : "no pose"}, ${(lit * 100).toFixed(1)}% lit${err ? ` ERROR ${err}` : ""}`);
   }
 
+  // ================= Round 3: RGBA16F HDR accumulation, opening micro-dolly, volumetric sway =================
+  const inspect = () => p.evaluate("window.KeepSpaceViewer.inspect()");
+  {
+    const hdrOn = (await inspect()).hdr;
+    const ctrl = await veilLevel(p, 1.0, "veil_ctrl_hdr");
+    const hot = await veilLevel(p, 1.44, "veil_hot_hdr");
+    const ratio = hot.v / ctrl.v;
+    check("RGBA16F HDR target active; unclamped accumulation: 1.44 wall behind a black veil stays 1.44× the 1.00 control (8-bit would clamp to 1.00×)",
+      hdrOn === true && !ctrl.err && !hot.err && ctrl.v > 70 && ctrl.v < 190 && ratio > 1.34 && ratio < 1.54,
+      `hdr ${hdrOn}, control rgb(${ctrl.rgb.join(",")}) → hot rgb(${hot.rgb.join(",")}), ratio ${ratio.toFixed(3)} (exact 1.440)${ctrl.err || hot.err ? ` ERROR ${ctrl.err ?? hot.err}` : ""}`);
+  }
+
+  // ---- opening micro-dolly: 5% pulled back + 2.5° to the side, glides into the exact initial_camera ----
+  const camInit = { ...manifest.initial_camera };
+  const initOffset = vsub(camInit.position, camInit.target);
+  const initDist = vlen(initOffset);
+  const pollIntro = async (timeout = 6000) => {
+    const t0 = Date.now();
+    for (;;) {
+      const st = await inspect().catch(() => null);
+      if (st?.intro) return st;
+      if (Date.now() - t0 > timeout) return null;
+      await sleep(20);
+    }
+  };
+  {
+    await streamInto(p, plyBytes, "intro_a", "ply", camInit, 0);
+    const first = await pollIntro();
+    const firstOff = first ? vsub(first.camera.position, first.camera.target) : [0, 0, 0];
+    await p.waitFor("!window.KeepSpaceViewer.inspect().intro", 4000).catch(() => null);
+    const landed = await inspect();
+    const exact = maxDiff(landed.camera.position, camInit.position) < 2e-3 && maxDiff(landed.camera.target, camInit.target) < 2e-3;
+    check("opening micro-dolly starts pulled back / offset and lands exactly on initial_camera",
+      !!first && vlen(firstOff) / initDist > 1.004 && vlen(firstOff) / initDist <= 1.0501 && angleDeg(firstOff, initOffset) > 0.2 && angleDeg(firstOff, initOffset) <= 2.6 && !landed.intro && exact,
+      first ? `start ×${(vlen(firstOff) / initDist).toFixed(4)} dist, ${angleDeg(firstOff, initOffset).toFixed(2)}° side → landed ${JSON.stringify(landed.camera.position)} vs ${JSON.stringify(camInit.position)}` : "intro never started");
+
+    await streamInto(p, plyBytes, "intro_b", "ply", camInit, 0);
+    const running = await pollIntro();
+    await p.mouse("mouseMoved", 720, 450, 0);
+    await p.mouse("mousePressed", 720, 450);
+    const afterPress = await inspect();
+    await sleep(350);
+    const held = await inspect();
+    await p.mouse("mouseReleased", 720, 450);
+    const heldDist = vlen(vsub(held.camera.position, held.camera.target));
+    check("pointer down cancels the micro-dolly immediately (camera stays where it was, user in control)",
+      !!running && afterPress.intro === false && heldDist / initDist > 1.001,
+      `intro ${running ? "running" : "missing"} → after pointerdown intro=${afterPress.intro}, camera stays at ×${(heldDist / initDist).toFixed(4)} dist (not snapped to 1.0000)`);
+
+    await p.cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await streamInto(p, plyBytes, "intro_reduced", "ply", camInit, 0);
+    const sawIntro = await pollIntro(1500);
+    await p.cdp("Emulation.setEmulatedMedia", { features: [] });
+    const still = await inspect();
+    check("prefers-reduced-motion: no micro-dolly, camera opens exactly on initial_camera",
+      !sawIntro && maxDiff(still.camera.position, camInit.position) < 2e-3, `intro seen ${!!sawIntro}, pose ${JSON.stringify(still.camera.position)}`);
+  }
+
+  // ---- volumetric sway via window.__ksSetSway (outside keepspace-bridge/v1) ----
+  {
+    await p.evaluate("window.__rafTicks = 0; (function tickCount() { window.__rafTicks++; requestAnimationFrame(tickCount); })(); 0");
+    const on = await p.evaluate("window.__ksSetSway(true)");
+    const t0 = Date.now();
+    const samples = [];
+    for (const wait of [1700, 700, 700, 700]) {
+      await sleep(wait);
+      samples.push((await inspect()).camera);
+    }
+    const fps = (await p.evaluate("window.__rafTicks")) / ((Date.now() - t0) / 1000);
+    const angles = samples.map((c) => angleDeg(vsub(c.position, c.target), initOffset));
+    const dists = samples.map((c) => vlen(vsub(c.position, c.target)) / initDist);
+    const moving = samples.slice(1).every((c, i) => maxDiff(c.position, samples[i].position) > 1e-3);
+    const targetKept = samples.every((c) => maxDiff(c.target, camInit.target) < 2e-3);
+    const bounded = angles.every((a) => a <= Math.hypot(4.5, 1.5) + 0.25) && dists.every((d) => Math.abs(d - 1) < 2e-3);
+    check("__ksSetSway(true): camera sways smoothly around the fixed target (figure-8, ≤ ±4.5° / ±1.5°)",
+      on === true && (await inspect()).swaying && moving && targetKept && bounded && Math.max(...angles) > 1,
+      `returned ${on}; offsets ${angles.map((a) => `${a.toFixed(2)}°`).join(" → ")} at 1.7 / 2.4 / 3.1 / 3.8 s, radius ×${dists.map((d) => d.toFixed(4)).join("/")}, ${fps.toFixed(1)} fps (SwiftShader)`);
+
+    await p.drag(720, 450, 750, 455);
+    const stopped = await inspect();
+    // OrbitControls damping is per frame: at SwiftShader frame rates the drag inertia takes a few
+    // seconds to fade. Wait (≤ 8 s) for two samples 400 ms apart that agree; sway would never rest.
+    let drift = Infinity;
+    let prev = (await inspect()).camera;
+    for (let waited = 0; waited < 8000 && drift >= 1e-3; waited += 400) {
+      await sleep(400);
+      const cur = (await inspect()).camera;
+      drift = maxDiff(cur.position, prev.position);
+      prev = cur;
+    }
+    check("pointer drag stops sway at once; camera then comes to rest (no hidden oscillation)",
+      stopped.swaying === false && drift < 1e-3, `swaying after drag ${stopped.swaying}, final drift ${drift.toExponential(1)} per 400 ms`);
+
+    const again = await p.evaluate("window.__ksSetSway(true)");
+    await sendHost("SET_MODE", { mode: "pin" });
+    await sleep(150);
+    const inPin = await inspect();
+    const refused = await p.evaluate("window.__ksSetSway(true)");
+    await sendHost("SET_MODE", { mode: "orbit" });
+    const off = await p.evaluate("window.__ksSetSway(true) && window.__ksSetSway(false) === false");
+    check("SET_MODE pin switches sway off and refuses it while placing pins; __ksSetSway(false) stops it",
+      again === true && inPin.swaying === false && refused === false && off === true, `re-enable ${again}, in pin mode swaying=${inPin.swaying}, enable in pin → ${refused}, toggle off ${off}`);
+  }
+
   // favicon.ico is requested by desktop Chrome itself (not by the bundle; WebViews never do).
   const external = p.requests.filter((u) => !u.startsWith(`${origin}/embed/embed.html`) && u !== `${origin}/favicon.ico` && !/^(data|blob):/.test(u));
   check("embed makes zero external fetches", external.length === 0, external.join(", ") || `${p.requests.length} request(s), all self`);
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION") || l.startsWith("error"));
   check("no page exceptions (embed)", exceptions.length === 0, exceptions.join(" | "));
+  await p.close();
+}
+
+// ---------------- 1b. Round 3: GPU without half-float render targets → direct 8-bit fallback ----------------
+{
+  const p = await openPage(`${origin}/embed/embed.html`, NO_HALF_FLOAT_FBO + EMBED_PRELOAD);
+  await p.waitFor("window.__out.find(m=>m.type==='READY')");
+  const hdr = await p.evaluate("window.KeepSpaceViewer.inspect().hdr");
+  const ctrl = await veilLevel(p, 1.0, "veil_ctrl_ldr");
+  const hot = await veilLevel(p, 1.44, "veil_hot_ldr");
+  const ratio = hot.v / ctrl.v;
+  check("no EXT_color_buffer_(half_)float: falls back to direct 8-bit rendering (clamps as expected, renders fine)",
+    hdr === false && !ctrl.err && !hot.err && ctrl.v > 70 && ratio > 0.93 && ratio < 1.08,
+    `hdr ${hdr}, control rgb(${ctrl.rgb.join(",")}) → hot rgb(${hot.rgb.join(",")}), ratio ${ratio.toFixed(3)}`);
+  const maxDiff = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  {
+    const rgba = [200, 90, 30, 255];
+    const err = await streamInto(p, encodeWallSplat([0, 0, 1], rgba), "srgb_splat_ldr", "splat", VEIL_CAM);
+    const rgb = await p.meanRgb(await p.screenshot("r3-srgb_splat_ldr.png"), [704, 434, 32, 32]);
+    const normal = [0.55, 0.45, 0.7];
+    const rest = seededRest(15, 0x5eed + 3, 0.24).map((k, i) => (i < 3 ? k.map((v) => v * 0.4) : k));
+    const want = expectedRgb([128, 128, 128], 3, rest, norm3(normal).map((v) => -v));
+    const n = norm3(normal);
+    const err3 = await streamInto(p, encodeWallPly({ normal, degree: 3, dc: [128, 128, 128], rest, deadRest: rest.map((k) => k.map((v) => -v * 2)) }), "sh3_ldr", "ply",
+      { position: n.map((v) => v * 3), target: [0, 0, 0], up: [0, 1, 0], fov: 50 });
+    const rgb3 = await p.meanRgb(await p.screenshot("r3-sh3_ldr.png"), [704, 434, 32, 32]);
+    check("8-bit fallback keeps exact colors (.splat sRGB + SH degree 3 vs Sloan reference)",
+      !err && !err3 && maxDiff(rgb, rgba.slice(0, 3)) <= 6 && maxDiff(rgb3, want) <= 6,
+      `.splat rgb(${rgb.join(",")}) vs rgb(${rgba.slice(0, 3).join(",")}); SH3 rgb(${rgb3.join(",")}) vs exact rgb(${want.join(",")})${err || err3 ? ` ERROR ${err ?? err3}` : ""}`);
+  }
+  const external = p.requests.filter((u) => !u.startsWith(`${origin}/embed/embed.html`) && u !== `${origin}/favicon.ico` && !/^(data|blob):/.test(u));
+  const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION") || l.startsWith("error"));
+  check("8-bit fallback page: zero external fetches, no exceptions", external.length === 0 && exceptions.length === 0, [...external, ...exceptions].join(" | "));
   await p.close();
 }
 
@@ -889,6 +1121,85 @@ function encodeEdgeSplatPly(ndcX, aspect, sigma) {
   check("< 768 px: console keeps a 768 px layout and scrolls horizontally", tiny.sw >= 768 && tiny.iw === 760, JSON.stringify(tiny));
   await p.setViewport(1440, 900);
 
+  // ---- Round 3: HUD sway toggle (O), pin markers (P), 画面调节 exposure popover, breakpoints ----
+  await sleep(1200);
+  await p.evaluate("document.activeElement && document.activeElement.blur(); 0");
+  const swayBtn = `document.querySelector('.ks-hud-actions [aria-label*="空间微动"]')`;
+  const swayIdle = await p.evaluate(`!!${swayBtn} && !${swayBtn}.classList.contains("is-active")`);
+  await p.key("o");
+  const swayLabel = await p.waitFor(`${swayBtn}.classList.contains("is-active") && ${swayBtn}.getAttribute("aria-label")`, 2000).catch(() => null);
+  await sleep(1600);
+  const swayA = await p.screenshot("r3-console-sway-a.png");
+  await sleep(900);
+  const swayB = await p.screenshot("r3-console-sway-b.png");
+  const swayDiff = await p.diffRatio(swayA, swayB, [320, 140, 1080, 560]);
+  await p.drag(900, 470, 935, 476);
+  const swayAfterDrag = await p.waitFor(`!${swayBtn}.classList.contains("is-active")`, 1500).catch(() => false);
+  check("shortcut O starts 空间微动 (amber HUD button, stage moves); a drag on the canvas stops it",
+    swayIdle && swayLabel === "停止空间微动 (O)" && swayDiff > 0.01 && !!swayAfterDrag, `label ${JSON.stringify(swayLabel)}, ${(swayDiff * 100).toFixed(1)}% pixels changed in 0.9 s, stopped by drag ${!!swayAfterDrag}`);
+
+  await sleep(600);
+  const pinsShown = await p.evaluate("[...document.querySelectorAll('.ks-pin')].length > 0 && !document.querySelector('.ks-pin-layer.is-hidden')");
+  await p.key("p");
+  const pinsHiddenNow = await p.waitFor("!!document.querySelector('.ks-workspace .ks-pin-layer.is-hidden')", 1500).catch(() => false);
+  const modeAfterP = await p.evaluate("document.querySelector('.ks-workspace').dataset.mode");
+  await p.key("p");
+  const pinsBack = await p.waitFor("!document.querySelector('.ks-pin-layer.is-hidden')", 1500).catch(() => false);
+  check("shortcut P hides / shows pin markers without entering clean mode", pinsShown && !!pinsHiddenNow && modeAfterP === "orbit" && !!pinsBack,
+    `shown ${pinsShown} → hidden ${!!pinsHiddenNow} (mode ${modeAfterP}) → shown ${!!pinsBack}`);
+
+  await sleep(1900); // let the P toasts fade before measuring the stage
+  const stageRect = [360, 160, 1000, 540];
+  const expBefore = await p.meanRgb(await p.screenshot("r3-console-exposure-100.png"), stageRect);
+  await p.evaluate(`document.querySelector('.ks-hud-actions [aria-label^="画面调节"]').click()`);
+  const popover = await p.waitFor("document.querySelector('.ks-exposure')?.textContent", 1500).catch(() => null);
+  await p.evaluate(`(() => { const r = document.querySelector(".ks-exposure__range"); r.value = "1.25"; r.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await sleep(300);
+  const expLabel = await p.evaluate("document.querySelector('.ks-exposure__head b')?.textContent");
+  await p.screenshot("r3-console-exposure-popover.png");
+  const lum = (v) => v[0] + v[1] + v[2];
+  await p.evaluate("document.activeElement && document.activeElement.blur(); 0");
+  await p.key("Escape");
+  const popClosed = await p.waitFor("!document.querySelector('.ks-exposure')", 1500).catch(() => false);
+  await sleep(300);
+  const expAfter = await p.meanRgb(await p.screenshot("r3-console-exposure-125.png"), stageRect);
+  const modeAfterEsc = await p.evaluate("document.querySelector('.ks-workspace').dataset.mode");
+  await p.evaluate(`document.querySelector('.ks-hud-actions [aria-label^="画面调节"]').click()`);
+  await p.waitFor("document.querySelector('.ks-exposure__reset')", 1500);
+  await p.evaluate("document.querySelector('.ks-exposure__reset').click()");
+  await sleep(200);
+  const resetLabel = await p.evaluate("document.querySelector('.ks-exposure__head b')?.textContent");
+  await p.key("Escape");
+  await sleep(400);
+  const expReset = await p.meanRgb(await p.screenshot("r3-console-exposure-reset.png"), stageRect);
+  check("画面调节 popover: 1.25× brightens the stage, Esc closes it (mode untouched), 复位 returns to exact 1.00×",
+    !!popover && expLabel === "1.25×" && lum(expAfter) > lum(expBefore) * 1.08 && !!popClosed && modeAfterEsc === "orbit" && resetLabel === "1.00×" && maxDiff3(expReset, expBefore) <= 2,
+    `rgb(${expBefore.join(",")}) → 1.25× rgb(${expAfter.join(",")}) → reset rgb(${expReset.join(",")}), label ${expLabel}/${resetLabel}`);
+
+  const layoutProbe = `(() => { const r = (s) => document.querySelector(s)?.getBoundingClientRect() ?? null; const ws = r(".ks-workspace");
+    const tl = r(".ks-hud--tl"), tr = r(".ks-hud--tr"), tb = r(".ks-toolbar"), pop = r(".ks-exposure");
+    const inside = (a) => !!a && a.left >= ws.left - 0.5 && a.right <= ws.right + 0.5 && a.top >= ws.top - 0.5 && a.bottom <= ws.bottom + 0.5;
+    const hit = (a, b) => !!a && !!b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    const t = document.querySelector(".ks-toolbar");
+    return { w: innerWidth, hscroll: document.documentElement.scrollWidth > innerWidth, inside: [tl, tr, tb, pop].every(inside),
+      overlaps: [["tl", "tr", tl, tr], ["tl", "bar", tl, tb], ["tr", "bar", tr, tb], ["pop", "tl", pop, tl], ["pop", "bar", pop, tb]].filter(([, , a, b]) => hit(a, b)).map(([a, b]) => a + "/" + b),
+      toolbarScrolls: t.scrollWidth > t.clientWidth + 1, hudButtons: document.querySelectorAll(".ks-hud-actions .ks-hud-btn").length }; })()`;
+  const layouts = [];
+  for (const w of [1440, 1280, 1024, 820]) {
+    await p.setViewport(w, 900);
+    await sleep(700);
+    await p.evaluate(`document.querySelector('.ks-hud-actions [aria-label^="画面调节"]').click()`);
+    await p.waitFor("document.querySelector('.ks-exposure')", 1500).catch(() => null);
+    layouts.push(await p.evaluate(layoutProbe));
+    await p.screenshot(`r3-console-${w}.png`);
+    await p.key("Escape");
+    await sleep(150);
+  }
+  await p.setViewport(1440, 900);
+  check("1440 / 1280 / 1024 / 820 px: HUD pill (+ open 画面调节 popover), info card and capsule never overlap or overflow",
+    layouts.every((l) => !l.hscroll && l.inside && l.overlaps.length === 0 && !l.toolbarScrolls && l.hudButtons >= 5),
+    layouts.map((l) => `${l.w}: ${l.overlaps.length ? `overlap ${l.overlaps.join(",")}` : "clear"}${l.inside ? "" : " OUTSIDE"}${l.hscroll ? " HSCROLL" : ""}${l.toolbarScrolls ? " BAR-SCROLL" : ""} (${l.hudButtons} btns)`).join(" · "));
+
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();
@@ -917,6 +1228,26 @@ function encodeEdgeSplatPly(ndcX, aspect, sigma) {
   await p.screenshot("console-gsplat-drawer.png");
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console + fake gsplat Worker)", exceptions.length === 0, exceptions.join(" | "));
+  await p.close();
+}
+
+// ---------------- 2c. Round 3: JobQueue live STEP / PSNR telemetry + Chinese recovery hints ----------------
+{
+  const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakejobs`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
+  const chip = await p.waitFor("document.querySelector('.ks-job--training .ks-job__telemetry')?.textContent", 20000).catch(() => null);
+  const chipFit = await p.evaluate(`(() => { const c = document.querySelector(".ks-job--training .ks-job__chip"), card = c.closest(".ks-job").getBoundingClientRect(), r = c.getBoundingClientRect();
+    return { clipped: c.scrollWidth > c.clientWidth + 1, inside: r.left >= card.left && r.right <= card.right, w: Math.round(r.width), card: Math.round(card.width) }; })()`);
+  check("JobQueue: live telemetry chip parsed from STEP x/y … psnr= log lines (fully visible, not clipped)", chip === "4,200 / 10,000 步 · PSNR 31.8 dB" && !chipFit.clipped && chipFit.inside,
+    `${JSON.stringify(chip)} ${JSON.stringify(chipFit)}`);
+  const evalChip = await p.waitFor("document.querySelector('.ks-job--completed .ks-job__telemetry')?.textContent", 5000).catch(() => null);
+  check("JobQueue: a newer EVAL_PSNR (held-out evaluation) wins over the last step PSNR", evalChip === "7,000 / 7,000 步 · PSNR 27.5 dB", JSON.stringify(evalChip));
+  const failed = await p.waitFor(`(() => { const j = document.querySelector(".ks-job--failed"); if (!j) return null;
+    return { hint: j.querySelector(".ks-job__hint")?.textContent ?? "", raw: j.querySelector(".ks-job__error")?.textContent ?? "", logBtn: [...j.querySelectorAll("button")].some((b) => b.textContent.includes("日志")), chip: !!j.querySelector(".ks-job__telemetry") }; })()`, 5000).catch(() => null);
+  check("JobQueue: FAILED ERR_SFM_LOW_REGISTRATION shows a Chinese recovery hint next to the raw code + expandable log",
+    !!failed && failed.hint.includes("重叠") && failed.hint.includes("环拍") && failed.raw.includes("ERR_SFM_LOW_REGISTRATION") && failed.logBtn && !failed.chip, JSON.stringify(failed));
+  await p.screenshot("r3-console-jobs.png");
+  const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
+  check("no page exceptions (console + fake jobs Worker)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();
 }
 

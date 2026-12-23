@@ -180,6 +180,62 @@ export function HudButton({ icon, label, onClick, active, disabled, title, child
   );
 }
 
+export const EXPOSURE_UI_MIN = 0.8;
+export const EXPOSURE_UI_MAX = 1.25;
+
+/**
+ * 画面调节: HUD button + small popover with an exposure slider (0.80×–1.25×, default 1.00×).
+ * Closes on outside press or Esc; the button glows amber while exposure is not neutral.
+ */
+export function ExposureControl({ value, onChange }: { value: number; onChange(v: number): void }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent): void => {
+      if (!wrap.current?.contains(e.target as Node)) setOpen(false);
+    };
+    // Document (bubble) runs before the workspace's window listener: claim Esc for the popover.
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  const neutral = Math.abs(value - 1) < 0.005;
+  return (
+    <div class="ks-exposure-wrap" ref={wrap}>
+      <HudButton icon="exposure" label="画面调节 (曝光)" active={!neutral || open} onClick={() => setOpen(!open)} />
+      {open && (
+        <div class="ks-exposure ks-glass" role="dialog" aria-label="画面调节">
+          <div class="ks-exposure__head">
+            <span>画面调节</span>
+            <b class="num">{value.toFixed(2)}×</b>
+          </div>
+          <input
+            type="range"
+            class="ks-exposure__range"
+            min={EXPOSURE_UI_MIN}
+            max={EXPOSURE_UI_MAX}
+            step={0.01}
+            value={value}
+            aria-label="曝光"
+            onInput={(e) => onChange(Number((e.target as HTMLInputElement).value))}
+          />
+          <div class="ks-exposure__scale num"><span>0.80×</span><span>1.25×</span></div>
+          <button type="button" class="ks-exposure__reset" disabled={neutral} onClick={() => onChange(1)}>复位 1.00×</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Per-bar [delay, duration] (s): unequal periods keep the bars from pulsing in lockstep. */
 const WAVE_BARS: ReadonlyArray<readonly [number, number]> = [[0, 0.82], [0.18, 1.04], [0.07, 0.68], [0.29, 0.94], [0.12, 0.76]];
 

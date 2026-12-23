@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import logging
 import math
 import re
+import shutil
 import subprocess
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -21,7 +23,7 @@ from PIL import Image, UnidentifiedImageError
 
 from app.config import Settings
 from app.engines.base import (
-    EngineError, FrameExtractionResult, JobContext, PoseEstimationResult, TrainingResult,
+    EngineError, FrameExtractionResult, JobCancelledError, JobContext, PoseEstimationResult, TrainingResult,
 )
 from app.engines.brush_engine import BrushEngine
 from app.engines.filters import count_ply_vertices
@@ -30,7 +32,18 @@ from app.vault import atomic_write_bytes
 
 logger = logging.getLogger(__name__)
 _SESSION = re.compile(r"ks-[a-zA-Z0-9_-]{1,10}")
-_STEP = re.compile(r"\bSTEP (\d+)/(\d+) splats=\d+ loss=[\d.eE+-]+ psnr=[\d.eE+-]+")
+_TIMEOUT = re.compile(r"timeout|timed out|time budget", re.I)
+_TRANSIENT = re.compile(r"ssl|eof|connection|reset|timeout|timed out|time budget|websocket", re.I)
+_CACHE = re.compile(r"gsplat_cuda_py\d{2,3}_cu\d{2,3}_(sm\d{2,3})\.so\.gz")
+_LAUNCH = """import subprocess, sys
+with open("/content/train.log", "ab", buffering=0) as log:
+    process = subprocess.Popen(
+        [sys.executable, "-u", "/content/remote_gsplat_train.py", "--supervise"],
+        cwd="/content", stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        start_new_session=True, close_fds=True,
+    )
+    print("KeepSpace supervisor", process.pid)
+"""
 _QUOTA = re.compile(
     r"\b(?:400|503)\b|quota|allocation refused|rejected accelerator|temporarily unavailable",
     re.I,
@@ -202,7 +215,76 @@ def _write_ply_from_npz(npz_path: Path, ply_path: Path) -> None:
 _GPU_SM = {"T4": "sm75", "L4": "sm89", "A100": "sm80", "H100": "sm90", "G4": "sm89"}
 
 
-def _split_for_upload(path: Path, suffix: str = ".zip") -> list[tuple[Path, bool]]:
+def _poll_training(ctx: JobContext, fetch: Callable[[], Path], deadline: float) -> float | None:
+    started = time.monotonic()
+    failures = last_step = 0
+    while True:
+        ctx.check_cancelled()
+        if time.monotonic() >= deadline:
+            raise EngineError(_FAILED, "Colab job timed out")
+        try:
+            status = json.loads(fetch().read_text(encoding="utf-8"))
+            if not isinstance(status, dict) or status.get("state") not in ("running", "done", "failed"):
+                raise ValueError("Invalid Colab status")
+            step, total = int(status.get("step", 0)), int(status.get("total", 0))
+            if step > last_step and step <= total and status.get("loss") is not None:
+                ctx.log(f"STEP {step}/{total} splats={int(status['splats'])} "
+                        f"loss={float(status['loss']):.6f} psnr={float(status['psnr']):.3f}")
+                eta = (time.monotonic() - started) * (total - step) / step
+                ctx.report_stage("TRAINING", 5 + 90 * step / total, max(1, round(eta)))
+                last_step = step
+        except (EngineError, OSError, EOFError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+            failures += 1
+            if failures > 5:
+                raise EngineError(_FAILED, f"Colab status unavailable after {failures} polls: {exc}") from exc
+            ctx.log(f"WARNING: Colab status poll interrupted ({failures}/5), retrying: {exc}")
+        else:
+            failures = 0
+            if status["state"] == "failed":
+                raise EngineError(_FAILED, f"Colab training failed: {status.get('error')}")
+            if status["state"] == "done":
+                score = status.get("eval_psnr")
+                if score is not None:
+                    ctx.log(f"EVAL_PSNR={score}")
+                return score
+        ctx.sleep_cancellable(min(7., max(0., deadline - time.monotonic())))
+
+
+def _save_cuda_cache(ctx: JobContext, metrics: dict, download: Callable[[str], Path]) -> None:
+    name = metrics.get("cuda_cache_name")
+    if not name:
+        return
+    try:
+        parts = int(metrics["cuda_cache_parts"])
+        if not _CACHE.fullmatch(name) or not 1 <= parts <= 64:
+            raise ValueError("Invalid CUDA cache metadata")
+        data = bytearray()
+        for i in range(parts):
+            piece = download(f"new_cuda_cache.so.gz.{i:04d}")
+            if not 0 < piece.stat().st_size <= 1_500_000:
+                raise ValueError("Invalid CUDA cache chunk size")
+            data.extend(piece.read_bytes())
+            piece.unlink()
+        digest = metrics.get("cuda_cache_sha256")
+        if digest and hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("CUDA cache checksum mismatch")
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
+            size = 0
+            while chunk := archive.read(1024 * 1024):
+                size += len(chunk)
+                if size > 512 * 1024 * 1024:
+                    raise ValueError("Oversized CUDA cache")
+            if not size:
+                raise ValueError("Empty CUDA cache")
+        atomic_write_bytes(ctx.settings.resolved_data_dir / "colab_cache" / name, bytes(data))
+        ctx.log(f"Saved compiled CUDA kernel {name}")
+    except JobCancelledError:
+        raise
+    except Exception as exc:
+        ctx.log(f"WARNING: Skipping optional CUDA cache download: {exc}")
+
+
+def _split_for_upload(path: Path) -> list[tuple[Path, bool]]:
     """Return list of (local_file, should_unlink) chunks for parallel upload."""
     if path.stat().st_size <= _CHUNK:
         return [(path, False)]
@@ -210,7 +292,7 @@ def _split_for_upload(path: Path, suffix: str = ".zip") -> list[tuple[Path, bool
     with path.open("rb") as src:
         index = 0
         while part := src.read(_CHUNK):
-            piece = Path(f"{path}.{index:04d}") if suffix == "" else path.with_suffix(f"{suffix}.{index:04d}")
+            piece = Path(f"{path}.{index:04d}")
             piece.write_bytes(part)
             pieces.append((piece, True))
             index += 1
@@ -237,24 +319,19 @@ class ColabEngine(BrushEngine):
         dataset = _dataset(ctx, frames, poses)
         script = Path(__file__).with_name("remote_gsplat_train.py")
         launcher = ctx.work_dir / "launch.py"
-        launcher.write_text(
-            'import runpy\n_ = runpy.run_path("/content/remote_gsplat_train.py", run_name="__main__")\n',
-            encoding="utf-8",
-        )
+        launcher.write_text(_LAUNCH, encoding="utf-8")
         params = cfg.resolve_preset_params(ctx.preset, engine=self.name) | ctx.params
         name = f"ks-{ctx.job_id[-10:]}"
         path = cfg.resolved_data_dir / "colab_leases.json"
         distro = cfg.colab_wsl_distro
         deadline = time.monotonic() + cfg.colab_timeout_sec
-        eval_psnr = None
-        started = time.monotonic()
 
         def command(action: str, *args: str, attempt_timeout: float | None = None) -> bool:
             quota = False
             tail: list[str] = []
 
             def line(text: str) -> None:
-                nonlocal quota, eval_psnr
+                nonlocal quota
                 stripped = text.strip()
                 if stripped:
                     tail.append(stripped)
@@ -262,23 +339,13 @@ class ColabEngine(BrushEngine):
                         tail.pop(0)
                 if action == "new" and _QUOTA.search(text):
                     quota = True
-                if action != "exec":
-                    return
-                if match := _STEP.search(text):
-                    step, total = map(int, match.groups())
-                    if 0 < step <= total:
-                        ctx.log(match.group())
-                        eta = (time.monotonic() - started) * (total - step) / step
-                        ctx.report_stage("TRAINING", 5 + 90 * step / total, max(1, round(eta)))
-                if match := re.search(r"EVAL_PSNR=(\d+(?:\.\d+)?)", text):
-                    eval_psnr = float(match[1])
-                    ctx.log(match.group())
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise EngineError(_FAILED, "Colab job timed out")
             limit = min(remaining, attempt_timeout) if attempt_timeout is not None else remaining
-            ctx.log(f"Colab {action} ({name})")
+            if action != "download" or args[0] != "content/status.json":
+                ctx.log(f"Colab {action} ({name})")
             rc = ctx.run_subprocess(
                 _command(distro, action, "-s", name, *args),
                 timeout=limit, on_line=line, log_output=False,
@@ -288,21 +355,27 @@ class ColabEngine(BrushEngine):
                 raise EngineError(_FAILED, f"Colab {action} failed (exit {rc}){detail}. Check WSL Colab CLI logs.")
             return rc == 0
 
-        def transfer(action: str, *args: str) -> None:
+        def transfer(action: str, *args: str, attempt_timeout: float = 90.) -> None:
             for attempt in range(3):
                 try:
-                    command(action, *args)
+                    command(action, *args, attempt_timeout=attempt_timeout)
                     return
-                except EngineError:
-                    if attempt == 2:
+                except (EngineError, OSError, EOFError, subprocess.TimeoutExpired):
+                    if attempt == 2 or time.monotonic() >= deadline:
                         raise
                     ctx.check_cancelled()
                     ctx.log(f"Retrying Colab {action} (attempt {attempt + 2}/3)")
-                    time.sleep(2 * (attempt + 1))
+                    ctx.sleep_cancellable(2 * (attempt + 1))
 
         def download(filename: str) -> Path:
             dest = ctx.work_dir / filename
             transfer("download", "content/" + filename, wsl_path(dest))
+            return dest
+
+        def fetch_once(filename: str) -> Path:
+            dest = ctx.work_dir / filename
+            dest.unlink(missing_ok=True)
+            command("download", "content/" + filename, wsl_path(dest), attempt_timeout=20.)
             return dest
 
         ctx.check_cancelled()
@@ -315,75 +388,92 @@ class ColabEngine(BrushEngine):
                 gpus.append("T4")
             allocated_gpu = ""
             for gpu in gpus:
+                last = gpu == gpus[-1]
                 for attempt in range(3):
                     try:
-                        if command("new", "--gpu", gpu):
+                        if command("new", "--gpu", gpu, attempt_timeout=None if last else 45.):
                             allocated_gpu = gpu
                             ctx.log(f"Allocated {gpu}")
                             break
                         ctx.log(f"Colab refused {gpu} quota")
                         break
-                    except EngineError as exc:
-                        if attempt == 2 or not re.search(r"ssl|eof|connection|timed out|reset", str(exc), re.I):
+                    except (EngineError, TimeoutError, subprocess.TimeoutExpired) as exc:
+                        if _TIMEOUT.search(str(exc)) or _QUOTA.search(str(exc)) or isinstance(
+                            exc, (TimeoutError, subprocess.TimeoutExpired)
+                        ):
+                            if last:
+                                raise
+                            ctx.log(f"Colab {gpu} allocation failed: {exc}")
+                            break
+                        if attempt == 2 or not _TRANSIENT.search(str(exc)):
                             raise
                         ctx.check_cancelled()
                         ctx.log(f"Retrying Colab new --gpu {gpu} after transient error (attempt {attempt + 2}/3)")
-                        time.sleep(2 * (attempt + 1))
+                        ctx.sleep_cancellable(2 * (attempt + 1))
                 if allocated_gpu:
                     break
+                if not last:
+                    # Keep the lease until the final verified shutdown.
+                    try:
+                        command("stop", attempt_timeout=8.)
+                    except (EngineError, OSError, subprocess.TimeoutExpired) as exc:
+                        ctx.log(f"WARNING: Quick Colab cleanup for {gpu} failed: {exc}")
             else:
                 raise EngineError(_FAILED, "No requested Colab GPU available")
 
-            # Upload precompiled gsplat CUDA kernel cache if available for this GPU SM (saves ~12 min JIT).
-            cache_pieces: list[tuple[Path, bool]] = []
+            def upload_parts(source: Path, *, cache: bool = False) -> None:
+                pieces = _split_for_upload(source)
+                try:
+                    with ThreadPoolExecutor(max_workers=min(4, len(pieces))) as pool:
+                        futures = [
+                            pool.submit(transfer, "upload", wsl_path(piece), "content/" + piece.name,
+                                        attempt_timeout=25. if cache else 90.)
+                            for piece, _ in pieces
+                        ]
+                        for future in futures:
+                            future.result()
+                finally:
+                    for piece, temporary in pieces:
+                        if temporary:
+                            piece.unlink(missing_ok=True)
+
+            upload_parts(dataset)
             cache_name = ""
-            sm_tag = _GPU_SM.get(allocated_gpu.upper(), "")
+            sm_tag = _GPU_SM.get(allocated_gpu.upper())
             cache_dir = cfg.resolved_data_dir / "colab_cache"
             if sm_tag and cache_dir.is_dir():
-                matches = sorted(cache_dir.glob(f"gsplat_cuda_*_{sm_tag}.so.gz"))
-                if matches:
-                    cache_file = matches[-1]
-                    cache_name = cache_file.name
-                    cache_pieces = _split_for_upload(cache_file, suffix="")
-                    ctx.log(f"Uploading cached CUDA kernel {cache_name} ({cache_file.stat().st_size / (1024 * 1024):.1f} MiB)")
-
-            upload_pieces = _split_for_upload(dataset)
-            all_uploads = [
-                (piece, "content/" + piece.name, should_unlink) for piece, should_unlink in upload_pieces
-            ] + [
-                (
-                    piece,
-                    "content/" + ("gsplat_cache.so.gz" if not should_unlink else f"gsplat_cache.so.gz.{piece.name.rsplit('.', 1)[-1]}"),
-                    should_unlink,
-                )
-                for piece, should_unlink in cache_pieces
-            ]
-            try:
-                if len(all_uploads) > 1:
-                    with ThreadPoolExecutor(max_workers=min(4, len(all_uploads))) as pool:
-                        futs = [
-                            pool.submit(transfer, "upload", wsl_path(piece), remote_target)
-                            for piece, remote_target, _ in all_uploads
-                        ]
-                        for fut in futs:
-                            fut.result()
-                else:
-                    transfer("upload", wsl_path(all_uploads[0][0]), all_uploads[0][1])
-            finally:
-                for piece, _, should_unlink in all_uploads:
-                    if should_unlink:
-                        piece.unlink(missing_ok=True)
+                try:
+                    matches = [p for p in cache_dir.glob(f"gsplat_cuda_*_{sm_tag}.so.gz")
+                               if _CACHE.fullmatch(p.name) and p.is_file() and p.resolve() == p.absolute()]
+                    if matches:
+                        cache_file = max(matches, key=lambda p: p.stat().st_mtime_ns)
+                        ctx.log(f"Uploading cached CUDA kernel {cache_file.name}")
+                        # Do not share temporary chunks between concurrent jobs.
+                        source = ctx.work_dir / "gsplat_cache.so.gz"
+                        shutil.copyfile(cache_file, source)
+                        upload_parts(source, cache=True)
+                        cache_name = cache_file.name
+                except (EngineError, OSError, subprocess.TimeoutExpired) as exc:
+                    ctx.log(f"WARNING: Skipping optional CUDA cache upload: {exc}")
             transfer("upload", wsl_path(script), "content/" + script.name)
-            started = time.monotonic()
             exec_args = [
-                "-f", wsl_path(launcher), "--timeout", "0",
+                "-f", wsl_path(launcher), "--timeout", "30",
                 "--env", f"KS_STEPS={params['iterations']}",
                 "--env", f"KS_CAP={params['max_splats']}",
                 "--env", f"KS_SH={params['sh_degree']}",
             ]
             if cache_name:
                 exec_args.extend(["--env", f"KS_CACHE_NAME={cache_name}"])
-            command("exec", *exec_args)
+            # The remote lock makes launch retries safe if the proxy loses
+            # the acknowledgement after Popen already returned.
+            try:
+                transfer("exec", *exec_args, attempt_timeout=45.)
+            except (EngineError, OSError, EOFError, subprocess.TimeoutExpired) as exc:
+                # A broken WebSocket does not imply the VM failed to start.
+                # The independent contents API can still confirm the launch.
+                ctx.check_cancelled()
+                ctx.log(f"WARNING: No launch acknowledgement ({exc}), checking remote status")
+            eval_psnr = _poll_training(ctx, lambda: fetch_once("status.json"), deadline)
             ctx.report_stage("TRAINING", 96.)
             metrics = json.loads(download("metrics.json").read_text(encoding="utf-8"))
             parts = int(metrics.get("parts", 0))
@@ -423,6 +513,7 @@ class ColabEngine(BrushEngine):
                 assembled.unlink(missing_ok=True)
             else:
                 ply = assembled
+            _save_cuda_cache(ctx, metrics, fetch_once)
         finally:
             if not _stop(path, name, distro):
                 ctx.log(f"WARNING: Unable to verify Colab shutdown of {name}. Lease retained.")

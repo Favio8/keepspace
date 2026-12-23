@@ -36,6 +36,10 @@ const PATHS = {
   sparkle: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
   sidebar: "M4 5h16v14H4zM9.5 5v14",
   location: "M12 20s-5.5-5-5.5-9.5a5.5 5.5 0 1 1 11 0C17.5 15 12 20 12 20zM12 12a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z",
+  /** Figure-8 (volumetric sway path). */
+  sway: "M12 12c-2-2.7-3.6-4-5.5-4a4 4 0 0 0 0 8c1.9 0 3.5-1.3 5.5-4zm0 0c2 2.7 3.6 4 5.5 4a4 4 0 0 0 0-8c-1.9 0-3.5 1.3-5.5 4z",
+  /** Exposure: split square with plus / minus. */
+  exposure: "M4 4h16v16H4zM4 20 20 4M6.5 8.5h4M8.5 6.5v4M13.5 15.5h4",
 } as const;
 
 export type IconName = keyof typeof PATHS;

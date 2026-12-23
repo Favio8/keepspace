@@ -81,11 +81,18 @@ function Meter({ label, value, detail }: { label: string; value: number; detail:
   );
 }
 
-function KV({ k, v }: { k: string; v: string }): JSX.Element {
+function KV({ k, v, path }: { k: string; v: string; path?: boolean }): JSX.Element {
   return (
     <View style={styles.kv}>
       <Text style={styles.kvKey}>{k}</Text>
-      <Text style={styles.kvVal} numberOfLines={2} selectable>
+      {/* Long Windows paths keep both the drive and the vault folder visible: C:/AAA…/vault */}
+      <Text
+        style={styles.kvVal}
+        numberOfLines={path ? 1 : 2}
+        ellipsizeMode={path ? 'middle' : 'tail'}
+        selectable={!path}
+        accessibilityLabel={`${k} ${v}`}
+      >
         {v}
       </Text>
     </View>
@@ -155,13 +162,15 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const clearable = cache.filter((c) => c.hasSplat).length;
 
   // Mirror the saved node into the manual form (initial load, QR scan, keepspace://pair deep link).
+  // `pairedAt` also fires when a deep link re-pairs the very same URL + token, so an error left
+  // over from an earlier failed manual test never sticks next to a fresh, working connection.
   useEffect(() => {
     if (node.creds) {
       setUrl(node.creds.baseUrl);
       setToken(node.creds.token);
       setFormError(null);
     }
-  }, [node.creds?.baseUrl, node.creds?.token]);
+  }, [node.creds?.baseUrl, node.creds?.token, node.pairedAt]);
 
   useEffect(() => {
     if (online) setFormError(null);
@@ -432,7 +441,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
       <ScrollView
-        contentContainerStyle={[styles.content, { paddingBottom: clearance }]}
+        contentContainerStyle={[styles.content, { paddingBottom: clearance + spacing.xxl }]}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
@@ -528,7 +537,10 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               <Text style={styles.label}>节点地址</Text>
               <TextInput
                 value={url}
-                onChangeText={setUrl}
+                onChangeText={(v) => {
+                  setUrl(v);
+                  if (formError) setFormError(null);
+                }}
                 placeholder="http://192.168.1.42:8787"
                 placeholderTextColor={colors.stoneLight}
                 autoCapitalize="none"
@@ -540,7 +552,10 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               <View style={styles.tokenRow}>
                 <TextInput
                   value={token}
-                  onChangeText={setToken}
+                  onChangeText={(v) => {
+                    setToken(v);
+                    if (formError) setFormError(null);
+                  }}
                   placeholder="ks_xxxxxxxx"
                   placeholderTextColor={colors.stoneLight}
                   autoCapitalize="none"
@@ -604,7 +619,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               <KV k="重建引擎" v={`${pairing.engine}${pairing.available_engines.length ? `  (${pairing.available_engines.join(' / ')})` : ''}`} />
               <KV k="GPU" v={pairing.gpu_info || '—'} />
               <KV k="版本" v={pairing.version} />
-              <KV k="Vault" v={pairing.vault_path} />
+              <KV k="Vault" v={pairing.vault_path} path />
               {!online ? <Text style={styles.stale}>节点离线 · 以上为最近一次读数</Text> : null}
             </>
           ) : (
@@ -828,7 +843,7 @@ const styles = StyleSheet.create({
   divider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.border },
   kv: { flexDirection: 'row', gap: spacing.md },
   kvKey: { width: 64, fontSize: 12, color: colors.stone },
-  kvVal: { ...mono, flex: 1, fontSize: 12, color: colors.ink },
+  kvVal: { ...mono, flex: 1, minWidth: 0, fontSize: 12, color: colors.ink },
   stale: { ...type.caption },
   empty: { ...type.caption, fontSize: 13 },
   prefRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },

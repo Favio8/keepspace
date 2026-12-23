@@ -4,6 +4,8 @@
  * keepspace-bridge/v1 (READY -> LOAD_SPACE, TOGGLE_AUDIO, SET_MODE, CAMERA_SAVE_DEFAULT;
  * PIN_PLACED, PIN_SELECTED, CAMERA_SAVE_DEFAULT, ERROR). Ambient audio plays natively via
  * expo-av with a 300 ms gain ramp. Everything reads from the phone Vault, so it works offline.
+ * The HUD also shows the scene's PSNR / engine pills and a host-only "空间微动展示" (sway) toggle
+ * that calls `window.__ksSetSway` when the viewer bundle has it (no-op otherwise).
  */
 import { Ionicons } from '@expo/vector-icons';
 import { Audio } from 'expo-av';
@@ -11,7 +13,17 @@ import { BlurView } from 'expo-blur';
 import * as FileSystem from 'expo-file-system';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, AppState, BackHandler, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Animated,
+  AppState,
+  BackHandler,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
@@ -32,6 +44,7 @@ import {
   parseViewerMessage,
   streamProbeScript,
   streamStepScript,
+  swayScript,
   type HostControl,
 } from '../viewer/bridge';
 import { ensureOfflineViewer } from '../viewer/offlineViewerHtml';
@@ -159,6 +172,12 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const [crashed, setCrashed] = useState(false);
   const [load, setLoad] = useState<LoadState>({ phase: 'boot', pct: null });
   const [veilMounted, setVeilMounted] = useState(true);
+  /** Volumetric sway showcase (viewer-side gentle camera drift); off on tap, Pin mode and remount. */
+  const [sway, setSway] = useState(false);
+  const swayRef = useRef(false);
+  const swayUnsupportedShown = useRef(false);
+  const swayHintShown = useRef(false);
+  const { width: winW } = useWindowDimensions();
   const veil = useRef(new Animated.Value(1)).current;
   /** Remote http splat URL once the user chose "在线加载" for a splat above the offline cap. */
   const splatUrlOverride = useRef<string | null>(null);
@@ -269,6 +288,14 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     webRef.current?.postMessage(raw);
   }, []);
 
+  /** Host-only sway toggle (not a bridge message): a no-op on viewers without `__ksSetSway`. */
+  const applySway = useCallback((next: boolean) => {
+    if (swayRef.current === next) return;
+    swayRef.current = next;
+    setSway(next);
+    webRef.current?.injectJavaScript(swayScript(next));
+  }, []);
+
   const splatUrlFor = useCallback((m: Manifest): string => splatUrlOverride.current ?? spaceFileUri(m.id, m.assets.splat), []);
 
   const sendLoad = useCallback(
@@ -295,12 +322,13 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       if (next === 'clean' && modeRef.current !== 'clean') {
         showToast('轻点屏幕退出纯净模式', { durationMs: 1800 });
       }
+      if (next === 'pin') applySway(false);
       setMode(next);
       post(hostMessage('SET_MODE', { mode: next, resetCamera }));
       if (next === 'clean') setHudVisible(false);
       else setHudVisible(true);
     },
-    [post],
+    [applySway, post],
   );
 
   // ---- native ambient audio --------------------------------------------------------------
@@ -409,6 +437,22 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const onControl = useCallback(
     (c: HostControl) => {
       if (c.ks_host === 'tap') return;
+      if (c.ks_host === 'sway') {
+        if (c.ok && c.on && !swayHintShown.current) {
+          swayHintShown.current = true;
+          showToast('空间微动展示', { detail: '轻点画面即可接管视角', durationMs: 1600 });
+        }
+        if (!c.ok && c.on) {
+          // Older viewer bundle without the hook: revert quietly, explain once per screen.
+          swayRef.current = false;
+          setSway(false);
+          if (!swayUnsupportedShown.current) {
+            swayUnsupportedShown.current = true;
+            showToast('当前 3D 查看器暂不支持空间微动', { detail: '更新应用后即可使用', durationMs: 2200 });
+          }
+        }
+        return;
+      }
       if (c.ks_host === 'load') {
         if (c.phase === 'end') {
           // A failed XHR is followed by ERR_LOAD_FAILED -> chunked stream fallback; keep the veil.
@@ -545,6 +589,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     loadFallbackTimer.current = null;
     rejectWaiters('remount');
     clearLoadTimers();
+    swayRef.current = false;
+    setSway(false);
     setLoad({ phase: 'boot', pct: null });
     setViewerReady(false);
     setWebKey((k) => k + 1);
@@ -652,6 +698,9 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   );
 
   const onHostTap = useCallback(() => {
+    // Any tap on the canvas hands the camera back to the user.
+    const stoppedSway = swayRef.current;
+    applySway(false);
     // A pin sheet is open: a tap on the 3D backdrop closes it right away (no 260 ms debounce),
     // unless the same tap selected / placed a pin (that viewer event arrives first).
     if (sheetRef.current) {
@@ -661,6 +710,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       setSheet(null);
       return;
     }
+    // The tap that stopped the sway showcase should not also hide the HUD.
+    if (stoppedSway) return;
     // Second tap inside the window = double tap (viewer flies to the point): leave the HUD alone.
     if (tapTimer.current) {
       clearTimeout(tapTimer.current);
@@ -682,7 +733,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       }
       setHudVisible((v) => !v);
     }, TAP_DEBOUNCE_MS);
-  }, [setViewerMode]);
+  }, [applySway, setViewerMode]);
 
   const onMessage = useCallback(
     (e: WebViewMessageEvent) => {
@@ -745,6 +796,12 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   }
 
   const placeTag = manifest?.location?.name ?? null;
+  const recon = manifest?.reconstruction ?? null;
+  const psnrTag = recon && typeof recon.psnr === 'number' && Number.isFinite(recon.psnr) && recon.psnr > 0 ? `${recon.psnr.toFixed(1)} dB` : null;
+  const engineTag = recon?.engine ? String(recon.engine) : null;
+  /** 360–412 dp phones: the quality pills win over the place name (the gallery card still shows it). */
+  const narrow = winW < 420;
+  const showPlace = !!placeTag && !(narrow && (psnrTag || engineTag));
   const CAPSULE: Array<{ key: 'orbit' | 'pin' | 'list' | 'clean'; label: string; icon: keyof typeof Ionicons.glyphMap }> = [
     { key: 'orbit', label: '漫游', icon: 'planet-outline' },
     { key: 'pin', label: '钉记忆', icon: 'location-outline' },
@@ -856,22 +913,44 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         <View style={[styles.topRow, { paddingTop: insets.top + spacing.sm }]}>
           <View style={styles.titleGroup}>
             <GlassButton icon="chevron-back" label="返回" onPress={onClose} />
-            <View style={styles.titlePill}>
+            <View style={[styles.titlePill, !narrow && styles.titlePillWide]}>
               <BlurView intensity={30} tint="dark" style={StyleSheet.absoluteFill} />
               <Text style={styles.title} numberOfLines={1}>
                 {manifest?.title ?? ''}
               </Text>
               <View style={styles.subRow}>
                 <Text style={styles.date}>{manifest ? formatDate(manifest.captured_at) : ''}</Text>
-                {placeTag ? (
+                {showPlace ? (
                   <Text style={styles.place} numberOfLines={1}>
                     · {placeTag}
                   </Text>
+                ) : null}
+                {psnrTag ? (
+                  <View style={styles.psnrPill} accessibilityLabel={`重建画质 PSNR ${psnrTag}`}>
+                    <Text style={styles.psnrText}>{psnrTag}</Text>
+                  </View>
+                ) : null}
+                {engineTag ? (
+                  <View style={styles.enginePill} accessibilityLabel={`重建引擎 ${engineTag}`}>
+                    <Text style={styles.engineText}>{engineTag}</Text>
+                  </View>
                 ) : null}
               </View>
             </View>
           </View>
           <View style={styles.rightCol}>
+            {viewerReady && !loading ? (
+              <GlassButton
+                icon="sparkles-outline"
+                label={sway ? '关闭空间微动展示' : '空间微动展示'}
+                active={sway}
+                onPress={() => {
+                  const next = !swayRef.current;
+                  if (next && mode === 'pin') setViewerMode('orbit');
+                  applySway(next);
+                }}
+              />
+            ) : null}
             {hasAudio ? (
               <GlassButton
                 icon={muted ? 'volume-mute-outline' : 'volume-high-outline'}
@@ -1017,9 +1096,32 @@ const styles = StyleSheet.create({
     borderColor: colors.hairlineDark,
   },
   title: { color: colors.onDark, fontSize: 15, fontWeight: '700' },
-  subRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 1 },
-  date: { ...mono, fontSize: 11, color: colors.onDarkMuted },
+  subRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 1, minWidth: 0 },
+  date: { ...mono, fontSize: 11, color: colors.onDarkMuted, flexShrink: 0 },
   place: { fontSize: 11, color: colors.onDarkMuted, flexShrink: 1 },
+  titlePillWide: { maxWidth: 560 },
+  psnrPill: {
+    flexShrink: 0,
+    marginLeft: 2,
+    paddingHorizontal: 6,
+    height: 16,
+    borderRadius: radius.pill,
+    justifyContent: 'center',
+    backgroundColor: colors.onlineSoft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.onlineBand,
+  },
+  psnrText: { ...mono, fontSize: 10, lineHeight: 13, fontWeight: '700', color: colors.online },
+  enginePill: {
+    flexShrink: 0,
+    paddingHorizontal: 6,
+    height: 16,
+    borderRadius: radius.pill,
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.hairlineDark,
+  },
+  engineText: { ...mono, fontSize: 10, lineHeight: 13, color: colors.onDarkMuted },
   rightCol: { gap: spacing.sm },
   glassBtn: {
     width: TOUCH_MIN,

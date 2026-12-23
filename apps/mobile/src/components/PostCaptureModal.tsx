@@ -1,6 +1,8 @@
 /**
  * Post-capture sheet: title (default "YYYY-MM-DD · 地点"), optional GPS place, ambient-audio
- * toggle, reconstruction preset, then "加入上传队列" -> uploadQueue.enqueueCapture.
+ * toggle, reconstruction engine (first-class gsplat / brush switch when the node offers both,
+ * defaulting to the node's active engine) and preset with engine-aware hints, then
+ * "加入上传队列" -> uploadQueue.enqueueCapture.
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system';
@@ -45,22 +47,37 @@ export interface PostCaptureModalProps {
   onDiscard: () => void;
 }
 
-const PRESETS: Array<{ key: CapturePreset; label: string; hint: string }> = [
-  { key: 'fast', label: '快速', hint: '45 帧 · ~2 分钟预览' },
-  { key: 'balanced', label: '均衡', hint: '80 帧 · 光影推荐' },
-  { key: 'high', label: '高清', hint: '130 帧 · 极致细腻' },
+const PRESETS: Array<{ key: CapturePreset; label: string }> = [
+  { key: 'fast', label: '快速' },
+  { key: 'balanced', label: '均衡' },
+  { key: 'high', label: '高清' },
 ];
 
-const ENGINE_HINT: Record<EngineName, string> = {
-  brush: '本地核显 3DGS 重建',
-  mock: '快速演示模型',
-  gsplat: '云端 GPU 极速 (MCMC+SH3)',
+/** Preset hints follow the engine that will actually run the job (frames · time · SH degree). */
+const PRESET_HINTS: Record<'gsplat' | 'brush' | 'default', Record<CapturePreset, string>> = {
+  gsplat: { fast: '60 帧 · ~4 分钟 · SH2', balanced: '100 帧 · ~9 分钟 · SH3 推荐', high: '150 帧 · 极致 2K · SH3' },
+  brush: { fast: '45 帧 · ~3 分钟预览', balanced: '80 帧 · 本地均衡 · SH1', high: '120 帧 · 本地高清 · SH3' },
+  default: { fast: '45 帧 · ~2 分钟预览', balanced: '80 帧 · 光影推荐', high: '130 帧 · 极致细腻' },
 };
+
+const ENGINE_META: Record<EngineName, { label: string; hint: string; icon: keyof typeof Ionicons.glyphMap }> = {
+  gsplat: { label: '云端 GPU', hint: 'gsplat · MCMC+SH3 极速', icon: 'cloud-outline' },
+  brush: { label: '本地核显', hint: 'brush · 电脑本机重建', icon: 'hardware-chip-outline' },
+  mock: { label: '演示', hint: 'mock · 不做真实重建', icon: 'flask-outline' },
+};
+
+/** Real engines first, the demo engine always last. */
+const ENGINE_ORDER: EngineName[] = ['gsplat', 'brush', 'mock'];
 
 const EMPTY: string[] = [];
 
-function isEngineName(v: string): v is EngineName {
+function isEngineName(v: string | null | undefined): v is EngineName {
   return v === 'brush' || v === 'mock' || v === 'gsplat';
+}
+
+function presetHint(engine: EngineName | null, preset: CapturePreset): string {
+  const table = engine === 'gsplat' || engine === 'brush' ? PRESET_HINTS[engine] : PRESET_HINTS.default;
+  return table[preset];
 }
 
 function placeName(addr: Location.LocationGeocodedAddress | undefined): string | null {
@@ -100,9 +117,23 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   const [engine, setEngine] = useState<EngineName | null>(null);
   const { availableEngines, nodeDefault } = useStore(nodeStore, (s) => ({
     availableEngines: s.pairing?.available_engines ?? EMPTY,
-    nodeDefault: s.pairing?.engine ?? s.health?.engine ?? null,
+    nodeDefault: s.health?.engine ?? s.pairing?.engine ?? null,
   }));
-  const engines = availableEngines.filter(isEngineName);
+  const engines = ENGINE_ORDER.filter((e) => availableEngines.includes(e));
+  const realEngines = engines.filter((e) => e !== 'mock');
+  /** Two real engines (e.g. gsplat + brush): first-class switcher. One real + mock: tucked away. */
+  const showEngineSwitch = realEngines.length > 1;
+  const showAdvanced = !showEngineSwitch && engines.length > 1;
+  const defaultEngine: EngineName | null =
+    isEngineName(nodeDefault) && engines.includes(nodeDefault)
+      ? nodeDefault
+      : showEngineSwitch
+        ? realEngines[0]
+        : isEngineName(nodeDefault)
+          ? nodeDefault
+          : null;
+  /** Engine the job will actually run on (drives preset hints). */
+  const effectiveEngine: EngineName | null = engine ?? defaultEngine;
   const [placeText, setPlaceText] = useState('');
   const placeTouchedRef = useRef(false);
   const placeInputRef = useRef<TextInput>(null);
@@ -212,7 +243,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
         location: finalLocation,
         extractAudio: extractAudio && !capture.muted,
         preset,
-        engine: engines.length > 1 ? engine : null,
+        engine: showEngineSwitch ? effectiveEngine : showAdvanced ? engine : null,
         durationSec: capture.durationSec,
       });
       await FileSystem.deleteAsync(capture.uri, { idempotent: true }).catch(() => undefined);
@@ -354,8 +385,47 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               />
             </View>
 
+            {showEngineSwitch ? (
+              <>
+                <View style={styles.labelRow}>
+                  <Text style={[styles.label, styles.labelInline]}>重建引擎</Text>
+                  {isEngineName(nodeDefault) ? (
+                    <Text style={styles.labelMeta} numberOfLines={1}>
+                      节点默认 · {nodeDefault}
+                    </Text>
+                  ) : null}
+                </View>
+                <View style={styles.segment} accessibilityRole="radiogroup">
+                  {engines.map((key) => {
+                    const on = key === effectiveEngine;
+                    const meta = ENGINE_META[key];
+                    return (
+                      <Pressable
+                        key={key}
+                        onPress={() => setEngine(key)}
+                        style={[styles.segItem, styles.engineItem, on && styles.segItemOn, key === 'mock' && styles.segItemDemo]}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected: on }}
+                        accessibilityLabel={`${meta.label}，${meta.hint}`}
+                      >
+                        <View style={styles.engineHead}>
+                          <Ionicons name={meta.icon} size={14} color={on ? colors.amber : colors.stone} />
+                          <Text style={[styles.segLabel, on && styles.segLabelOn]} numberOfLines={1}>
+                            {meta.label}
+                          </Text>
+                        </View>
+                        <Text style={[styles.segHint, on && styles.segHintOn]} numberOfLines={2}>
+                          {meta.hint}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            ) : null}
+
             <Text style={styles.label}>重建预设</Text>
-            <View style={styles.segment}>
+            <View style={styles.segment} accessibilityRole="radiogroup">
               {PRESETS.map((p) => {
                 const on = p.key === preset;
                 return (
@@ -367,13 +437,15 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
                     accessibilityState={{ selected: on }}
                   >
                     <Text style={[styles.segLabel, on && styles.segLabelOn]}>{p.label}</Text>
-                    <Text style={[styles.segHint, on && styles.segHintOn]}>{p.hint}</Text>
+                    <Text style={[styles.segHint, on && styles.segHintOn]} numberOfLines={2}>
+                      {presetHint(effectiveEngine, p.key)}
+                    </Text>
                   </Pressable>
                 );
               })}
             </View>
 
-            {engines.length > 1 ? (
+            {showAdvanced ? (
               <>
                 <Pressable
                   onPress={() => setAdvancedOpen((v) => !v)}
@@ -405,7 +477,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
                               {key ?? '跟随节点默认'}
                             </Text>
                             <Text style={[styles.segHint, on && styles.segHintOn]} numberOfLines={1}>
-                              {key ? ENGINE_HINT[key] : nodeDefault ? `当前 ${nodeDefault}` : '由节点决定'}
+                              {key ? ENGINE_META[key].hint : nodeDefault ? `当前 ${nodeDefault}` : '由节点决定'}
                             </Text>
                           </Pressable>
                         );
@@ -529,12 +601,26 @@ const styles = StyleSheet.create({
     backgroundColor: colors.inkSoft,
     gap: 4,
   },
-  segItem: { flex: 1, alignItems: 'center', paddingVertical: spacing.sm, borderRadius: radius.sm + 2 },
+  segItem: { flex: 1, alignItems: 'center', paddingVertical: spacing.sm, paddingHorizontal: 4, borderRadius: radius.sm + 2 },
   segItemOn: { backgroundColor: colors.card },
-  segLabel: { fontSize: 14, fontWeight: '600', color: colors.stone },
+  /** The demo engine stays visibly secondary next to the real ones. */
+  segItemDemo: { flex: 0.8 },
+  engineItem: { minHeight: 56, justifyContent: 'center' },
+  engineHead: { flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' },
+  segLabel: { fontSize: 14, fontWeight: '600', color: colors.stone, flexShrink: 1 },
   segLabelOn: { color: colors.ink },
-  segHint: { fontSize: 10, color: colors.stoneLight, marginTop: 2 },
+  segHint: { fontSize: 10, lineHeight: 14, color: colors.stoneLight, marginTop: 2, textAlign: 'center' },
   segHintOn: { color: colors.amber },
+  labelRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    marginTop: spacing.xl,
+    marginBottom: spacing.sm,
+  },
+  labelInline: { marginTop: 0, marginBottom: 0 },
+  labelMeta: { ...mono, fontSize: 11, color: colors.stone, flexShrink: 1 },
   error: { color: colors.error, fontSize: 13, marginTop: spacing.md },
   footer: {
     flexDirection: 'row',

@@ -7,6 +7,10 @@
  * pending resolution restore) and sleeps otherwise or while the page is hidden. The drawing
  * buffer stays at ≤ 2× DPR while frames keep up and steps down (1.75 → 1.5 → 1.25×) only when
  * the smoothed frame time stays above 22 ms; full resolution returns once the camera settles.
+ * Splats accumulate in an RGBA16F target when the GPU can render to half floats (unclamped HDR
+ * premultiplied blending like gsplat / Brush) and are composited by one blit; otherwise they draw
+ * straight into the 8-bit canvas. A fresh space opens with a 950 ms micro-dolly; `setSway()`
+ * runs a gentle showcase parallax. Both yield instantly to any pointer / wheel input.
  * 查看器内核：桌面控制台与嵌入式 WebView 共用同一套渲染/拾取/图钉/音频逻辑。
  */
 import * as THREE from "three";
@@ -16,6 +20,7 @@ import { CameraRig, poseIsUsable } from "./cameraRig";
 import { TapDetector } from "./interaction";
 import { buildPickIndex, pickSplat } from "./picking";
 import { PinOverlay } from "./pinOverlay";
+import { HdrCompositor } from "./render/hdrCompositor";
 import { SplatMesh } from "./render/splatMesh";
 import { isAbortError, loadSplatSource, type SplatSource } from "./splat/loadSplat";
 
@@ -37,6 +42,8 @@ export interface ViewerEvents {
   onError?(code: ViewerErrorCode, message: string, recoverable: boolean): void;
   onModeChange?(mode: ViewerMode): void;
   onAudioChange?(available: boolean, playing: boolean): void;
+  /** Volumetric sway switched on / off (API call, pin mode or user input). */
+  onSwayChange?(on: boolean): void;
 }
 
 /**
@@ -69,11 +76,21 @@ const DRS_MAX_SAMPLE_MS = 250;
 /** Full resolution is restored this long after the camera stops. */
 const DRS_SETTLE_MS = 150;
 const MAX_PIXEL_RATIO = 2;
+/** Exposure range of the HDR composite (1 = exact pass-through). */
+export const EXPOSURE_MIN = 0.5;
+export const EXPOSURE_MAX = 2;
+
+const poseDistance = (p: CameraPose): number =>
+  Math.hypot(p.position[0] - p.target[0], p.position[1] - p.target[1], p.position[2] - p.target[2]);
 
 export class ViewerEngine {
   readonly webgl2: boolean;
   readonly audio = new AudioController();
   private renderer: THREE.WebGLRenderer | null = null;
+  /** RGBA16F accumulation + blit (falls back to direct 8-bit rendering internally). */
+  private hdr: HdrCompositor | null = null;
+  private _exposure = 1;
+  private _pinsHidden = false;
   private readonly scene = new THREE.Scene();
   private readonly rig: CameraRig;
   private readonly pins: PinOverlay;
@@ -102,6 +119,7 @@ export class ViewerEngine {
   private slowFrames = 0;
   private fastFrames = 0;
   private readonly onVisibility = (): void => {
+    this.rig.pauseClock(); // no sway jump for the time spent hidden
     if (!document.hidden) this.invalidate();
   };
   private lastMove = 0;
@@ -135,6 +153,11 @@ export class ViewerEngine {
     const surface = renderer?.domElement ?? container;
     this.rig = new CameraRig(surface);
     this.rig.onChange = () => this.markMoved();
+    this.rig.onSwayChange = (on) => {
+      this.invalidate();
+      this.events.onSwayChange?.(on);
+    };
+    if (renderer) this.hdr = new HdrCompositor(renderer, VIEWPORT_BG);
     this.pins = new PinOverlay(container, (pin) => {
       this.pins.setSelected(pin.id);
       this.invalidate();
@@ -197,6 +220,8 @@ export class ViewerEngine {
     this.contextLost = false;
     if (!this.renderer) return;
     this.renderer.setClearColor(VIEWPORT_BG, 1);
+    this.hdr?.restore();
+    this.applyExposure();
     this.mesh?.reupload();
     this.applySize();
     this.occlusionDone = false;
@@ -231,7 +256,11 @@ export class ViewerEngine {
       this.audioKey = audioKey;
       void this.loadAudio(p, audioKey);
     }
-    if (same) return; // CONTRACTS §3.3.2 — in-place pin/camera update, geometry untouched
+    if (same) {
+      // CONTRACTS §3.3.2 — in-place pin/camera update, geometry untouched.
+      if (poseIsUsable(p.initialCamera, this.mesh!.data.bounds)) this.extendReference(p.initialCamera);
+      return;
+    }
     const hotSwap = opts.keepView === true && this.mesh !== null && this.current?.spaceId === p.spaceId;
 
     const token = ++this.loadToken;
@@ -266,14 +295,18 @@ export class ViewerEngine {
       mesh.opacity = hotSwap ? 1 : 0;
       this.mesh = mesh;
       this.scene.add(mesh);
-      // Bounds first, then the pose: OrbitControls clamps distance on every update().
+      const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
+        ? this.initialCamera
+        : CameraRig.poseForBounds(data.bounds);
+      // Reference distance and bounds first, then the pose: OrbitControls clamps the distance
+      // on every update().
+      if (!hotSwap) this.rig.setReferenceDistance(poseDistance(pose));
       this.rig.setSceneBounds(data.bounds);
       this.pins.sceneRadius = data.bounds.radius;
       if (!hotSwap) {
-        const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
-          ? this.initialCamera
-          : CameraRig.poseForBounds(data.bounds);
         this.rig.setPose(pose);
+        // Fresh space only (a keepView hot swap keeps the camera exactly where the user left it).
+        this.rig.playIntro();
         this.fade = { start: performance.now(), ms: 450 };
       }
       this.markMoved();
@@ -346,14 +379,25 @@ export class ViewerEngine {
 
   setInitialCamera(pose: CameraPose): void {
     this.initialCamera = pose;
+    if (this.mesh) this.extendReference(pose);
+  }
+
+  /** Keeps a (new) default view inside the orbit confinement of the current space. */
+  private extendReference(pose: CameraPose): void {
+    this.rig.setReferenceDistance(Math.max(this.rig.referenceDistance, poseDistance(pose)));
   }
 
   setMode(mode: ViewerMode, resetCamera = false): void {
     this._mode = mode;
     this.container.dataset.mode = mode;
-    this.pins.setVisible(mode !== "clean");
+    this.syncPinVisibility();
     if (mode !== "pin") this.pins.setDraft(null);
-    else this.schedulePickIndex();
+    else {
+      // Placing a pin needs a still camera: stop sway and land the opening dolly.
+      this.rig.setSway(false);
+      if (this.rig.introActive) this.rig.completeFlight();
+      this.schedulePickIndex();
+    }
     if (resetCamera) this.resetCamera();
     this.invalidate();
     this.events.onModeChange?.(mode);
@@ -366,8 +410,80 @@ export class ViewerEngine {
     this.invalidate();
   }
 
+  /** Current camera. A running opening dolly is landed first (the pose it settles on is the real one). */
   getCameraPose(): CameraPose {
+    if (this.rig.introActive) this.rig.completeFlight();
     return this.rig.getPose();
+  }
+
+  /** Current camera without side effects (a running intro keeps running). For QA. */
+  peekCameraPose(): CameraPose {
+    return this.rig.getPose();
+  }
+
+  /**
+   * Volumetric sway (gentle figure-8 showcase parallax around the current target). Ignored in
+   * pin mode; switched off by any drag / pinch / wheel and by entering pin mode.
+   */
+  setSway(on: boolean): void {
+    if (on && this._mode === "pin") return;
+    this.rig.setSway(on);
+    this.invalidate();
+  }
+
+  get isSwaying(): boolean {
+    return this.rig.swaying;
+  }
+
+  /** True while the opening micro-dolly is running. For QA. */
+  get introActive(): boolean {
+    return this.rig.introActive;
+  }
+
+  /** True when splats accumulate in an RGBA16F target (false = direct 8-bit fallback). */
+  get hdrActive(): boolean {
+    return this.hdr?.active === true;
+  }
+
+  /** Exposure of the final composite, clamped to [EXPOSURE_MIN, EXPOSURE_MAX]; 1 = pass-through. */
+  setExposure(value: number): void {
+    const v = Number.isFinite(value) ? THREE.MathUtils.clamp(value, EXPOSURE_MIN, EXPOSURE_MAX) : 1;
+    if (v === this._exposure) return;
+    this._exposure = v;
+    this.applyExposure();
+    this.invalidate();
+  }
+
+  get exposure(): number {
+    return this._exposure;
+  }
+
+  /** HDR path: shader uniform. 8-bit fallback: CSS brightness on the canvas (same knob, no extra pass). */
+  private applyExposure(): void {
+    if (!this.renderer) return;
+    const v = this._exposure;
+    if (this.hdr?.active) {
+      this.hdr.exposure = v;
+      this.renderer.domElement.style.filter = "";
+    } else {
+      this.renderer.domElement.style.filter = v === 1 ? "" : `brightness(${v})`;
+    }
+  }
+
+  /** Hides pin markers without entering clean mode (photo viewing). */
+  setPinsHidden(hidden: boolean): void {
+    this._pinsHidden = hidden;
+    this.syncPinVisibility();
+    this.invalidate();
+  }
+
+  /** Clean mode hides pins; `pinsHidden` too, except while placing a new pin (it needs context). */
+  private syncPinVisibility(): void {
+    this.pins.setVisible(this._mode === "pin" || (this._mode !== "clean" && !this._pinsHidden));
+  }
+
+  get pinsHidden(): boolean {
+    return this._pinsHidden;
   }
 
   /**
@@ -544,6 +660,7 @@ export class ViewerEngine {
     this.raf = 0;
     if (this.disposed || document.hidden) {
       this.lastFrameAt = 0;
+      this.rig.pauseClock();
       return; // visibilitychange wakes us up again
     }
     if (this.rig.update(now)) this.markMoved();
@@ -560,7 +677,8 @@ export class ViewerEngine {
       this.sampleFrame(now);
       // Sort before render so a main-thread sort lands in this very frame.
       this.mesh?.prepare(this.rig.camera);
-      this.renderer.render(this.scene, this.rig.camera);
+      if (this.hdr) this.hdr.render(this.scene, this.rig.camera);
+      else this.renderer.render(this.scene, this.rig.camera);
       this.pins.update(this.rig.camera, this.width, this.height);
     } else {
       this.lastFrameAt = 0; // idle frame: the next rendered frame starts a fresh interval
@@ -635,6 +753,8 @@ export class ViewerEngine {
     this.pins.dispose();
     this.rig.dispose();
     this.audio.dispose();
+    this.hdr?.dispose();
+    this.hdr = null;
     this.renderer?.dispose();
     this.renderer?.domElement.remove();
   }

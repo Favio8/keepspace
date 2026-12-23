@@ -11,7 +11,7 @@ import type { EngineName, ReconstructRequest, SpaceDetail } from "../../api/type
 import { formatCount } from "../format";
 import { toast } from "../toast";
 import { useViewerEngine } from "../useViewerEngine";
-import { HudButton, HudInfo, Toolbar, Waveform, type SpaceEdit, type ToolItem } from "./Hud";
+import { ExposureControl, HudButton, HudInfo, Toolbar, Waveform, type SpaceEdit, type ToolItem } from "./Hud";
 import { Icon } from "./Icon";
 import { Lightbox, PinCard, PinEditor } from "./PinSheet";
 import { PinList } from "./PinList";
@@ -63,6 +63,10 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const [fullscreen, setFullscreen] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [lightbox, setLightbox] = useState<{ pinId: string; index: number } | null>(null);
+  /** Display exposure of the HDR composite (session-wide, default 1.00×). */
+  const [exposure, setExposure] = useState(1);
+  /** P: pin markers hidden for clean photo viewing (without entering clean mode). */
+  const [pinsHidden, setPinsHidden] = useState(false);
   /** The open PinEditor has unsaved changes. */
   const dirtyRef = useRef(false);
   const space = p.space;
@@ -171,6 +175,30 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     else void root.current?.requestFullscreen?.().catch(() => toast("浏览器拒绝了全屏请求", "warn"));
   };
 
+  useEffect(() => {
+    engine.current?.setExposure(exposure);
+  }, [engine, exposure]);
+  useEffect(() => {
+    engine.current?.setPinsHidden(pinsHidden);
+  }, [engine, pinsHidden]);
+
+  const toggleSway = (): void => {
+    const e = engine.current;
+    if (!e) return;
+    if (e.isSwaying) {
+      e.setSway(false);
+      return;
+    }
+    if (mode === "pin") setMode("orbit"); // sway needs a free camera
+    e.setSway(true);
+  };
+
+  const togglePins = (): void => {
+    const next = !pinsHidden;
+    setPinsHidden(next);
+    if (pins.length > 0) toast(next ? "已隐藏记忆锚点 · 按 P 恢复" : "已显示记忆锚点", "info", 1600);
+  };
+
   const toggleAudio = (): void => {
     if (state.audioAvailable) void engine.current?.toggleAudio();
     else toast("这个空间没有环境音", "info", 1800);
@@ -202,6 +230,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
       case "4": setMode(mode === "clean" ? "orbit" : "clean"); return;
       case "5": setPanel((x) => (x === "reconstruct" ? null : "reconstruct")); return;
       case "m": toggleAudio(); return;
+      case "o": toggleSway(); return;
+      case "p": togglePins(); return;
       case "r": engine.current?.resetCamera(); return;
       case "f": toggleFullscreen(); return;
     }
@@ -324,6 +354,13 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
                 <Waveform playing={state.audioPlaying} />
               </HudButton>
             )}
+            <HudButton
+              icon="sway"
+              label={state.swaying ? "停止空间微动 (O)" : "空间微动 · 漫游展示 (O)"}
+              active={state.swaying}
+              onClick={toggleSway}
+            />
+            <ExposureControl value={exposure} onChange={setExposure} />
             <HudButton icon="reset" label="复位视角 (R)" onClick={() => engine.current?.resetCamera()} />
             <HudButton icon="camera" label="设为默认封面视角" onClick={() => void saveView()} disabled={!p.canWrite && !p.demo} />
             <HudButton icon={fullscreen ? "exitFullscreen" : "fullscreen"} label={fullscreen ? "退出全屏 (F)" : "全屏 (F)"} onClick={toggleFullscreen} />

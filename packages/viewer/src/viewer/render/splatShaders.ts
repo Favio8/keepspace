@@ -226,7 +226,8 @@ void main() {
   // Base color: unclamped SH DC decode (range [-0.44, 1.44]) or direct display color.
   vec3 rgb = uColorDomain > 0.5 ? 0.5 + SH_C0 * (color.rgb - 0.5) / 0.15 : color.rgb;
   if (uShDegree > 0) rgb += evalSh(idx, normalize(center - uCameraPos));
-  // Lower clamp only, exactly like Brush / gsplat: the upper end saturates in the blend.
+  // Lower clamp only, exactly like Brush / gsplat: the upper end saturates once, in the final
+  // RGBA16F composite (8-bit fallback: in the blend).
   rgb = max(rgb, 0.0);
 
   vColor = vec4(rgb, alpha);
