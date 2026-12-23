@@ -159,8 +159,13 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     if (node.creds) {
       setUrl(node.creds.baseUrl);
       setToken(node.creds.token);
+      setFormError(null);
     }
   }, [node.creds?.baseUrl, node.creds?.token]);
+
+  useEffect(() => {
+    if (online) setFormError(null);
+  }, [online]);
 
   useEffect(() => {
     if (scanRequest > 0) setScanning(true);
