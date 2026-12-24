@@ -40,8 +40,12 @@ export interface UploadTask {
   uploadId: string | null;
   totalChunks: number;
   receivedChunks: number[];
-  /** Bytes hashed so far while status === 'hashing'. */
+  /** Bytes hashed so far while status === 'hashing' or checkpointed during streaming upload. */
   hashedBytes: number;
+  /** Serialized intermediate SHA-256 state at a 64B-aligned chunk boundary (null if none). */
+  sha256State: string | null;
+  /** Number of contiguous prefix chunks [0..sha256Chunks-1] folded into `sha256State`. */
+  sha256Chunks: number;
   status: UploadTaskStatus;
   jobId: string | null;
   spaceId: string | null;
@@ -56,6 +60,7 @@ export interface PendingSyncRow {
   spaceId: string;
   kind: PendingSyncKind;
   updatedAt: string;
+  rev: number;
 }
 
 export interface PendingAttachmentRow {

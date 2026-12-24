@@ -51,6 +51,7 @@ import {
 import { uploadStore } from '../services/uploadQueue';
 import { useStore } from '../state/store';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
+import { ACTIVE_JOB_STATES } from '../types/contracts';
 import type { GalleryItem } from '../types/local';
 
 export interface SpacesScreenProps {
@@ -136,6 +137,8 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   const [refreshing, setRefreshing] = useState(false);
   const [dl, setDl] = useState<{ id: string; progress: number | null } | null>(null);
   const [headerH, setHeaderH] = useState(0);
+  const [scrolling, setScrolling] = useState(false);
+  const scrollEndTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchAnim = useRef(new Animated.Value(0)).current;
   const inputRef = useRef<TextInput>(null);
   /** Synchronous guard for the on-demand download (state is too slow for double taps). */
@@ -143,11 +146,34 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   const onOpenSpaceRef = useRef(onOpenSpace);
   onOpenSpaceRef.current = onOpenSpace;
 
-  const tilt = useGyroTilt(gyro && active);
+  useEffect(() => {
+    return () => {
+      if (scrollEndTimer.current) clearTimeout(scrollEndTimer.current);
+    };
+  }, []);
+
+  const onScrollStart = useCallback(() => {
+    if (scrollEndTimer.current) {
+      clearTimeout(scrollEndTimer.current);
+      scrollEndTimer.current = null;
+    }
+    setScrolling(true);
+  }, []);
+
+  const onScrollFinish = useCallback(() => {
+    if (scrollEndTimer.current) clearTimeout(scrollEndTimer.current);
+    scrollEndTimer.current = setTimeout(() => {
+      scrollEndTimer.current = null;
+      setScrolling(false);
+    }, 120);
+  }, []);
+
+  const tilt = useGyroTilt(gyro && active, 6, scrolling);
   const contentW = Math.min(width, MAX_CONTENT_W);
   // Phone: 2 columns. Honor Pad V9 portrait (~920 dp): 3. Landscape on the kickstand: 4.
   const numColumns = contentW >= 960 ? 4 : contentW >= 600 ? 3 : 2;
   const hPad = contentW >= 600 ? spacing.xl : H_PAD;
+  const sidePad = Math.max(hPad, Math.floor((width - contentW) / 2) + hPad);
   const gap = contentW >= 600 ? spacing.lg : GAP;
   const cardWidth = Math.floor((contentW - hPad * 2 - gap * (numColumns - 1)) / numColumns);
   const rowH = Math.round((cardWidth * 4) / 3) + gap;
@@ -155,7 +181,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   const paired = node.creds !== null;
   const headers = useMemo(() => getClient()?.authHeaders(), [node.creds]);
 
-  // Rebuild cards whenever local Vault content, the remote list, deferred sizes, endpoint URL or online state change.
+  // Rebuild cards whenever local Vault content, the remote list, deferred sizes, or endpoint URL change.
   useEffect(() => {
     let alive = true;
     loadGallery()
@@ -171,7 +197,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     return () => {
       alive = false;
     };
-  }, [sync.vaultVersion, sync.remote, sync.deferred, node.creds?.baseUrl, online]);
+  }, [sync.vaultVersion, sync.remote, sync.deferred, node.creds?.baseUrl]);
 
   const items = useMemo(() => filterGallery(allItems, query), [allItems, query]);
 
@@ -270,6 +296,12 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   }, []);
 
   const activeUploads = useMemo(() => tasks.filter((t) => t.status !== 'cancelled'), [tasks]);
+  const hasQueue = useMemo(
+    () =>
+      activeUploads.length > 0 ||
+      sync.jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status) || j.status === 'FAILED'),
+    [activeUploads.length, sync.jobs],
+  );
   const cachedCount = useMemo(() => allItems.filter((i) => i.cached).length, [allItems]);
   const subtitle = !paired
     ? `本地 · ${cachedCount} 个离线空间`
@@ -359,7 +391,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
           item={item}
           width={cardWidth}
           tilt={tiltValue}
-          downloading={mine || sync.downloading === item.id}
+          downloading={mine || sync.downloading.has(item.id)}
           progress={mine && dl ? dl.progress : null}
           headers={headers}
           online={online}
@@ -439,7 +471,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
         keyExtractor={(i) => i.id}
         numColumns={numColumns}
         columnWrapperStyle={[styles.row, { gap, marginBottom: gap }]}
-        contentContainerStyle={[styles.content, { paddingHorizontal: hPad, paddingBottom: clearance, width: contentW }]}
+        contentContainerStyle={[styles.content, { paddingHorizontal: sidePad, paddingBottom: clearance }]}
         ListHeaderComponent={header}
         ListEmptyComponent={empty}
         keyboardShouldPersistTaps="handled"
@@ -449,7 +481,11 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
         windowSize={5}
         maxToRenderPerBatch={8}
         initialNumToRender={numColumns * 3}
-        removeClippedSubviews={Platform.OS === 'android'}
+        removeClippedSubviews={Platform.OS === 'android' && !hasQueue}
+        onScrollBeginDrag={onScrollStart}
+        onMomentumScrollBegin={onScrollStart}
+        onScrollEndDrag={onScrollFinish}
+        onMomentumScrollEnd={onScrollFinish}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -507,7 +543,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
-  content: { paddingHorizontal: H_PAD, alignSelf: 'center' },
+  content: { paddingHorizontal: H_PAD },
   row: { gap: GAP, marginBottom: GAP },
   galleryHead: { flexDirection: 'row', alignItems: 'baseline', gap: spacing.sm, marginBottom: spacing.md },
   galleryTitle: { fontSize: 13, fontWeight: '700', color: colors.ink, letterSpacing: 0.4, flexShrink: 1 },

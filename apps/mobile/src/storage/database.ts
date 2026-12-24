@@ -23,14 +23,31 @@ import type {
 } from '../types/local';
 
 const DB_NAME = 'keepspace.db';
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+const SYNC_REV_KEY = '_sync_rev';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+let txTail: Promise<unknown> = Promise.resolve();
+
+function withWriteTx<T>(db: SQLite.SQLiteDatabase, fn: (txn: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
+  const run = txTail.then(async () => {
+    let out!: T;
+    await db.withExclusiveTransactionAsync(async (txn) => {
+      await txn.execAsync('PRAGMA busy_timeout = 5000;');
+      out = await fn(txn);
+    });
+    return out;
+  });
+  txTail = run.catch(() => undefined);
+  return run;
+}
 
 export function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (!dbPromise) {
     dbPromise = (async () => {
       const db = await SQLite.openDatabaseAsync(DB_NAME);
+      await db.execAsync('PRAGMA busy_timeout = 5000;');
+      await db.execAsync('PRAGMA journal_mode = WAL;');
       await migrate(db);
       return db;
     })().catch((e: unknown) => {
@@ -43,28 +60,76 @@ export function getDb(): Promise<SQLite.SQLiteDatabase> {
 }
 
 async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
-  await db.execAsync('PRAGMA journal_mode = WAL;');
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;');
   const current = row?.user_version ?? 0;
   if (current >= SCHEMA_VERSION) return;
-  if (current < 1) await migrateV1(db);
-  if (current < 2) {
-    // v2: per-task reconstruction engine override + per-pin change log for merge-on-push.
-    const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(upload_tasks);');
-    if (!cols.some((c) => c.name === 'engine')) {
-      await db.execAsync('ALTER TABLE upload_tasks ADD COLUMN engine TEXT;');
+  await withWriteTx(db, async (txn) => {
+    const innerRow = await txn.getFirstAsync<{ user_version: number }>('PRAGMA user_version;');
+    const ver = innerRow?.user_version ?? 0;
+    if (ver >= SCHEMA_VERSION) return;
+    if (ver < 1) await migrateV1(txn);
+    if (ver < 2) {
+      // v2: per-task reconstruction engine override + per-pin change log for merge-on-push.
+      const cols = await txn.getAllAsync<{ name: string }>('PRAGMA table_info(upload_tasks);');
+      if (!cols.some((c) => c.name === 'engine')) {
+        await txn.execAsync('ALTER TABLE upload_tasks ADD COLUMN engine TEXT;');
+      }
+      await txn.execAsync(`
+        CREATE TABLE IF NOT EXISTS pin_changes (
+          space_id TEXT NOT NULL,
+          pin_id TEXT NOT NULL,
+          op TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (space_id, pin_id)
+        );
+      `);
     }
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS pin_changes (
-        space_id TEXT NOT NULL,
-        pin_id TEXT NOT NULL,
-        op TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (space_id, pin_id)
+    if (ver < 3) {
+      // v3: checkpointable incremental SHA-256 on upload_tasks + monotonic integer rev for sync tables.
+      const taskCols = await txn.getAllAsync<{ name: string }>('PRAGMA table_info(upload_tasks);');
+      if (!taskCols.some((c) => c.name === 'sha256_state')) {
+        await txn.execAsync('ALTER TABLE upload_tasks ADD COLUMN sha256_state TEXT;');
+      }
+      if (!taskCols.some((c) => c.name === 'sha256_chunks')) {
+        await txn.execAsync('ALTER TABLE upload_tasks ADD COLUMN sha256_chunks INTEGER NOT NULL DEFAULT 0;');
+      }
+      const syncCols = await txn.getAllAsync<{ name: string }>('PRAGMA table_info(pending_sync);');
+      if (!syncCols.some((c) => c.name === 'rev')) {
+        await txn.execAsync('ALTER TABLE pending_sync ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;');
+        await txn.execAsync('UPDATE pending_sync SET rev = rowid WHERE rev = 0;');
+      }
+      const pinCols = await txn.getAllAsync<{ name: string }>('PRAGMA table_info(pin_changes);');
+      if (!pinCols.some((c) => c.name === 'rev')) {
+        await txn.execAsync('ALTER TABLE pin_changes ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;');
+        await txn.execAsync('UPDATE pin_changes SET rev = rowid WHERE rev = 0;');
+      }
+      const maxSync = await txn.getFirstAsync<{ m: number | null }>('SELECT MAX(rev) AS m FROM pending_sync;');
+      const maxPin = await txn.getFirstAsync<{ m: number | null }>('SELECT MAX(rev) AS m FROM pin_changes;');
+      const existingSeq = await txn.getFirstAsync<{ value: string }>('SELECT value FROM settings WHERE key = ?', SYNC_REV_KEY);
+      const seed = Math.max(
+        maxSync?.m ?? 0,
+        maxPin?.m ?? 0,
+        existingSeq ? Number.parseInt(existingSeq.value, 10) || 0 : 0,
       );
-    `);
-  }
-  await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      await txn.runAsync(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        SYNC_REV_KEY,
+        String(seed),
+      );
+    }
+    await txn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  });
+}
+
+async function nextSyncRev(db: SQLite.SQLiteDatabase): Promise<number> {
+  const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM settings WHERE key = ?', SYNC_REV_KEY);
+  const next = (row ? Number.parseInt(row.value, 10) || 0 : 0) + 1;
+  await db.runAsync(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    SYNC_REV_KEY,
+    String(next),
+  );
+  return next;
 }
 
 async function migrateV1(db: SQLite.SQLiteDatabase): Promise<void> {
@@ -178,24 +243,46 @@ export async function loadCredentials(): Promise<NodeCredentials | null> {
 }
 
 export async function saveCredentials(creds: NodeCredentials): Promise<void> {
-  await setSetting('node_url', creds.baseUrl);
-  await setSetting('node_token', creds.token);
-  if (creds.nodeName) await setSetting('node_name', creds.nodeName);
-  else await deleteSetting('node_name');
-  if (creds.endpoints && creds.endpoints.length > 0) {
-    await setSetting('node_endpoints', JSON.stringify(creds.endpoints));
-  } else {
-    await deleteSetting('node_endpoints');
-  }
+  const db = await getDb();
+  await withWriteTx(db, async (txn) => {
+    await txn.runAsync(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      'node_url',
+      creds.baseUrl,
+    );
+    await txn.runAsync(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      'node_token',
+      creds.token,
+    );
+    if (creds.nodeName) {
+      await txn.runAsync(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'node_name',
+        creds.nodeName,
+      );
+    } else {
+      await txn.runAsync('DELETE FROM settings WHERE key = ?', 'node_name');
+    }
+    if (creds.endpoints && creds.endpoints.length > 0) {
+      await txn.runAsync(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'node_endpoints',
+        JSON.stringify(creds.endpoints),
+      );
+    } else {
+      await txn.runAsync('DELETE FROM settings WHERE key = ?', 'node_endpoints');
+    }
+  });
 }
 
 export async function clearCredentials(): Promise<void> {
-  await Promise.all([
-    deleteSetting('node_url'),
-    deleteSetting('node_token'),
-    deleteSetting('node_name'),
-    deleteSetting('node_endpoints'),
-  ]);
+  const db = await getDb();
+  await withWriteTx(db, async (txn) => {
+    await txn.runAsync(
+      "DELETE FROM settings WHERE key IN ('node_url', 'node_token', 'node_name', 'node_endpoints')",
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +307,8 @@ interface UploadTaskRow {
   total_chunks: number;
   received_chunks_json: string;
   hashed_bytes: number;
+  sha256_state: string | null;
+  sha256_chunks: number;
   status: string;
   job_id: string | null;
   space_id: string | null;
@@ -273,6 +362,8 @@ function rowToTask(row: UploadTaskRow): UploadTask {
     totalChunks: row.total_chunks,
     receivedChunks: parseChunks(row.received_chunks_json),
     hashedBytes: row.hashed_bytes,
+    sha256State: row.sha256_state ?? null,
+    sha256Chunks: row.sha256_chunks ?? 0,
     status: row.status as UploadTaskStatus,
     jobId: row.job_id,
     spaceId: row.space_id,
@@ -287,8 +378,8 @@ export async function insertUploadTask(task: UploadTask): Promise<void> {
   await db.runAsync(
     `INSERT INTO upload_tasks (id, file_uri, filename, total_size, chunk_size, sha256, title, captured_at,
       location_json, extract_audio, preset, engine, duration_sec, upload_id, total_chunks, received_chunks_json,
-      hashed_bytes, status, job_id, space_id, error, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      hashed_bytes, sha256_state, sha256_chunks, status, job_id, space_id, error, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     task.id,
     task.fileUri,
     task.filename,
@@ -306,6 +397,8 @@ export async function insertUploadTask(task: UploadTask): Promise<void> {
     task.totalChunks,
     JSON.stringify(task.receivedChunks),
     task.hashedBytes,
+    task.sha256State,
+    task.sha256Chunks,
     task.status,
     task.jobId,
     task.spaceId,
@@ -324,6 +417,8 @@ export type UploadTaskPatch = Partial<
     | 'totalChunks'
     | 'receivedChunks'
     | 'hashedBytes'
+    | 'sha256State'
+    | 'sha256Chunks'
     | 'status'
     | 'jobId'
     | 'spaceId'
@@ -338,6 +433,8 @@ const PATCH_COLUMNS: Record<keyof UploadTaskPatch, string> = {
   totalChunks: 'total_chunks',
   receivedChunks: 'received_chunks_json',
   hashedBytes: 'hashed_bytes',
+  sha256State: 'sha256_state',
+  sha256Chunks: 'sha256_chunks',
   status: 'status',
   jobId: 'job_id',
   spaceId: 'space_id',
@@ -384,39 +481,54 @@ export async function deleteUploadTask(id: string): Promise<void> {
 
 export async function markDirty(spaceId: string, kind: PendingSyncKind): Promise<void> {
   const db = await getDb();
-  await db.runAsync(
-    `INSERT INTO pending_sync (space_id, kind, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(space_id, kind) DO UPDATE SET updated_at = excluded.updated_at`,
-    spaceId,
-    kind,
-    new Date().toISOString(),
-  );
+  await withWriteTx(db, async (txn) => {
+    const rev = await nextSyncRev(txn);
+    await txn.runAsync(
+      `INSERT INTO pending_sync (space_id, kind, updated_at, rev) VALUES (?, ?, ?, ?)
+       ON CONFLICT(space_id, kind) DO UPDATE SET updated_at = excluded.updated_at, rev = excluded.rev`,
+      spaceId,
+      kind,
+      new Date().toISOString(),
+      rev,
+    );
+  });
 }
 
 export async function listPendingSync(): Promise<PendingSyncRow[]> {
   const db = await getDb();
-  const rows = await db.getAllAsync<{ space_id: string; kind: PendingSyncKind; updated_at: string }>(
-    'SELECT space_id, kind, updated_at FROM pending_sync ORDER BY updated_at ASC',
+  const rows = await db.getAllAsync<{ space_id: string; kind: PendingSyncKind; updated_at: string; rev: number }>(
+    'SELECT space_id, kind, updated_at, rev FROM pending_sync ORDER BY rev ASC, updated_at ASC',
   );
-  return rows.map((r) => ({ spaceId: r.space_id, kind: r.kind, updatedAt: r.updated_at }));
+  return rows.map((r) => ({ spaceId: r.space_id, kind: r.kind, updatedAt: r.updated_at, rev: r.rev }));
 }
 
-/** Clears a dirty flag only if it was not re-dirtied after `since` (edits made during a push survive). */
-export async function clearDirty(spaceId: string, kind: PendingSyncKind, since: string): Promise<void> {
+export async function dirtyKindsForSpace(spaceId: string): Promise<Set<PendingSyncKind>> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ kind: PendingSyncKind }>(
+    'SELECT kind FROM pending_sync WHERE space_id = ?',
+    spaceId,
+  );
+  return new Set(rows.map((r) => r.kind));
+}
+
+/** Clears a dirty flag only if it was not re-dirtied at a newer monotonic rev (edits during a push survive). */
+export async function clearDirty(spaceId: string, kind: PendingSyncKind, maxRev: number): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    'DELETE FROM pending_sync WHERE space_id = ? AND kind = ? AND updated_at <= ?',
+    'DELETE FROM pending_sync WHERE space_id = ? AND kind = ? AND rev <= ?',
     spaceId,
     kind,
-    since,
+    maxRev,
   );
 }
 
 export async function clearAllForSpace(spaceId: string): Promise<void> {
   const db = await getDb();
-  await db.runAsync('DELETE FROM pending_sync WHERE space_id = ?', spaceId);
-  await db.runAsync('DELETE FROM pending_attachments WHERE space_id = ?', spaceId);
-  await db.runAsync('DELETE FROM pin_changes WHERE space_id = ?', spaceId);
+  await withWriteTx(db, async (txn) => {
+    await txn.runAsync('DELETE FROM pending_sync WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM pending_attachments WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM pin_changes WHERE space_id = ?', spaceId);
+  });
 }
 
 export async function addPendingAttachment(spaceId: string, localPath: string): Promise<void> {
@@ -465,31 +577,41 @@ export interface PinChangeRow {
   pinId: string;
   op: PinChangeOp;
   updatedAt: string;
+  rev: number;
 }
 
 export async function recordPinChange(spaceId: string, pinId: string, op: PinChangeOp): Promise<void> {
   const db = await getDb();
-  await db.runAsync(
-    `INSERT INTO pin_changes (space_id, pin_id, op, updated_at) VALUES (?, ?, ?, ?)
-     ON CONFLICT(space_id, pin_id) DO UPDATE SET op = excluded.op, updated_at = excluded.updated_at`,
-    spaceId,
-    pinId,
-    op,
-    new Date().toISOString(),
-  );
+  await withWriteTx(db, async (txn) => {
+    const rev = await nextSyncRev(txn);
+    await txn.runAsync(
+      `INSERT INTO pin_changes (space_id, pin_id, op, updated_at, rev) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(space_id, pin_id) DO UPDATE SET op = excluded.op, updated_at = excluded.updated_at, rev = excluded.rev`,
+      spaceId,
+      pinId,
+      op,
+      new Date().toISOString(),
+      rev,
+    );
+  });
 }
 
 export async function listPinChanges(spaceId: string): Promise<PinChangeRow[]> {
   const db = await getDb();
-  const rows = await db.getAllAsync<{ pin_id: string; op: string; updated_at: string }>(
-    'SELECT pin_id, op, updated_at FROM pin_changes WHERE space_id = ? ORDER BY updated_at ASC',
+  const rows = await db.getAllAsync<{ pin_id: string; op: string; updated_at: string; rev: number }>(
+    'SELECT pin_id, op, updated_at, rev FROM pin_changes WHERE space_id = ? ORDER BY rev ASC, updated_at ASC',
     spaceId,
   );
-  return rows.map((r) => ({ pinId: r.pin_id, op: r.op === 'delete' ? 'delete' : 'upsert', updatedAt: r.updated_at }));
+  return rows.map((r) => ({
+    pinId: r.pin_id,
+    op: r.op === 'delete' ? 'delete' : 'upsert',
+    updatedAt: r.updated_at,
+    rev: r.rev,
+  }));
 }
 
-/** Drops change entries pushed successfully; entries recorded after `since` survive. */
-export async function clearPinChanges(spaceId: string, since: string): Promise<void> {
+/** Drops change entries pushed successfully; entries recorded at a newer monotonic rev survive. */
+export async function clearPinChanges(spaceId: string, maxRev: number): Promise<void> {
   const db = await getDb();
-  await db.runAsync('DELETE FROM pin_changes WHERE space_id = ? AND updated_at <= ?', spaceId, since);
+  await db.runAsync('DELETE FROM pin_changes WHERE space_id = ? AND rev <= ?', spaceId, maxRev);
 }

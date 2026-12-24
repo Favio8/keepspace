@@ -11,6 +11,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Audio } from 'expo-av';
 import { BlurView } from 'expo-blur';
 import * as FileSystem from 'expo-file-system';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -18,6 +19,7 @@ import {
   Animated,
   AppState,
   BackHandler,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -79,6 +81,8 @@ const RAMP_MS = 300;
 const LOAD_IDLE_MS = 4000;
 /** Never keep the loading veil longer than this without any progress signal. */
 const LOAD_STALL_MS = 30000;
+const KEEP_AWAKE_TAG = 'keepspace-viewer';
+const DISPOSE_WEBVIEW_SCRIPT = 'try{window.__ksDispose&&window.__ksDispose();}catch(e){}true;';
 
 /**
  * Native loading veil state. The frozen bridge has no "splat loaded" event, so `fetch` progress comes
@@ -128,6 +132,11 @@ function splatFormatOf(rel: string): SplatFormat {
 
 type HudMode = ViewerMode;
 
+/** iOS uses native BlurView; Android avoids 7 overlapping BlurView surfaces over the WebGL SurfaceView. */
+function HudBackdrop({ intensity }: { intensity: number }): JSX.Element | null {
+  return Platform.OS === 'ios' ? <BlurView intensity={intensity} tint="dark" style={StyleSheet.absoluteFill} /> : null;
+}
+
 function GlassButton({
   icon,
   label,
@@ -147,7 +156,7 @@ function GlassButton({
       accessibilityLabel={label}
       style={({ pressed }) => [styles.glassBtn, active && styles.glassBtnActive, pressed && { opacity: 0.7 }]}
     >
-      <BlurView intensity={30} tint="dark" style={StyleSheet.absoluteFill} />
+      <HudBackdrop intensity={30} />
       <Ionicons name={icon} size={19} color={active ? colors.amber : colors.onDark} />
     </Pressable>
   );
@@ -218,10 +227,29 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     }
   }, []);
 
+  const disposeWebView = useCallback(() => {
+    const w = webRef.current;
+    if (!w) return;
+    try {
+      w.injectJavaScript(DISPOSE_WEBVIEW_SCRIPT);
+      w.stopLoading();
+    } catch {
+      // WebView already detached
+    }
+  }, []);
+
+  const handleClose = useCallback(() => {
+    disposeWebView();
+    onClose();
+  }, [disposeWebView, onClose]);
+
   useEffect(() => {
     mountedRef.current = true;
+    void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
     return () => {
       mountedRef.current = false;
+      disposeWebView();
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
       if (tapTimer.current) clearTimeout(tapTimer.current);
       if (swayTimer.current) clearTimeout(swayTimer.current);
       if (loadFallbackTimer.current) clearTimeout(loadFallbackTimer.current);
@@ -229,7 +257,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       if (loadStallTimer.current) clearTimeout(loadStallTimer.current);
       rejectWaiters('unmounted');
     };
-  }, [rejectWaiters]);
+  }, [disposeWebView, rejectWaiters]);
 
   // ---- loading veil ----------------------------------------------------------------------
   const clearLoadTimers = useCallback(() => {
@@ -556,7 +584,9 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         const slice: string = await next;
         const nextPos = pos + STREAM_SLICE_BYTES;
         next = nextPos < size ? read(nextPos) : null;
-        await step(seq, `window.__ksStreamChunk(${JSON.stringify(slice)})`);
+        // Base64 alphabet is strictly [A-Za-z0-9+/=]; skip JSON.stringify overhead on the fast path.
+        const chunkArg = /['\\\r\n]/.test(slice) ? JSON.stringify(slice) : `'${slice}'`;
+        await step(seq, `window.__ksStreamChunk(${chunkArg})`);
         if (genRef.current === gen) reportLoad('stream', seq / total);
         seq += 1;
       }
@@ -613,6 +643,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
 
   /** Fresh WebView: resets the handshake, the fallback guard, signed URL override and any in-flight stream. */
   const remount = useCallback(() => {
+    disposeWebView();
     genRef.current += 1;
     readyRef.current = false;
     base64Tried.current = false;
@@ -632,7 +663,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     setLoad({ phase: 'boot', pct: null });
     setViewerReady(false);
     setWebKey((k) => k + 1);
-  }, [clearLoadTimers, rejectWaiters]);
+  }, [clearLoadTimers, disposeWebView, rejectWaiters]);
 
   /** Auto-recovers from renderer crashes / context loss, but never loops forever. */
   const autoRemount = useCallback((): boolean => {
@@ -716,8 +747,12 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
             }
             tryBase64Fallback()
               .then(async (result) => {
-                if (result === 'streamed' || result === 'single') {
+                if (result === 'streamed') {
                   finishLoading();
+                  return;
+                }
+                if (result === 'single') {
+                  armLoadWatch();
                   return;
                 }
                 if (result === 'tooLarge') {
@@ -828,11 +863,11 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         setViewerMode('orbit');
         return true;
       }
-      onClose();
+      handleClose();
       return true;
     });
     return () => sub.remove();
-  }, [mode, onClose, setViewerMode, sheet]);
+  }, [handleClose, mode, setViewerMode, sheet]);
 
   // ---- render -------------------------------------------------------------------------------
   if (fatal) {
@@ -840,7 +875,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       <View style={[styles.root, styles.center, { paddingTop: insets.top }]}>
         <Ionicons name="cube-outline" size={36} color={colors.onDarkMuted} />
         <Text style={styles.fatal}>{fatal}</Text>
-        <Pressable onPress={onClose} style={styles.fatalBtn} accessibilityRole="button">
+        <Pressable onPress={handleClose} style={styles.fatalBtn} accessibilityRole="button">
           <Text style={styles.fatalBtnText}>返回相册</Text>
         </Pressable>
       </View>
@@ -903,7 +938,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           <Pressable onPress={retryAfterCrash} style={styles.fatalBtn} accessibilityRole="button">
             <Text style={styles.fatalBtnText}>重新加载 3D 场景</Text>
           </Pressable>
-          <Pressable onPress={onClose} style={styles.crashGhost} accessibilityRole="button">
+          <Pressable onPress={handleClose} style={styles.crashGhost} accessibilityRole="button">
             <Text style={styles.crashGhostText}>返回相册</Text>
           </Pressable>
         </View>
@@ -926,7 +961,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           >
             <Text style={styles.fatalBtnText}>从电脑节点在线加载</Text>
           </Pressable>
-          <Pressable onPress={onClose} style={styles.crashGhost} accessibilityRole="button">
+          <Pressable onPress={handleClose} style={styles.crashGhost} accessibilityRole="button">
             <Text style={styles.crashGhostText}>返回相册</Text>
           </Pressable>
         </View>
@@ -970,9 +1005,9 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           ]}
         >
           <View style={styles.titleGroup}>
-            <GlassButton icon="chevron-back" label="返回" onPress={onClose} />
+            <GlassButton icon="chevron-back" label="返回" onPress={handleClose} />
             <View style={[styles.titlePill, !narrow && styles.titlePillWide]}>
-              <BlurView intensity={30} tint="dark" style={StyleSheet.absoluteFill} />
+              <HudBackdrop intensity={30} />
               <Text style={styles.title} numberOfLines={1}>
                 {manifest?.title ?? ''}
               </Text>
@@ -1047,7 +1082,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         {!sheet ? (
           <View style={[styles.capsuleWrap, { bottom: Math.max(insets.bottom, spacing.sm) + spacing.lg }]}>
             <View style={styles.capsule}>
-              <BlurView intensity={36} tint="dark" style={StyleSheet.absoluteFill} />
+              <HudBackdrop intensity={36} />
               {CAPSULE.map((c) => {
                 const on = c.key === 'list' ? false : c.key === mode;
                 return (
@@ -1090,17 +1125,18 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
             setManifest(next);
             sendLoad(next); // same spaceId + splatUrl -> in-place pin refresh, no geometry reload
             bumpVault();
+            const curSheet = sheetRef.current;
             if (action === 'saved') {
-              const saved = sheet?.kind === 'edit' ? sheet.pinId : next.pins[next.pins.length - 1]?.id;
+              const saved = curSheet?.kind === 'edit' ? curSheet.pinId : next.pins[next.pins.length - 1]?.id;
               showToast('记忆已保存', {
                 tone: 'success',
                 detail: isOnline() ? '已保存在手机 · 同步中' : '已保存在手机 · 连上电脑后同步',
               });
-              setSheet(saved ? { kind: 'view', pinId: saved } : null);
+              if (curSheet) setSheet(saved ? { kind: 'view', pinId: saved } : null);
               if (mode === 'pin') setViewerMode('orbit');
             } else {
               showToast('记忆已删除', { tone: 'info' });
-              setSheet({ kind: 'list' });
+              if (curSheet) setSheet({ kind: 'list' });
             }
           }}
         />
@@ -1133,7 +1169,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.amberSoft,
   },
   crashTitle: { color: colors.onDark, fontSize: 18, fontWeight: '700', marginTop: spacing.lg },
-  crashGhost: { marginTop: spacing.md, paddingHorizontal: spacing.xl, height: 40, justifyContent: 'center' },
+  crashGhost: { marginTop: spacing.md, paddingHorizontal: spacing.xl, height: TOUCH_MIN, justifyContent: 'center' },
   crashGhostText: { color: colors.onDarkMuted, fontSize: 14, fontWeight: '600' },
   topRow: {
     flexDirection: 'row',
@@ -1149,7 +1185,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: radius.md,
     overflow: 'hidden',
-    backgroundColor: colors.glassDark,
+    backgroundColor: Platform.OS === 'ios' ? colors.glassDark : colors.glassDarkStrong,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.hairlineDark,
   },
@@ -1166,7 +1202,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    backgroundColor: colors.glassDark,
+    backgroundColor: Platform.OS === 'ios' ? colors.glassDark : colors.glassDarkStrong,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.hairlineDark,
   },
@@ -1193,7 +1229,7 @@ const styles = StyleSheet.create({
     gap: 2,
     borderRadius: radius.pill,
     overflow: 'hidden',
-    backgroundColor: colors.glassDark,
+    backgroundColor: Platform.OS === 'ios' ? colors.glassDark : colors.glassDarkStrong,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.hairlineDark,
   },

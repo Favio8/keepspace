@@ -15,6 +15,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
 import * as FileSystem from 'expo-file-system';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -62,6 +63,9 @@ const GUIDE_DISMISSED_KEY = 'capture_guide_dismissed';
 const RECORD_AUDIO_KEY = 'capture_record_audio';
 /** Width reserved for the right-docked controls in compact landscape. */
 const SIDE_DOCK_W = 132;
+const KEEP_AWAKE_TAG = 'keepspace-capture';
+const LOW_DISK_WARN_BYTES = 500 * 1024 * 1024;
+const MIN_RECORD_DISK_BYTES = 50 * 1024 * 1024;
 
 const RULES: Array<{ icon: keyof typeof Ionicons.glyphMap; title: string; body: string }> = [
   { icon: 'sync-outline', title: '缓慢环绕 · 退后一步留足画面', body: '绕物体或房间慢慢走一圈，相邻画面保持大量重叠' },
@@ -305,13 +309,21 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     Animated.timing(guideAnim, { toValue: guideOpen ? 1 : 0, duration: 200, useNativeDriver: true }).start();
   }, [guideAnim, guideOpen]);
 
-  // Pause background polling while the camera records; always release on unmount.
+  // Pause background polling & keep screen awake while the camera records; always release on unmount.
   useEffect(() => {
     setCaptureActive(recording);
-    return () => setCaptureActive(false);
+    if (recording) {
+      void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+    } else {
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+    }
+    return () => {
+      setCaptureActive(false);
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+    };
   }, [recording]);
 
-  // Whole-second clock + belt-and-braces auto-stop (recordAsync maxDuration is the primary limit).
+  // Whole-second clock + native-driven ring + belt-and-braces auto-stop (recordAsync maxDuration is primary).
   useEffect(() => {
     if (!recording) return;
     ringProgress.setValue(0);
@@ -319,7 +331,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       toValue: 1,
       duration: MAX_SEC * 1000,
       easing: Easing.linear,
-      useNativeDriver: false,
+      useNativeDriver: true,
     });
     ring.start();
     const timer = setInterval(() => {
@@ -356,6 +368,29 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     const cam = cameraRef.current;
     if (!cam || !ready || recordingRef.current) return;
     recordingRef.current = true;
+    try {
+      const freeBytes = await FileSystem.getFreeDiskStorageAsync();
+      if (!mountedRef.current) {
+        recordingRef.current = false;
+        return;
+      }
+      if (Number.isFinite(freeBytes) && freeBytes > 0) {
+        if (freeBytes < MIN_RECORD_DISK_BYTES) {
+          recordingRef.current = false;
+          showToast('手机存储空间严重不足', { tone: 'error', detail: '请先清理至少 500 MB 空间后再录制' });
+          return;
+        }
+        if (freeBytes < LOW_DISK_WARN_BYTES) {
+          showToast('手机剩余空间不足 500 MB', {
+            tone: 'warn',
+            detail: '建议先清理空间，避免长视频保存失败',
+            durationMs: 3600,
+          });
+        }
+      }
+    } catch {
+      // Storage query unsupported on this device; continue recording.
+    }
     stopRequested.current = false;
     const at = new Date();
     startRef.current = { at, ms: Date.now() };
@@ -366,6 +401,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     clock.set({ sec: 0 });
     setGuideOpen(false);
     rememberGuideDismissed();
+    ringProgress.setValue(0);
     setRecording(true);
     try {
       const video = await cam.recordAsync({ maxDuration: MAX_SEC });
@@ -378,6 +414,8 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       const s = startRef.current;
       const durationSec = s ? Math.min(MAX_SEC, (Date.now() - s.ms) / 1000) : 0;
       if (video?.uri) {
+        // Unmount CameraView while PostCaptureModal is open to save battery & camera thermal load.
+        setReady(false);
         setResult({ uri: video.uri, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
       } else {
         showToast('未能保存录像，请重试', { tone: 'warn' });
@@ -393,7 +431,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       startRef.current = null;
       if (mountedRef.current) setRecording(false);
     }
-  }, [clock, micPerm?.granted, ready, recordAudio, rememberGuideDismissed]);
+  }, [clock, micPerm?.granted, ready, recordAudio, rememberGuideDismissed, ringProgress]);
 
   /** Stops the take, but never earlier than MIN_RECORD_MS after it started. */
   const stop = useCallback(() => {
@@ -531,17 +569,19 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   return (
     <View style={styles.root}>
       <StatusBar style="light" />
-      <CameraView
-        ref={cameraRef}
-        style={StyleSheet.absoluteFill}
-        facing="back"
-        mode="video"
-        videoQuality="1080p"
-        mute={!effectiveRecordAudio}
-        zoom={0}
-        onCameraReady={onCameraReady}
-        onMountError={onMountError}
-      />
+      {!result ? (
+        <CameraView
+          ref={cameraRef}
+          style={StyleSheet.absoluteFill}
+          facing="back"
+          mode="video"
+          videoQuality="1080p"
+          mute={!effectiveRecordAudio}
+          zoom={0}
+          onCameraReady={onCameraReady}
+          onMountError={onMountError}
+        />
+      ) : null}
 
       {/* Amber edge glow when moving too fast (visual only). */}
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: glow }]}>

@@ -13,7 +13,7 @@ import { clearCredentials, getSetting, loadCredentials, saveCredentials, setSett
 import type { EndpointKind, HealthResponse, NodeEndpoint, PairingInfo } from '../types/contracts';
 import type { NodeConnection, NodeCredentials } from '../types/local';
 import { inferEndpointKind, mergeEndpoints, normalizeBaseUrl } from '../utils/pairing';
-import { ApiClient, PAIRING_TIMEOUT_MS, toApiError } from './apiClient';
+import { ApiClient, PAIRING_TIMEOUT_MS, setUnauthorizedHandler, toApiError } from './apiClient';
 
 const ENDPOINT_TIMEOUT_MS: Record<EndpointKind, number> = {
   usb: 800,
@@ -116,7 +116,28 @@ export function isOnHomeNetwork(): boolean {
   return activeKind === 'lan' || activeKind === 'usb';
 }
 
-let checking: { promise: Promise<void>; epoch: number } | null = null;
+/**
+ * Immediately marks the paired node offline with an auth-invalid error so UI, sync, and uploads
+ * react right away on any HTTP 401 instead of waiting for the next 60 s pairing refresh.
+ */
+export function reportUnauthorized(): void {
+  const st = nodeStore.get();
+  if (!st.creds) return;
+  lastPairingRefreshAt = 0;
+  const msg = '配对码已失效，请重新扫码配对';
+  if (st.connection === 'offline' && st.activeKind === null && st.lastError === msg) return;
+  nodeStore.set({
+    connection: 'offline',
+    activeKind: null,
+    lastCheckedAt: Date.now(),
+    lastError: msg,
+  });
+}
+
+setUnauthorizedHandler(reportUnauthorized);
+
+let checking: { promise: Promise<void>; epoch: number; opts: CheckOptions } | null = null;
+let pendingCheck: { opts: CheckOptions; epoch: number; promise: Promise<void> } | null = null;
 /** Monotonically incremented on `testAndSaveConnection()` and `unpair()` to discard stale `checkNode()` runs. */
 let credsEpoch = 0;
 let lastHomeProbeAt = 0;
@@ -169,44 +190,84 @@ function authErrorMessage(e: unknown): string | null {
   return null;
 }
 
+interface ProbeTierSpec {
+  endpoints: NodeEndpoint[];
+  /** When true, prefer any succeeding home endpoint (lan/usb) over a faster remote endpoint in the same tier. */
+  preferHomeWinner?: boolean;
+}
+
 /**
- * Races all probes in a tier concurrently, resolving as soon as the FIRST endpoint succeeds.
- * If every probe fails, returns `{ winner: null, error }` (preferring 401/429 over network errors).
+ * Races all probes in a tier concurrently, aborting losing probes immediately once a winner is chosen.
+ * When `preferHomeWinner` is true, any succeeding home endpoint wins immediately (aborting remote),
+ * whereas a faster remote success waits for the home probes' 800-900 ms window to settle first.
  */
 function raceProbeTier<T>(
   endpoints: NodeEndpoint[],
-  probe: (ep: NodeEndpoint) => Promise<T>,
+  probe: (ep: NodeEndpoint, signal: AbortSignal) => Promise<T>,
+  preferHomeWinner = false,
 ): Promise<{ winner: NodeEndpoint; value: T } | { winner: null; error: unknown }> {
   if (endpoints.length === 0) return Promise.resolve({ winner: null, error: null });
   if (endpoints.length === 1) {
     const ep = endpoints[0];
-    return probe(ep).then(
+    const ctrl = new AbortController();
+    return probe(ep, ctrl.signal).then(
       (value) => ({ winner: ep, value }),
       (error: unknown) => ({ winner: null, error }),
     );
   }
+  const hasHome = preferHomeWinner && endpoints.some((e) => isHomeEndpointKind(e.kind));
   return new Promise((resolve) => {
+    const controllers = endpoints.map(() => new AbortController());
+    const abortAllExcept = (winnerIdx: number): void => {
+      for (let i = 0; i < controllers.length; i += 1) {
+        if (i !== winnerIdx) controllers[i].abort();
+      }
+    };
     let settled = false;
     let remaining = endpoints.length;
+    let homeRemaining = hasHome ? endpoints.filter((e) => isHomeEndpointKind(e.kind)).length : 0;
+    let remoteFallback: { winner: NodeEndpoint; value: T; idx: number } | null = null;
     let chosenErr: unknown = null;
-    for (const ep of endpoints) {
-      probe(ep).then(
+
+    const finishWith = (winner: NodeEndpoint, value: T, idx: number): void => {
+      if (settled) return;
+      settled = true;
+      abortAllExcept(idx);
+      resolve({ winner, value });
+    };
+
+    endpoints.forEach((ep, idx) => {
+      const isHome = isHomeEndpointKind(ep.kind);
+      probe(ep, controllers[idx].signal).then(
         (value) => {
           if (settled) return;
-          settled = true;
-          resolve({ winner: ep, value });
+          if (!hasHome || isHome) {
+            finishWith(ep, value, idx);
+            return;
+          }
+          // Remote succeeded while home probes are still in flight: hold as fallback until home settles.
+          if (!remoteFallback) remoteFallback = { winner: ep, value, idx };
+          remaining -= 1;
+          if (homeRemaining === 0) {
+            finishWith(remoteFallback.winner, remoteFallback.value, remoteFallback.idx);
+          }
         },
         (err: unknown) => {
           if (settled) return;
           if (!chosenErr || isAuthOrRateError(err)) chosenErr = err;
+          if (hasHome && isHome) homeRemaining -= 1;
           remaining -= 1;
+          if (hasHome && homeRemaining === 0 && remoteFallback) {
+            finishWith(remoteFallback.winner, remoteFallback.value, remoteFallback.idx);
+            return;
+          }
           if (remaining === 0) {
             settled = true;
             resolve({ winner: null, error: chosenErr });
           }
         },
       );
-    }
+    });
   });
 }
 
@@ -215,7 +276,7 @@ function buildProbeTiers(
   wasOnline: boolean,
   prevKind: EndpointKind | null,
   opts: CheckOptions,
-): NodeEndpoint[][] {
+): ProbeTierSpec[] {
   const baseList =
     creds.endpoints && creds.endpoints.length > 0
       ? creds.endpoints
@@ -226,45 +287,68 @@ function buildProbeTiers(
   const home = prioritized.filter((e) => isHomeEndpointKind(e.kind));
   const remote = prioritized.filter((e) => !isHomeEndpointKind(e.kind));
 
+  const wrap = (list: NodeEndpoint[][]): ProbeTierSpec[] =>
+    list.filter((t) => t.length > 0).map((endpoints) => ({ endpoints }));
+
   if (!wasOnline) {
     lastHomeProbeAt = Date.now();
-    return [home, remote].filter((t) => t.length > 0);
+    return wrap([home, remote]);
   }
 
   if (isHomeEndpointKind(prevKind)) {
-    if (!currentEp) return [home, remote].filter((t) => t.length > 0);
+    if (!currentEp) return wrap([home, remote]);
     const otherHome = home.filter((e) => e.url !== currentEp.url);
-    return [[currentEp], otherHome, remote].filter((t) => t.length > 0);
+    return wrap([[currentEp], otherHome, remote]);
   }
 
   // Currently online on a remote route:
-  // - On explicit `preferHome` (e.g. app resume), probe home tier first (in parallel, <=900 ms) so
-  //   returning home snaps back to LAN immediately.
-  // - Otherwise, when due for a home re-probe, race home endpoints IN PARALLEL with `currentEp`
-  //   so active remote pull-to-refresh is never blocked by dead home-LAN timeouts.
+  // - On explicit `preferHome` (e.g. app resume) or due home re-probe, race `home` and `currentEp`
+  //   concurrently with `preferHomeWinner: true` so any winning home LAN/USB endpoint always beats
+  //   a faster remote route within its 800-900 ms window, while staying non-blocking when away.
   const now = Date.now();
   const otherRemote = currentEp ? remote.filter((e) => e.url !== currentEp.url) : remote;
-  if (opts.preferHome && home.length > 0) {
-    lastHomeProbeAt = now;
-    const remoteTier = currentEp ? [currentEp, ...otherRemote] : otherRemote;
-    return [home, remoteTier].filter((t) => t.length > 0);
-  }
-  const shouldProbeHome = Boolean(opts.detail || now - lastHomeProbeAt >= HOME_REPROBE_MS);
+  const shouldProbeHome = Boolean(opts.preferHome || opts.detail || now - lastHomeProbeAt >= HOME_REPROBE_MS);
   if (shouldProbeHome && home.length > 0) {
     lastHomeProbeAt = now;
-    const tier1 = currentEp ? [...home, currentEp] : home;
-    return [tier1, otherRemote].filter((t) => t.length > 0);
+    const tier1: ProbeTierSpec = {
+      endpoints: currentEp ? [...home, currentEp] : home,
+      preferHomeWinner: Boolean(currentEp),
+    };
+    return otherRemote.length > 0 ? [tier1, { endpoints: otherRemote }] : [tier1];
   }
   if (currentEp) {
     const rest = prioritized.filter((e) => e.url !== currentEp.url);
-    return [[currentEp], rest].filter((t) => t.length > 0);
+    return wrap([[currentEp], rest]);
   }
-  return [home, remote].filter((t) => t.length > 0);
+  return wrap([home, remote]);
 }
 
 export function checkNode(opts: CheckOptions = {}): Promise<void> {
   const epoch = credsEpoch;
-  if (checking && checking.epoch === epoch) return checking.promise;
+  if (checking && checking.epoch === epoch) {
+    const needsDetail = Boolean(opts.detail && !checking.opts.detail);
+    const needsHome = Boolean(opts.preferHome && !checking.opts.preferHome);
+    if (!needsDetail && !needsHome) return checking.promise;
+    if (pendingCheck && pendingCheck.epoch === epoch) {
+      pendingCheck.opts = {
+        detail: Boolean(pendingCheck.opts.detail || opts.detail),
+        preferHome: Boolean(pendingCheck.opts.preferHome || opts.preferHome),
+      };
+      return pendingCheck.promise;
+    }
+    const mergedOpts: CheckOptions = {
+      detail: Boolean(opts.detail),
+      preferHome: Boolean(opts.preferHome),
+    };
+    const queuedPromise = checking.promise.then(() => {
+      if (epoch !== credsEpoch) return;
+      const next = pendingCheck && pendingCheck.epoch === epoch ? pendingCheck.opts : mergedOpts;
+      if (pendingCheck?.epoch === epoch) pendingCheck = null;
+      return checkNode(next);
+    });
+    pendingCheck = { opts: mergedOpts, epoch, promise: queuedPromise };
+    return queuedPromise;
+  }
   const run = (async () => {
     const state = nodeStore.get();
     const creds = state.creds;
@@ -284,10 +368,14 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
 
     for (const tier of tiers) {
       if (epoch !== credsEpoch) return;
-      const res = await raceProbeTier(tier, (ep) => {
-        const probeClient = new ApiClient({ baseUrl: ep.url, token: creds.token });
-        return probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind]);
-      });
+      const res = await raceProbeTier(
+        tier.endpoints,
+        (ep, signal) => {
+          const probeClient = new ApiClient({ baseUrl: ep.url, token: creds.token });
+          return probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind], signal);
+        },
+        Boolean(tier.preferHomeWinner),
+      );
       if (epoch !== credsEpoch) return;
       if (res.winner) {
         winner = res.winner;
@@ -310,7 +398,14 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
     const now = Date.now();
     // Refresh /api/pairing/info on initial connect, reconnect, detail view, or every 60 s so
     // auth status is verified and remote routes stay current without re-scanning.
-    if (opts.detail || detailWanted || !wasOnline || !pairing || now - lastPairingRefreshAt >= PAIRING_REFRESH_MS) {
+    if (
+      opts.detail ||
+      detailWanted ||
+      !wasOnline ||
+      nodeStore.get().connection !== 'online' ||
+      !pairing ||
+      now - lastPairingRefreshAt >= PAIRING_REFRESH_MS
+    ) {
       try {
         const timeoutMs = Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[winnerEp.kind]);
         pairing = await winnerClient.pairingInfo(timeoutMs);
@@ -388,7 +483,7 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
   })().finally(() => {
     if (checking?.epoch === epoch) checking = null;
   });
-  checking = { promise: run, epoch };
+  checking = { promise: run, epoch, opts };
   return run;
 }
 
@@ -413,13 +508,10 @@ export async function testAndSaveConnection(
   let lastErr: unknown = null;
 
   for (const tier of tiers) {
-    const res = await raceProbeTier(tier, (ep) => {
-      const client = new ApiClient({ baseUrl: ep.url, token: cleanToken });
-      const timeoutMs =
-        candidates.length > 1
-          ? Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind])
-          : Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind]);
-      return client.pairingInfo(timeoutMs);
+    const res = await raceProbeTier(tier, (ep, signal) => {
+      const client = new ApiClient({ baseUrl: ep.url, token: cleanToken }, { notifyAuthError: false });
+      const timeoutMs = Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind]);
+      return client.pairingInfo(timeoutMs, signal);
     });
     if (res.winner) {
       winner = res.winner;
@@ -458,6 +550,7 @@ export async function testAndSaveConnection(
   // Invalidate any in-flight checkNode() from before this pairing.
   credsEpoch += 1;
   checking = null;
+  pendingCheck = null;
   await saveCredentials(creds);
 
   const client = new ApiClient({ baseUrl: winnerEp.url, token: cleanToken });
@@ -488,6 +581,7 @@ export async function testAndSaveConnection(
 export async function unpair(): Promise<void> {
   credsEpoch += 1;
   checking = null;
+  pendingCheck = null;
   lastHomeProbeAt = 0;
   lastPairingRefreshAt = 0;
   await clearCredentials();

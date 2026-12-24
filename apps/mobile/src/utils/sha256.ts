@@ -29,6 +29,40 @@ export class Sha256 {
   private totalLen = 0;
   private finished = false;
 
+  /** Total bytes fed into the hasher so far. */
+  get bytesHashed(): number {
+    return this.totalLen;
+  }
+
+  /**
+   * Serializes the intermediate SHA-256 state at a 64-byte block boundary (e.g. after any 5 MiB
+   * upload chunk). Returns null if the hasher is finished or has buffered partial-block bytes.
+   */
+  exportState(): string | null {
+    if (this.finished || this.blockLen !== 0) return null;
+    let hex = '';
+    for (let i = 0; i < 8; i += 1) hex += this.h[i].toString(16).padStart(8, '0');
+    return `v1:${this.totalLen}:${hex}`;
+  }
+
+  /** Restores a previously exported 64-byte-aligned SHA-256 state, or returns null if invalid. */
+  static importState(serialized: string): Sha256 | null {
+    const parts = serialized.split(':');
+    if (parts.length !== 3 || parts[0] !== 'v1') return null;
+    const totalLen = Number(parts[1]);
+    const hex = parts[2];
+    if (!Number.isSafeInteger(totalLen) || totalLen < 0 || totalLen % 64 !== 0) return null;
+    if (!/^[0-9a-f]{64}$/i.test(hex)) return null;
+    const hasher = new Sha256();
+    for (let i = 0; i < 8; i += 1) {
+      hasher.h[i] = Number.parseInt(hex.slice(i * 8, i * 8 + 8), 16) >>> 0;
+    }
+    hasher.totalLen = totalLen;
+    hasher.blockLen = 0;
+    hasher.finished = false;
+    return hasher;
+  }
+
   update(data: Uint8Array): this {
     if (this.finished) throw new Error('Sha256: update() after digest()');
     let offset = 0;

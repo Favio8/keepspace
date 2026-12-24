@@ -20,6 +20,7 @@ import {
   resumeTask,
   uploadNowRemote,
   uploadPercent,
+  uploadStore,
   uploadedBytes,
 } from '../services/uploadQueue';
 import { createStore, useStore } from '../state/store';
@@ -102,11 +103,13 @@ function UploadCard({
   task,
   online,
   paired,
+  speedBps,
   onPair,
 }: {
   task: UploadTask;
   online: boolean;
   paired: boolean;
+  speedBps: number | null;
   onPair?: () => void;
 }): JSX.Element {
   const pct = uploadPercent(task);
@@ -179,6 +182,12 @@ function UploadCard({
         <Text style={styles.metaMono}>
           {formatBytes(bytes)} / {formatBytes(task.totalSize)}
         </Text>
+        {s === 'uploading' && speedBps !== null && speedBps > 0 ? (
+          <Text style={styles.metaMono}>
+            {(speedBps / (1024 * 1024)).toFixed(1)} MB/s · 剩余{' '}
+            {formatSeconds(Math.max(0, task.totalSize - bytes) / speedBps)}
+          </Text>
+        ) : null}
       </View>
       {task.error && !manual && !remoteHold && !waitingForPair ? (
         <Text style={[styles.note, s === 'failed' && { color: colors.error }]} numberOfLines={2}>
@@ -414,6 +423,7 @@ function dismissJob(jobId: string): void {
 
 function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, onOpenNode }: QueueSectionProps): JSX.Element | null {
   const dismissedIds = useStore(dismissedStore, (s) => s.ids);
+  const uploadLive = useStore(uploadStore, (s) => ({ activeId: s.activeId, speedBps: s.speedBps }));
   const dismissed = useMemo(() => new Set(dismissedIds), [dismissedIds]);
   useEffect(loadDismissed, []);
 
@@ -439,7 +449,14 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, on
         <Text style={styles.sectionCount}>{visibleTasks.length + visibleJobs.length}</Text>
       </View>
       {visibleTasks.map((t) => (
-        <UploadCard key={t.id} task={t} online={online} paired={paired} onPair={onPair} />
+        <UploadCard
+          key={t.id}
+          task={t}
+          online={online}
+          paired={paired}
+          speedBps={uploadLive.activeId === t.id ? uploadLive.speedBps : null}
+          onPair={onPair}
+        />
       ))}
       {visibleJobs.map((j) => (
         <JobCard
@@ -518,8 +535,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
-    gap: 3,
-    marginTop: -spacing.xs,
+    gap: 4,
+    minHeight: TOUCH_MIN,
+    paddingHorizontal: spacing.xs,
+    marginTop: -spacing.sm,
+    marginBottom: -spacing.sm,
   },
   detailToggleText: { fontSize: 12, fontWeight: '600', color: colors.stone },
   diagnosis: {

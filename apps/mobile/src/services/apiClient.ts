@@ -35,7 +35,20 @@ export const DEFAULT_TIMEOUT_MS = 15000;
 export const PAIRING_TIMEOUT_MS = 3000;
 export const CHUNK_TIMEOUT_MS = 120000;
 
-export type ClientErrorCode = 'ERR_NETWORK' | 'ERR_TIMEOUT' | 'ERR_BAD_RESPONSE';
+export type ClientErrorCode =
+  | 'ERR_NETWORK'
+  | 'ERR_TIMEOUT'
+  | 'ERR_ABORTED'
+  | 'ERR_LOCAL'
+  | 'ERR_DOWNLOAD_FAILED'
+  | 'ERR_BAD_RESPONSE';
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Registers a global callback triggered on HTTP 401 / ERR_UNAUTHORIZED (avoids circular imports). */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -54,6 +67,11 @@ export class ApiError extends Error {
   get isNetwork(): boolean {
     return this.code === 'ERR_NETWORK' || this.code === 'ERR_TIMEOUT';
   }
+
+  /** True when the caller explicitly cancelled the request via AbortSignal. */
+  get isAborted(): boolean {
+    return this.code === 'ERR_ABORTED';
+  }
 }
 
 function isEnvelope(value: unknown): value is ApiErrorEnvelope {
@@ -68,15 +86,23 @@ export interface RequestOptions {
   body?: BodyInit;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ApiClientOptions {
+  /** Whether HTTP 401 / ERR_UNAUTHORIZED should invoke the global unauthorized handler (default: true). */
+  notifyAuthError?: boolean;
 }
 
 export class ApiClient {
   readonly baseUrl: string;
   private readonly token: string;
+  private readonly notifyAuthError: boolean;
 
-  constructor(creds: Pick<NodeCredentials, 'baseUrl' | 'token'>) {
+  constructor(creds: Pick<NodeCredentials, 'baseUrl' | 'token'>, opts: ApiClientOptions = {}) {
     this.baseUrl = creds.baseUrl.replace(/\/+$/, '');
     this.token = creds.token;
+    this.notifyAuthError = opts.notifyAuthError ?? true;
   }
 
   /** Absolute URL for a Worker-relative path like `/vault/{id}/scene.ply`. */
@@ -102,9 +128,22 @@ export class ApiClient {
   }
 
   async request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+    if (opts.signal?.aborted) {
+      throw new ApiError(0, 'ERR_ABORTED', '请求已取消');
+    }
     const controller = new AbortController();
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    let callerAborted = false;
+    const onExternalAbort = (): void => {
+      callerAborted = true;
+      controller.abort();
+    };
+    opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     const headers: Record<string, string> = { Accept: 'application/json', ...this.authHeaders(), ...opts.headers };
     let body: BodyInit | undefined = opts.body;
     if (opts.json !== undefined) {
@@ -115,7 +154,10 @@ export class ApiClient {
     try {
       res = await fetch(this.resolve(path), { method: opts.method ?? 'GET', headers, body, signal: controller.signal });
     } catch (e) {
-      const aborted = controller.signal.aborted;
+      if (callerAborted || opts.signal?.aborted) {
+        throw new ApiError(0, 'ERR_ABORTED', '请求已取消');
+      }
+      const aborted = timedOut || controller.signal.aborted;
       throw new ApiError(
         0,
         aborted ? 'ERR_TIMEOUT' : 'ERR_NETWORK',
@@ -123,6 +165,7 @@ export class ApiClient {
       );
     } finally {
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onExternalAbort);
     }
     const text = await res.text();
     let data: unknown = null;
@@ -134,52 +177,63 @@ export class ApiClient {
       }
     }
     if (!res.ok) {
-      if (isEnvelope(data)) {
-        throw new ApiError(res.status, data.error.code, data.error.message, data.error.details ?? {});
+      const err = isEnvelope(data)
+        ? new ApiError(res.status, data.error.code, data.error.message, data.error.details ?? {})
+        : new ApiError(
+            res.status,
+            res.status === 401 ? 'ERR_UNAUTHORIZED' : res.status === 429 ? 'ERR_RATE_LIMITED' : 'ERR_BAD_RESPONSE',
+            `HTTP ${res.status}`,
+          );
+      if (this.notifyAuthError && (err.status === 401 || err.code === 'ERR_UNAUTHORIZED')) {
+        unauthorizedHandler?.();
       }
-      throw new ApiError(
-        res.status,
-        res.status === 401 ? 'ERR_UNAUTHORIZED' : res.status === 429 ? 'ERR_RATE_LIMITED' : 'ERR_BAD_RESPONSE',
-        `HTTP ${res.status}`,
-      );
+      throw err;
     }
     if (data === null) throw new ApiError(res.status, 'ERR_BAD_RESPONSE', '无法解析节点响应');
     return data as T;
   }
 
   // --- §2.2 health & pairing -------------------------------------------------
-  health(timeoutMs = PAIRING_TIMEOUT_MS): Promise<HealthResponse> {
-    return this.request<HealthResponse>('/api/health', { timeoutMs });
+  health(timeoutMs = PAIRING_TIMEOUT_MS, signal?: AbortSignal): Promise<HealthResponse> {
+    return this.request<HealthResponse>('/api/health', { timeoutMs, signal });
   }
 
-  pairingInfo(timeoutMs = PAIRING_TIMEOUT_MS): Promise<PairingInfo> {
-    return this.request<PairingInfo>('/api/pairing/info', { timeoutMs });
+  pairingInfo(timeoutMs = PAIRING_TIMEOUT_MS, signal?: AbortSignal): Promise<PairingInfo> {
+    return this.request<PairingInfo>('/api/pairing/info', { timeoutMs, signal });
   }
 
   // --- §2.3 chunked uploads --------------------------------------------------
-  initUpload(req: UploadInitRequest): Promise<UploadInitResponse> {
-    return this.request<UploadInitResponse>('/api/uploads/init', { method: 'POST', json: req });
+  initUpload(req: UploadInitRequest, signal?: AbortSignal): Promise<UploadInitResponse> {
+    return this.request<UploadInitResponse>('/api/uploads/init', { method: 'POST', json: req, signal });
   }
 
-  uploadStatus(uploadId: string): Promise<UploadStatusResponse> {
-    return this.request<UploadStatusResponse>(`/api/uploads/${encodeURIComponent(uploadId)}`);
+  uploadStatus(uploadId: string, signal?: AbortSignal): Promise<UploadStatusResponse> {
+    return this.request<UploadStatusResponse>(`/api/uploads/${encodeURIComponent(uploadId)}`, { signal });
   }
 
   /** Raw octet-stream PUT. RN's networking layer serialises Uint8Array bodies as binary. */
-  uploadChunk(uploadId: string, index: number, bytes: Uint8Array, chunkSha256: string): Promise<UploadChunkResponse> {
+  uploadChunk(
+    uploadId: string,
+    index: number,
+    bytes: Uint8Array,
+    chunkSha256: string,
+    signal?: AbortSignal,
+  ): Promise<UploadChunkResponse> {
     return this.request<UploadChunkResponse>(`/api/uploads/${encodeURIComponent(uploadId)}/chunk/${index}`, {
       method: 'PUT',
       body: bytes as unknown as BodyInit,
       headers: { 'Content-Type': 'application/octet-stream', 'X-Chunk-SHA256': chunkSha256 },
       timeoutMs: CHUNK_TIMEOUT_MS,
+      signal,
     });
   }
 
-  completeUpload(uploadId: string, sha256: string): Promise<UploadCompleteResponse> {
+  completeUpload(uploadId: string, sha256: string, signal?: AbortSignal): Promise<UploadCompleteResponse> {
     return this.request<UploadCompleteResponse>(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
       method: 'POST',
       json: { sha256 },
       timeoutMs: CHUNK_TIMEOUT_MS,
+      signal,
     });
   }
 
@@ -242,5 +296,5 @@ export class ApiClient {
 
 export function toApiError(e: unknown): ApiError {
   if (e instanceof ApiError) return e;
-  return new ApiError(0, 'ERR_NETWORK', e instanceof Error ? e.message : String(e));
+  return new ApiError(0, 'ERR_LOCAL', e instanceof Error ? e.message : String(e));
 }

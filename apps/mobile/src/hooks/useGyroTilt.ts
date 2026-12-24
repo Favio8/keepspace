@@ -10,16 +10,16 @@ import { Gyroscope } from 'expo-sensors';
 import { useEffect, useRef } from 'react';
 import { Animated, AppState } from 'react-native';
 
-const INTERVAL_MS = 33;
+const INTERVAL_MS = 50;
 const GAIN = 9; // px per rad of accumulated rotation
 const LEAK = 0.9; // per-sample decay toward center
 const SMOOTH = 0.25; // low-pass factor
 /** |ω| below this (rad/s) on both axes counts as "not rotating" (sensor noise floor). */
 const DEADBAND = 0.05;
 /** Output changes smaller than this (px) are not worth a frame. */
-const MIN_STEP_PX = 0.05;
+const MIN_STEP_PX = 0.25;
 
-export function useGyroTilt(enabled: boolean, maxOffset = 6): Animated.ValueXY {
+export function useGyroTilt(enabled: boolean, maxOffset = 6, paused = false): Animated.ValueXY {
   const tilt = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
 
   useEffect(() => {
@@ -37,6 +37,7 @@ export function useGyroTilt(enabled: boolean, maxOffset = 6): Animated.ValueXY {
     const start = async (): Promise<void> => {
       if (starting || sub) return;
       starting = true;
+      tilt.stopAnimation();
       try {
         if (!(await Gyroscope.isAvailableAsync()) || cancelled) return;
         Gyroscope.setUpdateInterval(INTERVAL_MS);
@@ -71,13 +72,13 @@ export function useGyroTilt(enabled: boolean, maxOffset = 6): Animated.ValueXY {
       sub = null;
     };
 
-    if (enabled) {
+    if (enabled && !paused) {
       void start();
-    } else {
+    } else if (!enabled) {
       Animated.spring(tilt, { toValue: { x: 0, y: 0 }, useNativeDriver: true }).start();
     }
     const appSub = AppState.addEventListener('change', (s) => {
-      if (!enabled) return;
+      if (!enabled || paused) return;
       if (s === 'active') {
         if (!sub) void start();
       } else stop();
@@ -87,7 +88,7 @@ export function useGyroTilt(enabled: boolean, maxOffset = 6): Animated.ValueXY {
       stop();
       appSub.remove();
     };
-  }, [enabled, maxOffset, tilt]);
+  }, [enabled, maxOffset, paused, tilt]);
 
   return tilt;
 }

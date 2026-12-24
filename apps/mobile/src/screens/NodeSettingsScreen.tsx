@@ -44,10 +44,10 @@ import {
   testAndSaveConnection,
   unpair,
 } from '../services/nodeService';
-import { bumpVault, deleteSpace, downloadSpace, syncAll, syncStore } from '../services/syncService';
+import { bumpVault, deleteSpace, deleteSpaceAssets, downloadSpace, syncAll, syncStore } from '../services/syncService';
 import { useStore } from '../state/store';
 import { dirtySpaceIds, listPendingSync } from '../storage/database';
-import { deleteSpaceAssets, listCachedSpaces, readManifest } from '../storage/localVault';
+import { listCachedSpaces } from '../storage/localVault';
 import { colors, mono, radius, shadow, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import type { EndpointKind, NodeEndpoint } from '../types/contracts';
 import type { CachedSpaceInfo } from '../types/local';
@@ -166,6 +166,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const [busyId, setBusyId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
+  const [checkingNow, setCheckingNow] = useState(false);
 
   const online = node.connection === 'online';
   const pairing = node.pairing;
@@ -300,6 +301,26 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     }
   };
 
+  const runManualCheck = useCallback(async () => {
+    if (checkingNow) return;
+    setCheckingNow(true);
+    try {
+      await checkNode({ detail: true, preferHome: true });
+      const st = nodeStore.get();
+      if (st.connection === 'online') {
+        const route = isHomeEndpointKind(st.activeKind) || st.activeKind === null ? '家庭局域网' : '远程连接';
+        showToast('电脑节点在线', { tone: 'success', detail: `当前通过${route}连接` });
+      } else {
+        showToast('暂时连不上电脑', {
+          tone: 'warn',
+          detail: st.lastError || '请确认电脑已启动 KeepSpace 且网络可达',
+        });
+      }
+    } finally {
+      setCheckingNow(false);
+    }
+  }, [checkingNow]);
+
   const clearAssets = (item: CachedSpaceInfo): void => {
     Alert.alert(
       `清除「${item.title}」的离线缓存？`,
@@ -313,8 +334,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             void (async () => {
               setBusyId(item.id);
               try {
-                const m = await readManifest(item.id);
-                const freed = m ? await deleteSpaceAssets(m) : 0;
+                const freed = await deleteSpaceAssets(item.id);
                 bumpVault();
                 showToast(`已释放 ${formatBytes(freed)}`, { detail: item.title });
               } finally {
@@ -348,8 +368,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               try {
                 for (const c of cache) {
                   if (!c.hasSplat) continue;
-                  const m = await readManifest(c.id);
-                  if (m) freed += await deleteSpaceAssets(m);
+                  freed += await deleteSpaceAssets(c.id);
                 }
                 bumpVault();
                 showToast(`已释放 ${formatBytes(freed)}`, { tone: 'success', detail: `${clearable} 个空间 · 封面与锚点已保留` });
@@ -546,8 +565,8 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                 <SmallBtn
                   icon="pulse-outline"
                   label="检测"
-                  onPress={() => void checkNode({ detail: true })}
-                  busy={node.connection === 'checking'}
+                  onPress={() => void runManualCheck()}
+                  busy={checkingNow || node.connection === 'checking'}
                 />
                 <SmallBtn icon="unlink-outline" label="解除" tone="danger" onPress={confirmUnpair} />
               </>

@@ -9,10 +9,14 @@
  * then rename over `manifest.json` (AC-05).
  */
 import * as FileSystem from 'expo-file-system';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { Image } from 'react-native';
 
 import { MANIFEST_LIMITS, type Manifest } from '../types/contracts';
 import type { CachedSpaceInfo } from '../types/local';
 import { randomId } from '../utils/ids';
+
+const MAX_PIN_PHOTO_EDGE = 2048;
 
 const ROOT = `${FileSystem.documentDirectory ?? 'file:///'}vault/`;
 const MANIFEST = 'manifest.json';
@@ -128,7 +132,7 @@ async function readJson(uri: string): Promise<unknown> {
   return JSON.parse(text) as unknown;
 }
 
-export async function readManifest(spaceId: string): Promise<Manifest | null> {
+async function readManifestUnlocked(spaceId: string, allowRecovery: boolean): Promise<Manifest | null> {
   const dir = spaceDir(spaceId);
   const main = `${dir}${MANIFEST}`;
   const tmp = `${dir}${MANIFEST_TMP}`;
@@ -138,12 +142,30 @@ export async function readManifest(spaceId: string): Promise<Manifest | null> {
       if (isManifest(parsed)) return parsed;
     }
     // Recovery path: a crash between "remove old" and "rename tmp" leaves only the tmp file.
-    if (await fileExists(tmp)) {
+    if (allowRecovery && (await fileExists(tmp))) {
       const parsed = await readJson(tmp);
       if (isManifest(parsed)) {
         await FileSystem.moveAsync({ from: tmp, to: main });
         return parsed;
       }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function readManifest(spaceId: string): Promise<Manifest | null> {
+  const dir = spaceDir(spaceId);
+  const main = `${dir}${MANIFEST}`;
+  try {
+    if (await fileExists(main)) {
+      const parsed = await readJson(main);
+      if (isManifest(parsed)) return parsed;
+    }
+    const tmp = `${dir}${MANIFEST_TMP}`;
+    if (await fileExists(tmp)) {
+      return await withManifestLock(spaceId, () => readManifestUnlocked(spaceId, true));
     }
   } catch {
     return null;
@@ -187,7 +209,7 @@ function withManifestLock<R>(spaceId: string, fn: () => Promise<R>): Promise<R> 
 
 export function updateManifest(spaceId: string, mutate: (current: Manifest) => Manifest): Promise<Manifest> {
   return withManifestLock(spaceId, async () => {
-    const current = await readManifest(spaceId);
+    const current = await readManifestUnlocked(spaceId, true);
     if (!current) throw new Error(`本地空间 ${spaceId} 不存在`);
     const next = mutate(current);
     await writeManifestAtomic(next);
@@ -198,7 +220,7 @@ export function updateManifest(spaceId: string, mutate: (current: Manifest) => M
 /** Writes `manifest` only when its persisted JSON differs from what is on disk (skips pull no-op churn). */
 export function writeManifestIfChanged(manifest: Manifest): Promise<boolean> {
   return withManifestLock(manifest.id, async () => {
-    const current = await readManifest(manifest.id);
+    const current = await readManifestUnlocked(manifest.id, true);
     if (current && JSON.stringify(toManifest(current)) === JSON.stringify(toManifest(manifest))) return false;
     await writeManifestAtomic(manifest);
     return true;
@@ -234,7 +256,9 @@ export async function listLocalManifests(): Promise<Manifest[]> {
 export async function localCoverUri(manifest: Manifest): Promise<string | null> {
   if (!manifest.assets.cover || !isSafeRelativePath(manifest.assets.cover)) return null;
   const uri = spaceFileUri(manifest.id, manifest.assets.cover);
-  return (await fileExists(uri)) ? uri : null;
+  if (!(await fileExists(uri))) return null;
+  const ver = manifest.reconstruction?.created_at;
+  return ver ? `${uri}?v=${encodeURIComponent(ver)}` : uri;
 }
 
 export async function hasLocalSplat(manifest: Manifest): Promise<boolean> {
@@ -249,14 +273,55 @@ export async function localAudioUri(manifest: Manifest): Promise<string | null> 
   return (await fileExists(uri)) ? uri : null;
 }
 
-/** Copies a picked photo into `vault/{id}/attachments/` and returns its manifest-relative path. */
+function probeImageSize(uri: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    Image.getSize(
+      uri,
+      (width, height) => resolve({ width, height }),
+      () => resolve(null),
+    );
+  });
+}
+
+/**
+ * Compresses & downscales a picked photo (max 2048px long edge, JPEG q=0.85) into
+ * `vault/{id}/attachments/` and returns its manifest-relative path. Falls back to raw copy
+ * if manipulation is unavailable for the input format.
+ */
 export async function importAttachment(spaceId: string, sourceUri: string): Promise<string> {
-  const extMatch = /\.(jpe?g|png|webp)(?:\?|$)/i.exec(sourceUri);
-  const ext = extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
-  const rel = `attachments/${randomId('att')}.${ext}`;
   await ensureDir(`${spaceDir(spaceId)}attachments/`);
-  await FileSystem.copyAsync({ from: sourceUri, to: spaceFileUri(spaceId, rel) });
-  return rel;
+  try {
+    const dims = await probeImageSize(sourceUri);
+    const ctx = ImageManipulator.manipulate(sourceUri);
+    let rendered: Awaited<ReturnType<typeof ctx.renderAsync>> | null = null;
+    try {
+      if (dims && Math.max(dims.width, dims.height) > MAX_PIN_PHOTO_EDGE) {
+        ctx.resize(
+          dims.width >= dims.height ? { width: MAX_PIN_PHOTO_EDGE } : { height: MAX_PIN_PHOTO_EDGE },
+        );
+      }
+      rendered = await ctx.renderAsync();
+      const saved = await rendered.saveAsync({ compress: 0.85, format: SaveFormat.JPEG });
+      const rel = `attachments/${randomId('att')}.jpg`;
+      const dest = spaceFileUri(spaceId, rel);
+      try {
+        await FileSystem.moveAsync({ from: saved.uri, to: dest });
+      } catch {
+        await FileSystem.copyAsync({ from: saved.uri, to: dest });
+        await FileSystem.deleteAsync(saved.uri, { idempotent: true }).catch(() => undefined);
+      }
+      return rel;
+    } finally {
+      rendered?.release();
+      ctx.release();
+    }
+  } catch {
+    const extMatch = /\.(jpe?g|png|webp)(?:\?|$)/i.exec(sourceUri);
+    const ext = extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
+    const rel = `attachments/${randomId('att')}.${ext}`;
+    await FileSystem.copyAsync({ from: sourceUri, to: spaceFileUri(spaceId, rel) });
+    return rel;
+  }
 }
 
 export async function deleteAttachmentFile(spaceId: string, rel: string): Promise<void> {
@@ -311,7 +376,9 @@ async function dirSize(uri: string): Promise<number> {
   if (!info.exists) return 0;
   if (!info.isDirectory) return info.size;
   const children = await FileSystem.readDirectoryAsync(uri);
-  const sizes = await Promise.all(children.map((name) => dirSize(`${uri.replace(/\/?$/, '/')}${name}`)));
+  const sizes = await Promise.all(
+    children.map((name) => dirSize(`${uri.replace(/\/?$/, '/')}${encodeURIComponent(name)}`)),
+  );
   return sizes.reduce((a, b) => a + b, 0);
 }
 

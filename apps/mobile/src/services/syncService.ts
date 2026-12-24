@@ -24,6 +24,7 @@ import {
   clearAllForSpace,
   clearDirty,
   clearPinChanges,
+  dirtyKindsForSpace,
   dirtySpaceIds,
   listPendingAttachments,
   listPendingSync,
@@ -33,6 +34,7 @@ import {
   type PinChangeRow,
 } from '../storage/database';
 import {
+  deleteSpaceAssets as deleteLocalSpaceAssets,
   deleteSpaceCache,
   ensureDir,
   fileExists,
@@ -64,8 +66,8 @@ import {
   resolveAttachmentRemap,
   withSpaceLock,
 } from '../utils/spaceLock';
-import { toApiError, type ApiClient } from './apiClient';
-import { getClient, isCaptureActive, isOnline, onNodeOnline, onNodeUnpair } from './nodeService';
+import { ApiError, toApiError, type ApiClient } from './apiClient';
+import { getClient, isCaptureActive, isOnline, onNodeOnline, onNodeUnpair, reportUnauthorized } from './nodeService';
 import { releaseTasksForJob, uploadStore } from './uploadQueue';
 
 export { recordAttachmentRemap, resolveAttachmentRemap, withSpaceLock };
@@ -76,6 +78,10 @@ export const AUTO_SPLAT_MAX_BYTES = 35 * 1024 * 1024;
 const STALE_PENDING_MS = 2 * 60 * 1000;
 /** Rough lower bound for an SH-degree-0 binary PLY when the node does not report a size. */
 const PLY_BYTES_PER_SPLAT = 68;
+/** Minimum free storage buffer kept on disk before downloading a large splat. */
+const SPLAT_DISK_BUFFER_BYTES = 100 * 1024 * 1024;
+/** Number of spaces whose metadata is pulled in parallel during `pullSpaces`. */
+const PULL_CONCURRENCY = 4;
 
 export interface SyncState {
   syncing: boolean;
@@ -85,7 +91,8 @@ export interface SyncState {
   jobs: JobStatus[];
   /** Incremented whenever local Vault content changes; screens reload on change. */
   vaultVersion: number;
-  downloading: string | null;
+  /** Set of space IDs currently downloading a splat. */
+  downloading: ReadonlySet<string>;
   /** Remote splat size (bytes) for spaces whose splat was too large to auto-download. */
   deferredSplatBytes: Record<string, number>;
 }
@@ -97,9 +104,18 @@ export const syncStore = createStore<SyncState>({
   remote: [],
   jobs: [],
   vaultVersion: 0,
-  downloading: null,
+  downloading: new Set<string>(),
   deferredSplatBytes: {},
 });
+
+function setDownloading(spaceId: string, active: boolean): void {
+  const prev = syncStore.get().downloading;
+  if (active === prev.has(spaceId)) return;
+  const next = new Set(prev);
+  if (active) next.add(spaceId);
+  else next.delete(spaceId);
+  syncStore.set({ downloading: next });
+}
 
 export function bumpVault(): void {
   syncStore.set((prev) => ({ vaultVersion: prev.vaultVersion + 1 }));
@@ -187,6 +203,22 @@ function isTransient(e: unknown): boolean {
   return err.isNetwork || err.status === 502 || err.status === 503 || err.status === 504;
 }
 
+/** Auth invalid or rate limited: abort immediately instead of hammering every space in the loop. */
+function isAuthOrRateLimit(e: unknown): boolean {
+  const err = toApiError(e);
+  return err.status === 401 || err.code === 'ERR_UNAUTHORIZED' || err.status === 429 || err.code === 'ERR_RATE_LIMITED';
+}
+
+function handleAbortableSyncError(e: unknown): ApiError | null {
+  if (isAuthOrRateLimit(e)) {
+    const err = toApiError(e);
+    if (err.status === 401 || err.code === 'ERR_UNAUTHORIZED') reportUnauthorized();
+    return err;
+  }
+  if (isTransient(e)) return toApiError(e);
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // pin merge
 // ---------------------------------------------------------------------------
@@ -228,52 +260,65 @@ function changeMap(rows: PinChangeRow[]): Map<string, PinChangeOp> {
 // ---------------------------------------------------------------------------
 
 async function pushAttachments(client: ApiClient, spaceId: string): Promise<number> {
-  const rows = await listPendingAttachments(spaceId);
-  let renamedCount = 0;
-  for (const row of rows) {
-    const manifest = await readManifest(spaceId);
-    const referenced = manifest?.pins.some((p) => p.photos.includes(row.localPath)) ?? false;
-    const uri = spaceFileUri(spaceId, row.localPath);
-    if (!(await fileExists(uri))) {
-      await removePendingAttachment(spaceId, row.localPath);
-      continue;
-    }
-    if (!referenced) {
-      // A pin save registers the photo before it writes the manifest; give it time to land.
-      if (Date.now() - Date.parse(row.createdAt) > STALE_PENDING_MS) {
+  let uploadedTotal = 0;
+  // Loop until no referenced pending attachments remain (covers photos added mid-push).
+  for (let pass = 0; pass < 5; pass += 1) {
+    const rows = await listPendingAttachments(spaceId);
+    if (rows.length === 0) break;
+    let progressed = 0;
+    for (const row of rows) {
+      const manifest = await readManifest(spaceId);
+      const referenced = manifest?.pins.some((p) => p.photos.includes(row.localPath)) ?? false;
+      const uri = spaceFileUri(spaceId, row.localPath);
+      if (!(await fileExists(uri))) {
         await removePendingAttachment(spaceId, row.localPath);
+        continue;
       }
-      continue;
-    }
-    const filename = row.localPath.split('/').pop() ?? 'photo.jpg';
-    const res = await client.uploadAttachment(spaceId, uri, filename, mimeFor(filename));
-    await withSpaceLock(spaceId, async () => {
-      if (res.path !== row.localPath && isSafeRelativePath(res.path)) {
-        // Align the local file name with the Worker's canonical path, record the remap so any
-        // in-flight pin edit holding the old path does not delete or break it, then rewrite pins.
-        if (await fileExists(uri)) {
-          await renameAttachment(spaceId, row.localPath, res.path);
+      if (!referenced) {
+        // A pin save registers the photo before it writes the manifest; give it time to land.
+        if (Date.now() - Date.parse(row.createdAt) > STALE_PENDING_MS) {
+          await removePendingAttachment(spaceId, row.localPath);
         }
-        recordAttachmentRemap(spaceId, row.localPath, res.path);
-        await updateManifest(spaceId, (m) => ({
-          ...m,
-          pins: m.pins.map((p) => ({
-            ...p,
-            photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)),
-          })),
-        }));
-        renamedCount += 1;
+        continue;
       }
-      await removePendingAttachment(spaceId, row.localPath);
-    });
+      const filename = row.localPath.split('/').pop() ?? 'photo.jpg';
+      const res = await client.uploadAttachment(spaceId, uri, filename, mimeFor(filename));
+      await withSpaceLock(spaceId, async () => {
+        if (res.path !== row.localPath && isSafeRelativePath(res.path)) {
+          // Align the local file name with the Worker's canonical path, record the remap so any
+          // in-flight pin edit holding the old path does not delete or break it, then rewrite pins.
+          if (await fileExists(uri)) {
+            await renameAttachment(spaceId, row.localPath, res.path);
+          }
+          recordAttachmentRemap(spaceId, row.localPath, res.path);
+          await updateManifest(spaceId, (m) => ({
+            ...m,
+            pins: m.pins.map((p) => ({
+              ...p,
+              photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)),
+            })),
+          }));
+        }
+        await removePendingAttachment(spaceId, row.localPath);
+      });
+      progressed += 1;
+      uploadedTotal += 1;
+    }
+    if (progressed === 0) break;
   }
-  return renamedCount;
+  return uploadedTotal;
 }
 
-async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<void> {
+async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<boolean> {
   const manifest = await readManifest(spaceId);
-  if (!manifest) return;
+  if (!manifest) return true;
+  // Never push pins that still reference an un-uploaded local attachment path.
+  const pendingAtts = new Set((await listPendingAttachments(spaceId)).map((r) => r.localPath));
+  if (pendingAtts.size > 0 && manifest.pins.some((p) => p.photos.some((ph) => pendingAtts.has(ph)))) {
+    return false;
+  }
   const logged = await listPinChanges(spaceId);
+  const pushRev = Math.max(row.rev, ...logged.map((c) => c.rev));
   // Dirty flags written by an older build have no change log: treat every local pin as edited,
   // which keeps both sides' pins (union) instead of dropping Desktop-added ones.
   const changes =
@@ -286,10 +331,11 @@ async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow)
 
   // Mirror what the node stored, re-applying only edits made while this push was in flight.
   await withSpaceLock(spaceId, async () => {
-    const later = (await listPinChanges(spaceId)).filter((c) => c.updatedAt > row.updatedAt);
+    const later = (await listPinChanges(spaceId)).filter((c) => c.rev > pushRev);
     await updateManifest(spaceId, (m) => ({ ...m, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
-    await clearPinChanges(spaceId, row.updatedAt);
+    await clearPinChanges(spaceId, pushRev);
   });
+  return true;
 }
 
 /** Pushes one space. Throws on failure; the caller decides whether that is fatal. */
@@ -303,7 +349,8 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
   }
   for (const row of rows) {
     if (row.kind === 'pins') {
-      await pushPins(client, spaceId, row);
+      const ok = await pushPins(client, spaceId, row);
+      if (!ok) continue;
     } else if (row.kind === 'camera') {
       const latest = (await readManifest(spaceId)) ?? manifest;
       await client.patchSpace(spaceId, { initial_camera: latest.initial_camera });
@@ -311,7 +358,7 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
       const latest = (await readManifest(spaceId)) ?? manifest;
       await client.patchSpace(spaceId, { title: latest.title, location: latest.location });
     }
-    await clearDirty(spaceId, row.kind, row.updatedAt);
+    await clearDirty(spaceId, row.kind, row.rev);
     pushed += 1;
   }
   return pushed;
@@ -338,7 +385,8 @@ export async function pushDirty(client: ApiClient): Promise<PushResult> {
         rows.filter((r) => r.spaceId === spaceId),
       );
     } catch (e) {
-      if (isTransient(e)) throw toApiError(e);
+      const fatal = handleAbortableSyncError(e);
+      if (fatal) throw fatal;
       if (isNotFound(e)) {
         await clearAllForSpace(spaceId);
         result.dropped.push(spaceId);
@@ -374,6 +422,17 @@ function parseContentLength(headers: Record<string, string> | undefined): number
   return null;
 }
 
+function hasNonIdentityEncoding(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-encoding') {
+      const enc = String(v).trim().toLowerCase();
+      if (enc && enc !== 'identity') return true;
+    }
+  }
+  return false;
+}
+
 async function download(
   client: ApiClient,
   remotePath: string,
@@ -385,16 +444,17 @@ async function download(
   const dir = destUri.slice(0, destUri.lastIndexOf('/') + 1);
   await ensureDir(dir);
   if (cancel?.cancelled) throw new DownloadCancelledError();
+  const headers = { ...client.authHeaders(), 'Accept-Encoding': 'identity' };
   let promoted = false;
   try {
     let res: FileSystem.FileSystemDownloadResult | undefined;
     if (!onProgress && !cancel) {
-      res = await FileSystem.downloadAsync(client.resolve(remotePath), tmp, { headers: client.authHeaders() });
+      res = await FileSystem.downloadAsync(client.resolve(remotePath), tmp, { headers });
     } else {
       const task = FileSystem.createDownloadResumable(
         client.resolve(remotePath),
         tmp,
-        { headers: client.authHeaders() },
+        { headers },
         (d) => {
           const total = d.totalBytesExpectedToWrite > 0 ? d.totalBytesExpectedToWrite : null;
           onProgress?.({
@@ -418,16 +478,25 @@ async function download(
       if (cancel?.cancelled || !res) throw new DownloadCancelledError();
     }
     if (res.status < 200 || res.status >= 300) {
-      throw new Error(`下载失败 HTTP ${res.status}: ${remotePath}`);
+      const code =
+        res.status === 404
+          ? 'ERR_NOT_FOUND'
+          : res.status === 401
+            ? 'ERR_UNAUTHORIZED'
+            : res.status === 429
+              ? 'ERR_RATE_LIMITED'
+              : 'ERR_DOWNLOAD_FAILED';
+      if (res.status === 401) reportUnauthorized();
+      throw new ApiError(res.status, code, `下载失败 HTTP ${res.status}: ${remotePath}`);
     }
     const stat = await FileSystem.getInfoAsync(tmp);
     const actualSize = stat.exists && !stat.isDirectory ? stat.size : 0;
     if (actualSize <= 0) {
-      throw new Error(`下载文件为空: ${remotePath}`);
+      throw new ApiError(0, 'ERR_DOWNLOAD_FAILED', `下载文件为空: ${remotePath}`);
     }
     const expectedLen = parseContentLength(res.headers);
-    if (expectedLen !== null && actualSize !== expectedLen) {
-      throw new Error(`下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`);
+    if (expectedLen !== null && !hasNonIdentityEncoding(res.headers) && actualSize !== expectedLen) {
+      throw new ApiError(0, 'ERR_DOWNLOAD_FAILED', `下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`);
     }
     try {
       // Android rename(2) atomically replaces destUri; fall back to delete+move where refused.
@@ -510,9 +579,39 @@ export interface DownloadOptions {
   cancel?: CancelToken;
 }
 
-// Per-space download serialization + deduplication for concurrent auto downloads.
+// Per-space download serialization + deduplication + cancellation for delete/clear operations.
 const spaceDownloadLocks = new Map<string, Promise<unknown>>();
 const inflightAutoDownloads = new Map<string, Promise<{ manifest: Manifest; changed: boolean }>>();
+const activeDownloadCancels = new Map<string, Set<CancelHandle>>();
+
+function cancelActiveDownloads(spaceId: string): void {
+  const handles = activeDownloadCancels.get(spaceId);
+  if (!handles) return;
+  for (const h of handles) h.cancel();
+}
+
+function registerDownloadCancel(spaceId: string, parent?: CancelToken): { handle: CancelHandle; dispose: () => void } {
+  const handle = createCancelHandle();
+  if (parent?.cancelled) handle.cancel();
+  const offParent = parent?.onCancel(() => handle.cancel());
+  let set = activeDownloadCancels.get(spaceId);
+  if (!set) {
+    set = new Set();
+    activeDownloadCancels.set(spaceId, set);
+  }
+  set.add(handle);
+  return {
+    handle,
+    dispose: () => {
+      offParent?.();
+      const cur = activeDownloadCancels.get(spaceId);
+      if (cur) {
+        cur.delete(handle);
+        if (cur.size === 0) activeDownloadCancels.delete(spaceId);
+      }
+    },
+  };
+}
 
 function withSpaceDownloadLock<R>(spaceId: string, fn: () => Promise<R>): Promise<R> {
   const prev = spaceDownloadLocks.get(spaceId) ?? Promise.resolve();
@@ -523,6 +622,20 @@ function withSpaceDownloadLock<R>(spaceId: string, fn: () => Promise<R>): Promis
     if (spaceDownloadLocks.get(spaceId) === tail) spaceDownloadLocks.delete(spaceId);
   });
   return run;
+}
+
+async function assertEnoughDiskSpace(requiredBytes: number | null): Promise<void> {
+  try {
+    const free = await FileSystem.getFreeDiskStorageAsync();
+    if (!Number.isFinite(free) || free <= 0) return;
+    const minNeeded = (requiredBytes ?? 0) + SPLAT_DISK_BUFFER_BYTES;
+    if (free < minNeeded) {
+      throw new ApiError(0, 'ERR_LOCAL', '手机存储空间不足，请清理后重试');
+    }
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    // Platform does not expose free storage; proceed best-effort.
+  }
 }
 
 /** Downloads a space's metadata (+ splat when allowed) into the phone Vault. */
@@ -559,106 +672,137 @@ async function downloadSpaceTrackedImpl(
 ): Promise<{ manifest: Manifest; changed: boolean }> {
   const force = opts.force ?? false;
   const splatMode = opts.splat ?? 'auto';
+  const { handle: dlCancel, dispose: disposeCancel } = registerDownloadCancel(spaceId, opts.cancel);
   let changed = false;
-  const detail = await client.getSpace(spaceId);
-  const manifest = toManifest(detail);
-  const local = await readManifest(spaceId);
-  const rebuilt = local !== null && local.reconstruction.created_at !== manifest.reconstruction.created_at;
-  await ensureDir(spaceDir(spaceId));
+  try {
+    if (dlCancel.cancelled) throw new DownloadCancelledError();
+    const detail = await client.getSpace(spaceId);
+    if (dlCancel.cancelled) throw new DownloadCancelledError();
+    const manifest = toManifest(detail);
+    const local = await readManifest(spaceId);
+    const rebuilt = local !== null && local.reconstruction.created_at !== manifest.reconstruction.created_at;
+    await ensureDir(spaceDir(spaceId));
 
-  // Re-reconstruction may switch formats (scene.ply -> scene.spz): drop the superseded files.
-  if (local && local.assets.splat !== manifest.assets.splat) {
-    await deleteLocal(spaceId, local.assets.splat);
-    changed = true;
-  }
-  if (local && local.assets.ambient_audio && local.assets.ambient_audio !== manifest.assets.ambient_audio) {
-    await deleteLocal(spaceId, local.assets.ambient_audio);
-    changed = true;
-  }
-
-  // Lightweight metadata: always mirrored.
-  const light: Array<{ rel: string | null; remote: string | null }> = [
-    { rel: manifest.assets.cover, remote: detail.urls.cover },
-    { rel: manifest.assets.ambient_audio, remote: detail.urls.ambient_audio },
-  ];
-  for (const a of light) {
-    if (!a.rel || !a.remote || !isSafeRelativePath(a.rel)) continue;
-    const dest = spaceFileUri(spaceId, a.rel);
-    if (force || rebuilt || !(await fileExists(dest))) {
-      await download(client, a.remote, dest);
+    // Re-reconstruction may switch formats (scene.ply -> scene.spz): drop the superseded files.
+    if (local && local.assets.splat !== manifest.assets.splat) {
+      await deleteLocal(spaceId, local.assets.splat);
       changed = true;
     }
-  }
+    if (local && local.assets.ambient_audio && local.assets.ambient_audio !== manifest.assets.ambient_audio) {
+      await deleteLocal(spaceId, local.assets.ambient_audio);
+      changed = true;
+    }
 
-  // Splat: size-gated in auto mode.
-  const splatRel = manifest.assets.splat;
-  if (isSafeRelativePath(splatRel) && detail.urls.splat) {
-    const dest = spaceFileUri(spaceId, splatRel);
-    const have = await fileExists(dest);
-    if (force || rebuilt || !have) {
-      let allowed = splatMode === 'always';
-      let size: number | null = null;
-      if (!allowed) {
-        size = await probeRemoteSize(client, detail.urls.splat);
-        if (size === null && !/\.spz$/i.test(splatRel)) {
-          size = manifest.reconstruction.splat_count * PLY_BYTES_PER_SPLAT;
-        }
-        allowed = size === null || size <= AUTO_SPLAT_MAX_BYTES;
-      }
-      if (allowed) {
-        syncStore.set({ downloading: spaceId });
-        try {
-          await download(client, detail.urls.splat, dest, opts.onProgress, opts.cancel);
-        } finally {
-          syncStore.set({ downloading: null });
-        }
+    // Lightweight metadata: always mirrored.
+    const light: Array<{ rel: string | null; remote: string | null }> = [
+      { rel: manifest.assets.cover, remote: detail.urls.cover },
+      { rel: manifest.assets.ambient_audio, remote: detail.urls.ambient_audio },
+    ];
+    for (const a of light) {
+      if (!a.rel || !a.remote || !isSafeRelativePath(a.rel)) continue;
+      const dest = spaceFileUri(spaceId, a.rel);
+      if (force || rebuilt || !(await fileExists(dest))) {
+        await download(client, a.remote, dest, undefined, dlCancel);
         changed = true;
-        setDeferred(spaceId, null);
-      } else {
-        // Stale geometry no longer matches the rebuilt camera / pins: don't show it.
-        if (rebuilt && have) {
-          await deleteLocal(spaceId, splatRel);
-          changed = true;
-        }
-        setDeferred(spaceId, size);
       }
-    } else {
-      setDeferred(spaceId, null);
     }
-  }
 
-  // Pin photos: existence checks in parallel, downloads only for what is missing.
-  const photos = manifest.pins.flatMap((pin) => pin.photos).filter((p) => isSafeRelativePath(p));
-  const missing = force
-    ? photos
-    : (
-        await Promise.all(photos.map(async (p) => ((await fileExists(spaceFileUri(spaceId, p))) ? null : p)))
-      ).filter((p): p is string => p !== null);
-  for (const photo of missing) {
-    try {
-      await download(client, vaultPath(spaceId, photo), spaceFileUri(spaceId, photo));
-      changed = true;
-    } catch {
-      // A missing attachment must not block the whole space from being cached.
+    // Splat: size-gated in auto mode, with free-disk pre-check before downloading.
+    const splatRel = manifest.assets.splat;
+    if (isSafeRelativePath(splatRel) && detail.urls.splat) {
+      const dest = spaceFileUri(spaceId, splatRel);
+      const have = await fileExists(dest);
+      if (force || rebuilt || !have) {
+        let allowed = splatMode === 'always';
+        let size: number | null = syncStore.get().deferredSplatBytes[spaceId] ?? null;
+        if (!allowed || size === null) {
+          size = await probeRemoteSize(client, detail.urls.splat);
+          if (size === null && !/\.spz$/i.test(splatRel)) {
+            size = manifest.reconstruction.splat_count * PLY_BYTES_PER_SPLAT;
+          }
+          if (!allowed) allowed = size === null || size <= AUTO_SPLAT_MAX_BYTES;
+        }
+        if (allowed) {
+          await assertEnoughDiskSpace(size);
+          setDownloading(spaceId, true);
+          try {
+            await download(client, detail.urls.splat, dest, opts.onProgress, dlCancel);
+          } finally {
+            setDownloading(spaceId, false);
+          }
+          changed = true;
+          setDeferred(spaceId, null);
+        } else {
+          // Stale geometry no longer matches the rebuilt camera / pins: don't show it.
+          if (rebuilt && have) {
+            await deleteLocal(spaceId, splatRel);
+            changed = true;
+          }
+          setDeferred(spaceId, size);
+        }
+      } else {
+        setDeferred(spaceId, null);
+      }
     }
+
+    // Pin photos: existence checks in parallel, downloads only for what is missing.
+    const photos = manifest.pins.flatMap((pin) => pin.photos).filter((p) => isSafeRelativePath(p));
+    const missing = force
+      ? photos
+      : (
+          await Promise.all(photos.map(async (p) => ((await fileExists(spaceFileUri(spaceId, p))) ? null : p)))
+        ).filter((p): p is string => p !== null);
+    for (const photo of missing) {
+      if (dlCancel.cancelled) throw new DownloadCancelledError();
+      try {
+        await download(client, vaultPath(spaceId, photo), spaceFileUri(spaceId, photo), undefined, dlCancel);
+        changed = true;
+      } catch (e) {
+        if (isDownloadCancelled(e)) throw e;
+        // A missing attachment must not block the whole space from being cached.
+      }
+    }
+
+    let finalManifest = manifest;
+    await withSpaceLock(spaceId, async () => {
+      if (dlCancel.cancelled) throw new DownloadCancelledError();
+      // Re-check dirty state under lock right before writing manifest.json. Even when dirty,
+      // merge non-dirty remote fields (assets, reconstruction, and non-dirty camera/meta) into
+      // local manifest.json so rebuilt splat pointers never dangle, while keeping local pins intact.
+      const [dirtyKinds, pendingAtts] = await Promise.all([
+        dirtyKindsForSpace(spaceId),
+        listPendingAttachments(spaceId),
+      ]);
+      const isDirty = dirtyKinds.size > 0 || pendingAtts.length > 0;
+      if (isDirty) {
+        const cur = await readManifest(spaceId);
+        if (cur) {
+          const merged: Manifest = {
+            ...cur,
+            assets: manifest.assets,
+            reconstruction: manifest.reconstruction,
+            initial_camera: dirtyKinds.has('camera') ? cur.initial_camera : manifest.initial_camera,
+            title: dirtyKinds.has('meta') ? cur.title : manifest.title,
+            location: dirtyKinds.has('meta') ? cur.location : manifest.location,
+            pins: cur.pins,
+          };
+          if (await writeManifestIfChanged(merged)) changed = true;
+          finalManifest = merged;
+          return;
+        }
+      }
+      if (await writeManifestIfChanged(manifest)) changed = true;
+      try {
+        const pending = new Set(pendingAtts.map((r) => r.localPath));
+        if ((await pruneAttachments(manifest, pending)) > 0) changed = true;
+      } catch {
+        // Pruning is housekeeping only.
+      }
+    });
+    return { manifest: finalManifest, changed };
+  } finally {
+    disposeCancel();
   }
-  let finalManifest = manifest;
-  await withSpaceLock(spaceId, async () => {
-    // Re-check dirty state under lock right before overwriting manifest.json so edits made
-    // while assets were downloading are never clobbered.
-    if ((await dirtySpaceIds()).has(spaceId)) {
-      finalManifest = (await readManifest(spaceId)) ?? manifest;
-      return;
-    }
-    if (await writeManifestIfChanged(manifest)) changed = true;
-    try {
-      const pending = new Set((await listPendingAttachments(spaceId)).map((r) => r.localPath));
-      if ((await pruneAttachments(manifest, pending)) > 0) changed = true;
-    } catch {
-      // Pruning is housekeeping only.
-    }
-  });
-  return { manifest: finalManifest, changed };
 }
 
 export interface PullResult {
@@ -667,24 +811,41 @@ export interface PullResult {
   changed: boolean;
 }
 
-/** Returns non-fatal per-space failures; throws only when the node becomes unreachable. */
+/** Returns non-fatal per-space failures; throws only when the node becomes unreachable or auth fails. */
 export async function pullSpaces(client: ApiClient): Promise<PullResult> {
   const list = await client.listSpaces();
   if (!sameJson(syncStore.get().remote, list.spaces)) syncStore.set({ remote: list.spaces });
   const dirty = await dirtySpaceIds();
+  const candidates = list.spaces.filter((s) => !dirty.has(s.id));
   const failures: string[] = [];
   let changed = false;
-  for (const summary of list.spaces) {
-    if (dirty.has(summary.id)) continue;
-    // downloadSpace only fetches JSON + files that are missing or were re-reconstructed,
-    // so running it for every space keeps desktop-side pin/title edits in sync cheaply.
-    try {
-      if ((await downloadSpaceTracked(client, summary.id)).changed) changed = true;
-    } catch (e) {
-      if (isTransient(e)) throw toApiError(e);
-      failures.push(`${summary.title}: ${toApiError(e).message}`);
+  let fatalError: ApiError | null = null;
+  let cursor = 0;
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (fatalError) return;
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= candidates.length) return;
+      const summary = candidates[idx];
+      try {
+        if ((await downloadSpaceTracked(client, summary.id)).changed) changed = true;
+      } catch (e) {
+        if (isDownloadCancelled(e)) continue;
+        const fatal = handleAbortableSyncError(e);
+        if (fatal) {
+          if (!fatalError) fatalError = fatal;
+          return;
+        }
+        failures.push(`${summary.title}: ${toApiError(e).message}`);
+      }
     }
-  }
+  };
+
+  const workerCount = Math.min(PULL_CONCURRENCY, candidates.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (fatalError) throw fatalError;
   return { failures, changed };
 }
 
@@ -730,8 +891,8 @@ export function syncAll(): Promise<void> {
 
 /**
  * Deletes a space from the phone and (optionally) from the paired node via
- * `DELETE /api/spaces/{id}`. A 404 on the node counts as already deleted; 409 ERR_SPACE_BUSY
- * (active reconstruction) is rethrown untouched so the caller can explain it.
+ * `DELETE /api/spaces/{id}`. Cancels any in-flight download and serializes with
+ * `withSpaceDownloadLock` + `withSpaceLock` so background pulls never resurrect deleted files.
  */
 export async function deleteSpace(spaceId: string, opts: { remote: boolean }): Promise<void> {
   if (opts.remote) {
@@ -744,11 +905,30 @@ export async function deleteSpace(spaceId: string, opts: { remote: boolean }): P
     }
     syncStore.set((prev) => ({ remote: prev.remote.filter((r) => r.id !== spaceId) }));
   }
-  await deleteSpaceCache(spaceId);
-  await clearAllForSpace(spaceId);
-  clearAttachmentRemaps(spaceId);
-  setDeferred(spaceId, null);
+  cancelActiveDownloads(spaceId);
+  await withSpaceDownloadLock(spaceId, () =>
+    withSpaceLock(spaceId, async () => {
+      await deleteSpaceCache(spaceId);
+      await clearAllForSpace(spaceId);
+      clearAttachmentRemaps(spaceId);
+      setDeferred(spaceId, null);
+    }),
+  );
   bumpVault();
+}
+
+/**
+ * Cancels any in-flight download and removes heavy local assets (splat + ambient audio) for a
+ * space under `withSpaceDownloadLock` + `withSpaceLock`. Returns bytes freed.
+ */
+export async function deleteSpaceAssets(spaceId: string): Promise<number> {
+  cancelActiveDownloads(spaceId);
+  return withSpaceDownloadLock(spaceId, () =>
+    withSpaceLock(spaceId, async () => {
+      const m = await readManifest(spaceId);
+      return m ? deleteLocalSpaceAssets(m) : 0;
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------

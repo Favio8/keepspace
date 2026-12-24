@@ -23,16 +23,16 @@ type MotionMode = 'pending' | 'full' | 'reduced';
 
 const EASE = Easing.bezier(0.16, 1, 0.3, 1);
 
-const PLANE_MS = 1080;
-const PLANE_FADE_MS = 380;
-const SETTLE_DELAY_MS = 1120;
-const SETTLE_MS = 680;
-const WORDMARK_DELAY_MS = 1000;
-const TAGLINE_DELAY_MS = 1320;
-const TEXT_MS = 920;
-const GLOW_MS = 900;
-/** Tagline settles at 2240 ms; hold ~200 ms more so it breathes before the exit. */
-const ENTRANCE_HOLD_MS = 2450;
+const PLANE_MS = 580;
+const PLANE_FADE_MS = 260;
+const SETTLE_DELAY_MS = 560;
+const SETTLE_MS = 380;
+const WORDMARK_DELAY_MS = 460;
+const TAGLINE_DELAY_MS = 620;
+const TEXT_MS = 380;
+const GLOW_MS = 520;
+/** Tagline settles at 1000 ms; exit promptly at 1050 ms for snappy cold-start TTI. */
+const ENTRANCE_HOLD_MS = 1050;
 const EXIT_MS = 320;
 const REDUCED_FADE_MS = 260;
 const REDUCED_MIN_MS = 600;
@@ -61,7 +61,7 @@ const PLANES: readonly PlaneSpec[] = [
     fill: colors.brandPillar,
     fromX: 0,
     fromY: -88,
-    delay: 80,
+    delay: 40,
   },
   {
     // Plane 2: upper warm stone wing, +30° (up-right) long axis.
@@ -70,7 +70,7 @@ const PLANES: readonly PlaneSpec[] = [
     fill: colors.brandWing,
     fromX: 82,
     fromY: -47.34,
-    delay: 260,
+    delay: 140,
   },
   {
     // Plane 3: lower amber floor, -30° (down-right) long axis.
@@ -79,7 +79,7 @@ const PLANES: readonly PlaneSpec[] = [
     fill: colors.brandFloor,
     fromX: 82,
     fromY: 47.34,
-    delay: 440,
+    delay: 240,
   },
 ];
 

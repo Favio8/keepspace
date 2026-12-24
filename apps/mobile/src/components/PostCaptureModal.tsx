@@ -24,9 +24,13 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { isOnline, nodeStore } from '../services/nodeService';
-import { useStore } from '../state/store';
 import { enqueueCapture } from '../services/uploadQueue';
+import { useStore } from '../state/store';
+import { getSetting, setSetting } from '../storage/database';
 import { colors, mono, radius, spacing, type } from '../theme/tokens';
+
+const CACHED_ENGINES_KEY = 'node_available_engines';
+const CACHED_DEFAULT_ENGINE_KEY = 'node_default_engine';
 import { MANIFEST_LIMITS, UPLOAD_LIMITS, type CapturePreset, type EngineName, type SpaceLocation } from '../types/contracts';
 import { defaultCaptureTitle, formatBytes, formatSeconds, isoWithOffset } from '../utils/format';
 import { showToast } from './Toast';
@@ -115,10 +119,51 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   const [extractAudio, setExtractAudio] = useState(true);
   const [preset, setPreset] = useState<CapturePreset>('balanced');
   const [engine, setEngine] = useState<EngineName | null>(null);
-  const { availableEngines, nodeDefault } = useStore(nodeStore, (s) => ({
-    availableEngines: s.pairing?.available_engines ?? EMPTY,
-    nodeDefault: s.health?.engine ?? s.pairing?.engine ?? null,
+  const [cachedEngines, setCachedEngines] = useState<string[]>(EMPTY);
+  const [cachedDefault, setCachedDefault] = useState<string | null>(null);
+  const { liveEngines, liveDefault } = useStore(nodeStore, (s) => ({
+    liveEngines: s.pairing?.available_engines ?? EMPTY,
+    liveDefault: s.health?.engine ?? s.pairing?.engine ?? null,
   }));
+
+  // Persist last known engines + default engine to SQLite so offline capture keeps the switcher.
+  useEffect(() => {
+    let alive = true;
+    Promise.all([getSetting(CACHED_ENGINES_KEY), getSetting(CACHED_DEFAULT_ENGINE_KEY)])
+      .then(([rawList, rawDef]) => {
+        if (!alive) return;
+        if (rawList) {
+          try {
+            const parsed: unknown = JSON.parse(rawList);
+            if (Array.isArray(parsed)) setCachedEngines(parsed.filter((v): v is string => typeof v === 'string'));
+          } catch {
+            // ignore corrupt cached list
+          }
+        }
+        if (rawDef) setCachedDefault(rawDef);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (liveEngines.length > 0) {
+      setCachedEngines(liveEngines);
+      void setSetting(CACHED_ENGINES_KEY, JSON.stringify(liveEngines)).catch(() => undefined);
+    }
+  }, [liveEngines]);
+
+  useEffect(() => {
+    if (liveDefault) {
+      setCachedDefault(liveDefault);
+      void setSetting(CACHED_DEFAULT_ENGINE_KEY, liveDefault).catch(() => undefined);
+    }
+  }, [liveDefault]);
+
+  const availableEngines = liveEngines.length > 0 ? liveEngines : cachedEngines;
+  const nodeDefault = liveDefault ?? cachedDefault;
   const engines = ENGINE_ORDER.filter((e) => availableEngines.includes(e));
   const realEngines = engines.filter((e) => e !== 'mock');
   /** The demo engine is only ever visible when it is literally the node's only engine. */
@@ -344,23 +389,33 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
             />
             {titleTouched ? null : <Text style={styles.help}>默认按「日期 · 地点」命名，可随时修改</Text>}
 
-            <Pressable style={styles.row} onPress={() => void fetchLocation()} disabled={locating} accessibilityRole="button">
-              <Ionicons name="navigate-outline" size={18} color={location ? colors.amber : colors.stone} />
-              <View style={styles.rowText}>
-                <Text style={styles.rowTitle} numberOfLines={1}>
-                  {location ? location.name ?? '已记录当前位置' : '记录拍摄地点'}
-                </Text>
-                <Text style={styles.rowSub}>
-                  {location
-                    ? location.name
-                      ? '已自动获取位置'
-                      : '可在下方补充地点名称'
-                    : locError ?? '可选 · 使用 GPS 获取当前位置'}
-                </Text>
-              </View>
-              {locating ? (
-                <ActivityIndicator color={colors.amber} />
-              ) : location ? (
+            <View style={styles.row}>
+              <Pressable
+                style={styles.rowMain}
+                onPress={() => void fetchLocation()}
+                disabled={locating}
+                accessibilityRole="button"
+              >
+                <Ionicons name="navigate-outline" size={18} color={location ? colors.amber : colors.stone} />
+                <View style={styles.rowText}>
+                  <Text style={styles.rowTitle} numberOfLines={1}>
+                    {location ? location.name ?? '已记录当前位置' : '记录拍摄地点'}
+                  </Text>
+                  <Text style={styles.rowSub}>
+                    {location
+                      ? location.name
+                        ? '已自动获取位置'
+                        : '可在下方补充地点名称'
+                      : locError ?? '可选 · 使用 GPS 获取当前位置'}
+                  </Text>
+                </View>
+                {locating ? (
+                  <ActivityIndicator color={colors.amber} />
+                ) : !location ? (
+                  <Ionicons name="chevron-forward" size={16} color={colors.stoneLight} />
+                ) : null}
+              </Pressable>
+              {!locating && location ? (
                 <Pressable
                   onPress={() => setLocation(null)}
                   hitSlop={12}
@@ -370,10 +425,8 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
                 >
                   <Ionicons name="close-circle" size={18} color={colors.stoneLight} />
                 </Pressable>
-              ) : (
-                <Ionicons name="chevron-forward" size={16} color={colors.stoneLight} />
-              )}
-            </Pressable>
+              ) : null}
+            </View>
             <TextInput
               ref={placeInputRef}
               value={placeText}
@@ -553,6 +606,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
+  rowMain: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   rowText: { flex: 1 },
   rowDisabled: { opacity: 0.6 },
   clearBtn: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },

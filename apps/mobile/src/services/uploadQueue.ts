@@ -18,6 +18,7 @@
  */
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 
 import { createStore } from '../state/store';
 import {
@@ -43,6 +44,7 @@ import {
   onNodeOnline,
   onNodeUnpair,
   prefsStore,
+  reportUnauthorized,
 } from './nodeService';
 
 const CAPTURE_DIR = `${FileSystem.documentDirectory ?? 'file:///'}captures/`;
@@ -56,12 +58,17 @@ function isSessionExpiredError(err: { code: string; status: number }): boolean {
 /** Bounded exponential backoff for transient network / 502-504 pauses (3s -> 10s -> 30s). */
 const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
 
+const KEEP_AWAKE_TAG = 'keepspace-upload';
+const SPEED_WINDOW_MS = 10_000;
+
 export interface UploadState {
   tasks: UploadTask[];
   activeId: string | null;
+  /** Sliding-window upload throughput (bytes/sec) for `activeId`, or null when idle / measuring. */
+  speedBps: number | null;
 }
 
-export const uploadStore = createStore<UploadState>({ tasks: [], activeId: null });
+export const uploadStore = createStore<UploadState>({ tasks: [], activeId: null, speedBps: null });
 
 export function uploadedBytes(task: UploadTask): number {
   let sum = 0;
@@ -105,17 +112,19 @@ async function streamRange(
   length: number,
   hasher: Sha256 | null,
   into: Uint8Array | null,
+  signal?: AbortSignal,
 ): Promise<void> {
   const scratch = into ? null : new Uint8Array(Math.min(READ_SLICE_BYTES, length));
   let done = 0;
   while (done < length) {
-    assertNotCancelled(id);
+    assertNotCancelled(id, signal);
     const len = Math.min(READ_SLICE_BYTES, length - done);
     const b64 = await FileSystem.readAsStringAsync(uri, {
       encoding: FileSystem.EncodingType.Base64,
       position: position + done,
       length: len,
     });
+    assertNotCancelled(id, signal);
     let view: Uint8Array;
     if (into) {
       const n = decodeBase64Into(b64, into, done);
@@ -190,6 +199,8 @@ export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask>
     totalChunks: Math.ceil(totalSize / chunkSize),
     receivedChunks: [],
     hashedBytes: 0,
+    sha256State: null,
+    sha256Chunks: 0,
     status: 'pending',
     jobId: null,
     spaceId: null,
@@ -214,12 +225,18 @@ export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask>
 const cancelled = new Set<string>();
 const pauseRequested = new Set<string>();
 const allowRemoteOnce = new Set<string>();
+const activeControllers = new Map<string, AbortController>();
+/** Captures whose deletion was requested via `removeTask` while `runTask` was still reading the file. */
+const pendingDeletes = new Map<string, string>();
 let running = false;
+let pumpAgain = false;
 
 /** `error` marker for a user-initiated pause: such tasks are NOT auto-resumed when the node comes back. */
 export const MANUAL_PAUSE = '已手动暂停';
 /** `error` marker for tasks held while on a remote route with `仅在家中 Wi-Fi 自动上传` enabled. */
 export const REMOTE_HOLD = '等待回到家中 Wi-Fi 自动上传';
+/** `error` marker for tasks paused due to expired pairing token (not auto-retried until re-paired). */
+const AUTH_PAUSE = '配对码已失效，请重新扫码配对';
 
 class PausedError extends Error {}
 class HoldError extends Error {}
@@ -247,7 +264,9 @@ function resetRetryBackoff(): void {
 function hasAutoRetryablePausedTask(): boolean {
   return uploadStore
     .get()
-    .tasks.some((t) => t.status === 'paused' && t.error !== MANUAL_PAUSE && t.error !== REMOTE_HOLD);
+    .tasks.some(
+      (t) => t.status === 'paused' && t.error !== MANUAL_PAUSE && t.error !== REMOTE_HOLD && t.error !== AUTH_PAUSE,
+    );
 }
 
 function scheduleTransientRetry(): void {
@@ -287,28 +306,47 @@ function nextRunnable(): UploadTask | undefined {
 }
 
 export async function pump(): Promise<void> {
-  if (running) return;
+  if (running) {
+    pumpAgain = true;
+    return;
+  }
   running = true;
+  let keepAwakeHeld = false;
   try {
-    for (;;) {
-      const task = nextRunnable();
-      if (!task) break;
-      uploadStore.set({ activeId: task.id });
-      const keepGoing = await runTask(task.id);
-      if (!keepGoing) break;
-    }
+    do {
+      pumpAgain = false;
+      for (;;) {
+        const task = nextRunnable();
+        if (!task) break;
+        if (!keepAwakeHeld) {
+          keepAwakeHeld = true;
+          void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+        }
+        uploadStore.set({ activeId: task.id, speedBps: null });
+        const keepGoing = await runTask(task.id);
+        uploadStore.set({ speedBps: null });
+        if (!keepGoing) break;
+      }
+    } while (pumpAgain && isOnline() && Boolean(nextRunnable()));
   } finally {
     running = false;
-    uploadStore.set({ activeId: null });
+    pumpAgain = false;
+    uploadStore.set({ activeId: null, speedBps: null });
+    if (keepAwakeHeld) {
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+    }
   }
 }
 
-/** Returns false when the queue should stop (node offline). */
+/** Returns false when the queue should stop (node offline / auth invalid / rate limited). */
 async function runTask(id: string): Promise<boolean> {
+  const controller = new AbortController();
+  activeControllers.set(id, controller);
+  const { signal } = controller;
   try {
     const task = current(id);
     if (!task) return true;
-    assertNotCancelled(id);
+    assertNotCancelled(id, signal);
     if (!(await FileSystem.getInfoAsync(task.fileUri)).exists) {
       await patchTask(id, { status: 'failed', error: '本地录像已不存在，请重新拍摄' });
       return true;
@@ -320,9 +358,9 @@ async function runTask(id: string): Promise<boolean> {
       await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
       return true;
     }
-    await ensureSession(id, client);
-    await uploadMissingChunks(id);
-    await complete(id);
+    await ensureSession(id, client, signal);
+    await uploadMissingChunks(id, signal);
+    await complete(id, signal);
     allowRemoteOnce.delete(id);
     resetRetryBackoff();
     return true;
@@ -334,11 +372,11 @@ async function runTask(id: string): Promise<boolean> {
       return true;
     }
     if (e instanceof HoldError) {
-      await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
+      if (current(id)) await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
       return true;
     }
     if (e instanceof RemoteHoldError) {
-      await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
+      if (current(id)) await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
       return true;
     }
     if (e instanceof CancelledError) {
@@ -346,16 +384,43 @@ async function runTask(id: string): Promise<boolean> {
       return true;
     }
     if (e instanceof PausedError) {
-      await patchTask(id, { status: 'paused', error: e.message });
+      if (current(id)) await patchTask(id, { status: 'paused', error: e.message });
       return false;
     }
     const err = toApiError(e);
+    if (err.isAborted || signal.aborted) {
+      if (cancelled.has(id) || !current(id)) {
+        cancelled.delete(id);
+        pauseRequested.delete(id);
+        await markCancelled(id);
+        return true;
+      }
+      if (pauseRequested.has(id)) {
+        pauseRequested.delete(id);
+        await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
+        return true;
+      }
+      if (current(id)) await patchTask(id, { status: 'paused', error: '等待节点连接' });
+      return false;
+    }
+    if (err.status === 401 || err.code === 'ERR_UNAUTHORIZED') {
+      reportUnauthorized();
+      if (current(id)) await patchTask(id, { status: 'paused', error: AUTH_PAUSE });
+      return false;
+    }
+    if (err.status === 429 || err.code === 'ERR_RATE_LIMITED') {
+      if (current(id)) await patchTask(id, { status: 'paused', error: '请求过于频繁，稍后自动续传' });
+      scheduleTransientRetry();
+      return false;
+    }
     if (isSessionExpiredError(err)) {
       await patchTask(id, {
         uploadId: null,
         receivedChunks: [],
         sha256: null,
         hashedBytes: 0,
+        sha256State: null,
+        sha256Chunks: 0,
         status: 'pending',
         error: null,
       });
@@ -382,10 +447,17 @@ async function runTask(id: string): Promise<boolean> {
     console.warn('[upload] failed', err.code, err.status, err.message);
     await patchTask(id, { status: 'failed', error: err.message || '上传失败，请稍后重试' });
     return true;
+  } finally {
+    if (activeControllers.get(id) === controller) activeControllers.delete(id);
+    const deferredUri = pendingDeletes.get(id);
+    if (deferredUri !== undefined) {
+      pendingDeletes.delete(id);
+      await deleteCapture({ fileUri: deferredUri });
+    }
   }
 }
 
-function assertNotCancelled(id: string): void {
+function assertNotCancelled(id: string, signal?: AbortSignal): void {
   if (cancelled.has(id)) {
     cancelled.delete(id);
     pauseRequested.delete(id);
@@ -395,14 +467,17 @@ function assertNotCancelled(id: string): void {
     pauseRequested.delete(id);
     throw new HoldError(MANUAL_PAUSE);
   }
+  if (signal?.aborted) {
+    throw new PausedError('等待节点连接');
+  }
 }
 
-async function ensureSession(id: string, client: ApiClient): Promise<void> {
+async function ensureSession(id: string, client: ApiClient, signal: AbortSignal): Promise<void> {
   const task = current(id);
   if (!task) throw new CancelledError('missing');
   if (task.uploadId) {
     try {
-      const st = await client.uploadStatus(task.uploadId);
+      const st = await client.uploadStatus(task.uploadId, signal);
       if (st.status === 'completed') throw new AlreadyCompletedError(task.uploadId);
       if (st.status === 'uploading') {
         await patchTask(id, {
@@ -415,29 +490,48 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
         return;
       }
       // 'expired': clear stale session state and fall through to start a fresh session.
-      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0, error: null });
+      await patchTask(id, {
+        uploadId: null,
+        receivedChunks: [],
+        sha256: null,
+        hashedBytes: 0,
+        sha256State: null,
+        sha256Chunks: 0,
+        error: null,
+      });
     } catch (e) {
       if (e instanceof AlreadyCompletedError) throw e;
       const err = toApiError(e);
       if (!isSessionExpiredError(err)) throw err;
       // Session expired or gone on the Worker: clear stale state and start a fresh one below.
-      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0, error: null });
+      await patchTask(id, {
+        uploadId: null,
+        receivedChunks: [],
+        sha256: null,
+        hashedBytes: 0,
+        sha256State: null,
+        sha256Chunks: 0,
+        error: null,
+      });
     }
   }
-  const res = await client.initUpload({
-    filename: task.filename,
-    total_size: task.totalSize,
-    chunk_size: task.chunkSize,
-    // Single-pass upload: the full-file hash is computed while streaming and sent on /complete.
-    sha256: null,
-    title: task.title,
-    captured_at: task.capturedAt,
-    location: task.location,
-    extract_audio: task.extractAudio,
-    preset: task.preset,
-    engine: task.engine,
-    duration_sec: task.durationSec,
-  });
+  const res = await client.initUpload(
+    {
+      filename: task.filename,
+      total_size: task.totalSize,
+      chunk_size: task.chunkSize,
+      // Single-pass upload: the full-file hash is computed while streaming and sent on /complete.
+      sha256: null,
+      title: task.title,
+      captured_at: task.capturedAt,
+      location: task.location,
+      extract_audio: task.extractAudio,
+      preset: task.preset,
+      engine: task.engine,
+      duration_sec: task.durationSec,
+    },
+    signal,
+  );
   await patchTask(id, {
     uploadId: res.upload_id,
     chunkSize: res.chunk_size,
@@ -445,31 +539,71 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
     receivedChunks: res.received_chunks,
     sha256: null,
     hashedBytes: 0,
+    sha256State: null,
+    sha256Chunks: 0,
     status: 'uploading',
     error: res.warnings.includes('VIDEO_TOO_SHORT') ? '视频短于 10 秒，生成效果可能受影响' : null,
   });
 }
 
+function canResumeHasher(task: UploadTask): Sha256 | null {
+  if (!task.sha256State || task.sha256Chunks <= 0 || task.chunkSize % 64 !== 0) return null;
+  if (task.sha256Chunks > task.totalChunks) return null;
+  const restored = Sha256.importState(task.sha256State);
+  if (!restored || restored.bytesHashed !== task.sha256Chunks * task.chunkSize) return null;
+  const received = new Set(task.receivedChunks);
+  for (let i = 0; i < task.sha256Chunks; i += 1) {
+    if (!received.has(i)) return null;
+  }
+  return restored;
+}
+
 /**
  * Walks chunks 0..N-1 in order. Missing chunks are read once (512 KiB slices), hashed and PUT;
- * chunks the node already has are only hashed. If the full-file hash is already known (a retry
- * after ERR_MISSING_CHUNKS or a restart in `completing`), received chunks are skipped entirely.
+ * chunks the node already has are skipped in O(1) when covered by the persisted SHA-256 checkpoint,
+ * or hashed once if beyond the checkpoint. If the full-file hash is already known, received chunks
+ * are skipped entirely.
  */
-async function uploadMissingChunks(id: string): Promise<void> {
+async function uploadMissingChunks(id: string, signal: AbortSignal): Promise<void> {
   const task = current(id);
   if (!task?.uploadId) throw new Error('上传会话缺失');
   const uploadId = task.uploadId;
-  const hasher = task.sha256 ? null : new Sha256();
+  let hasher: Sha256 | null = null;
+  let hashedUpToChunk = 0;
+  if (!task.sha256) {
+    const resumed = canResumeHasher(task);
+    if (resumed) {
+      hasher = resumed;
+      hashedUpToChunk = task.sha256Chunks;
+    } else {
+      hasher = new Sha256();
+      hashedUpToChunk = 0;
+    }
+  }
   let buffer: Uint8Array | null = null;
+  const samples: Array<{ at: number; bytes: number }> = [{ at: Date.now(), bytes: 0 }];
+  let sentSinceStart = 0;
+
   for (let index = 0; index < task.totalChunks; index += 1) {
-    assertNotCancelled(id);
+    assertNotCancelled(id, signal);
     const live = current(id);
     if (!live) throw new CancelledError('missing');
     const position = index * live.chunkSize;
     const length = Math.min(live.chunkSize, live.totalSize - position);
     if (length <= 0) break;
     if (live.receivedChunks.includes(index)) {
-      if (hasher) await streamRange(id, live.fileUri, position, length, hasher, null);
+      if (hasher && index >= hashedUpToChunk) {
+        await streamRange(id, live.fileUri, position, length, hasher, null, signal);
+        hashedUpToChunk = index + 1;
+        const cp = hasher.exportState();
+        if (cp) {
+          await patchTask(id, {
+            sha256State: cp,
+            sha256Chunks: hashedUpToChunk,
+            hashedBytes: hasher.bytesHashed,
+          });
+        }
+      }
       continue;
     }
     // Re-read the active endpoint and home-Wi-Fi policy before every chunk so LAN<->remote
@@ -479,16 +613,47 @@ async function uploadMissingChunks(id: string): Promise<void> {
     if (!canUploadTaskNow(live)) throw new RemoteHoldError();
 
     if (!buffer || buffer.length !== length) buffer = new Uint8Array(length);
-    await streamRange(id, live.fileUri, position, length, hasher, buffer);
+    const shouldFeedHasher = hasher !== null && index >= hashedUpToChunk;
+    await streamRange(id, live.fileUri, position, length, shouldFeedHasher ? hasher : null, buffer, signal);
     const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, buffer);
-    const res = await liveClient.uploadChunk(uploadId, index, buffer, bytesToHex(new Uint8Array(digest)));
+    assertNotCancelled(id, signal);
+    const res = await liveClient.uploadChunk(uploadId, index, buffer, bytesToHex(new Uint8Array(digest)), signal);
     resetRetryBackoff();
-    await patchTask(id, { receivedChunks: res.received_chunks, status: 'uploading' });
+
+    // Update sliding-window upload speed.
+    const now = Date.now();
+    sentSinceStart += length;
+    samples.push({ at: now, bytes: sentSinceStart });
+    while (samples.length > 2 && now - samples[0].at > SPEED_WINDOW_MS) samples.shift();
+    const oldest = samples[0];
+    const dtMs = now - oldest.at;
+    if (dtMs >= 300 && sentSinceStart > oldest.bytes) {
+      uploadStore.set({ speedBps: ((sentSinceStart - oldest.bytes) * 1000) / dtMs });
+    }
+
+    const patch: UploadTaskPatch = { receivedChunks: res.received_chunks, status: 'uploading' };
+    if (shouldFeedHasher && hasher) {
+      hashedUpToChunk = index + 1;
+      const cp = hasher.exportState();
+      if (cp) {
+        patch.sha256State = cp;
+        patch.sha256Chunks = hashedUpToChunk;
+        patch.hashedBytes = hasher.bytesHashed;
+      }
+    }
+    await patchTask(id, patch);
   }
-  if (hasher) await patchTask(id, { sha256: hasher.digestHex(), hashedBytes: task.totalSize });
+  if (hasher) {
+    await patchTask(id, {
+      sha256: hasher.digestHex(),
+      hashedBytes: task.totalSize,
+      sha256State: null,
+      sha256Chunks: 0,
+    });
+  }
 }
 
-async function complete(id: string): Promise<void> {
+async function complete(id: string, signal: AbortSignal): Promise<void> {
   const task = current(id);
   if (!task?.uploadId || !task.sha256) throw new Error('上传会话缺失');
   const liveClient = getClient();
@@ -496,7 +661,7 @@ async function complete(id: string): Promise<void> {
   if (!canUploadTaskNow(task)) throw new RemoteHoldError();
   await patchTask(id, { status: 'completing' });
   try {
-    const res = await liveClient.completeUpload(task.uploadId, task.sha256);
+    const res = await liveClient.completeUpload(task.uploadId, task.sha256, signal);
     await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
     missingRetries.delete(id);
     expiredRetries.delete(id);
@@ -513,7 +678,14 @@ async function complete(id: string): Promise<void> {
     }
     if (err.code === 'ERR_CHECKSUM_MISMATCH') {
       // Never re-send a hash or reuse a corrupt upload session: force a clean fresh upload on retry.
-      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0 });
+      await patchTask(id, {
+        uploadId: null,
+        receivedChunks: [],
+        sha256: null,
+        hashedBytes: 0,
+        sha256State: null,
+        sha256Chunks: 0,
+      });
     }
     throw err;
   }
@@ -555,8 +727,9 @@ async function markCancelled(id: string): Promise<void> {
   const task = current(id);
   missingRetries.delete(id);
   expiredRetries.delete(id);
+  if (!task) return;
   await patchTask(id, { status: 'cancelled', error: null });
-  if (task) await deleteCapture(task);
+  await deleteCapture(task);
 }
 
 // ---------------------------------------------------------------------------
@@ -564,16 +737,17 @@ async function markCancelled(id: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 /**
- * User-initiated pause. The in-flight slice finishes, then the task parks as `paused` with the
- * MANUAL_PAUSE marker; received chunks and the upload session are kept, so resume continues
- * from the next missing chunk.
+ * User-initiated pause. Aborts any in-flight HTTP chunk immediately, then parks the task as
+ * `paused` with the MANUAL_PAUSE marker; received chunks and the upload session are kept, so
+ * resume continues from the next missing chunk.
  */
 export async function pauseTask(id: string): Promise<void> {
   const task = current(id);
   if (!task || task.status === 'completing' || task.status === 'completed') return;
   allowRemoteOnce.delete(id);
-  if (uploadStore.get().activeId === id) {
+  if (uploadStore.get().activeId === id || activeControllers.has(id)) {
     pauseRequested.add(id);
+    activeControllers.get(id)?.abort();
   } else if (task.status === 'hashing' || task.status === 'pending' || task.status === 'uploading' || task.status === 'paused') {
     await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
   }
@@ -613,8 +787,9 @@ export async function cancelTask(id: string): Promise<void> {
   const task = current(id);
   if (!task) return;
   allowRemoteOnce.delete(id);
-  if (uploadStore.get().activeId === id) {
+  if (uploadStore.get().activeId === id || activeControllers.has(id)) {
     cancelled.add(id);
+    activeControllers.get(id)?.abort();
   } else {
     await markCancelled(id);
   }
@@ -625,9 +800,14 @@ export async function removeTask(id: string): Promise<void> {
   allowRemoteOnce.delete(id);
   missingRetries.delete(id);
   expiredRetries.delete(id);
-  if (uploadStore.get().activeId === id) cancelled.add(id);
+  const isActive = uploadStore.get().activeId === id || activeControllers.has(id);
+  if (isActive) {
+    cancelled.add(id);
+    if (task) pendingDeletes.set(id, task.fileUri);
+    activeControllers.get(id)?.abort();
+  }
   await deleteUploadTask(id);
-  if (task) await deleteCapture(task);
+  if (task && !isActive) await deleteCapture(task);
   uploadStore.set((prev) => ({ tasks: prev.tasks.filter((t) => t.id !== id) }));
 }
 
@@ -676,6 +856,22 @@ export async function initUploadQueue(): Promise<void> {
   });
   onNodeUnpair(() => {
     resetRetryBackoff();
+    for (const ctrl of activeControllers.values()) ctrl.abort();
+    // Stale upload sessions belong to the old node; clear uploadId/receivedChunks so pairing
+    // a new node starts fresh without 404/mismatch churn.
+    const toReset = uploadStore
+      .get()
+      .tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled' && (t.uploadId !== null || t.receivedChunks.length > 0));
+    for (const t of toReset) {
+      void patchTask(t.id, {
+        uploadId: null,
+        receivedChunks: [],
+        sha256: null,
+        hashedBytes: 0,
+        sha256State: null,
+        sha256Chunks: 0,
+      }).catch(() => undefined);
+    }
   });
   onNodeHealthy(({ becameOnline, endpointChanged }) => {
     if (!hasAutoRetryablePausedTask()) return;
@@ -692,5 +888,4 @@ export async function initUploadQueue(): Promise<void> {
     if (lastWifiOnly && !next) void pump();
     lastWifiOnly = next;
   });
-  void pump();
 }

@@ -102,18 +102,21 @@ function Shell(): JSX.Element {
       .then((info) => {
         showToast(`已连接 ${info.node_name}`, {
           tone: 'success',
-          detail: `${info.engine}${info.mock_mode ? ' [MOCK]' : ''} · ${info.gpu_info}`,
+          detail: info.mock_mode ? '当前为演示模式 · 可体验完整流程' : '可以开始同步与生成 3D 空间了',
           durationMs: 3600,
         });
         void syncAll();
       })
       .catch((e: unknown) => {
         const err = toApiError(e);
+        console.warn('[pair] deep-link connect failed', err.code, err.status, err.message);
         const detail = err.isNetwork
-          ? '3 秒内未连上：请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接'
-          : err.code === 'ERR_UNAUTHORIZED'
-            ? 'Token 无效或已过期，请在节点上重新生成配对码'
-            : `${err.code}: ${err.message}`;
+          ? '未能连上电脑：请确认手机与电脑在同一 Wi-Fi，或已开启远程连接'
+          : err.code === 'ERR_UNAUTHORIZED' || err.status === 401
+            ? '配对码无效或已过期，请在电脑上重新生成配对码'
+            : err.code === 'ERR_RATE_LIMITED' || err.status === 429
+              ? '尝试过于频繁，请稍后再试'
+              : err.message || '连接失败，请检查地址与配对码';
         showToast('配对失败', { tone: 'error', detail });
       });
   }, []);

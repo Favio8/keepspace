@@ -84,6 +84,8 @@ function photoUri(spaceId: string, p: string): string | null {
 // fullscreen photo lightbox (tap to zoom)
 // ---------------------------------------------------------------------------
 
+const ZOOM_SCALE = 2.2;
+
 function ZoomablePhoto({
   uri,
   width,
@@ -96,22 +98,93 @@ function ZoomablePhoto({
   onZoomChange: (zoomed: boolean) => void;
 }): JSX.Element {
   const scale = useRef(new Animated.Value(1)).current;
+  const panOffset = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const offsetNow = useRef({ x: 0, y: 0 });
+  const dragBase = useRef({ x: 0, y: 0 });
   const [zoomed, setZoomed] = useState(false);
-  const toggle = (): void => {
-    const next = !zoomed;
+  const zoomedRef = useRef(false);
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
+
+  const maxPanX = (width * (ZOOM_SCALE - 1)) / 2;
+  const maxPanY = (height * (ZOOM_SCALE - 1)) / 2;
+
+  const clampPan = useCallback(
+    (x: number, y: number): { x: number; y: number } => ({
+      x: Math.max(-maxPanX, Math.min(maxPanX, x)),
+      y: Math.max(-maxPanY, Math.min(maxPanY, y)),
+    }),
+    [maxPanX, maxPanY],
+  );
+
+  // Reset pan when dimensions change (rotation) so the image stays centered.
+  useEffect(() => {
+    offsetNow.current = { x: 0, y: 0 };
+    panOffset.setValue({ x: 0, y: 0 });
+  }, [height, panOffset, width]);
+
+  const toggle = useCallback((): void => {
+    const next = !zoomedRef.current;
+    zoomedRef.current = next;
     setZoomed(next);
-    onZoomChange(next);
-    Animated.spring(scale, { toValue: next ? 2.2 : 1, useNativeDriver: true, speed: 18, bounciness: 4 }).start();
-  };
+    onZoomChangeRef.current(next);
+    if (!next) {
+      offsetNow.current = { x: 0, y: 0 };
+      Animated.parallel([
+        Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 18, bounciness: 4 }),
+        Animated.spring(panOffset, { toValue: { x: 0, y: 0 }, useNativeDriver: true, speed: 18, bounciness: 4 }),
+      ]).start();
+    } else {
+      Animated.spring(scale, { toValue: ZOOM_SCALE, useNativeDriver: true, speed: 18, bounciness: 4 }).start();
+    }
+  }, [panOffset, scale]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        // Claim gestures only while zoomed in so horizontal ScrollView paging works normally at 1x.
+        onStartShouldSetPanResponder: () => zoomedRef.current,
+        onMoveShouldSetPanResponder: (_, g) => zoomedRef.current && (Math.abs(g.dx) > 4 || Math.abs(g.dy) > 4),
+        onPanResponderGrant: () => {
+          panOffset.stopAnimation();
+          dragBase.current = { ...offsetNow.current };
+        },
+        onPanResponderMove: (_, g) => {
+          if (!zoomedRef.current) return;
+          const next = clampPan(dragBase.current.x + g.dx, dragBase.current.y + g.dy);
+          offsetNow.current = next;
+          panOffset.setValue(next);
+        },
+        onPanResponderRelease: (_, g) => {
+          if (Math.hypot(g.dx, g.dy) < 8) {
+            toggle();
+          }
+        },
+      }),
+    [clampPan, panOffset, toggle],
+  );
+
   return (
-    <Pressable
-      onPress={toggle}
+    <View
+      {...panResponder.panHandlers}
       style={{ width, height, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}
-      accessibilityRole="imagebutton"
-      accessibilityLabel={zoomed ? '轻点缩小' : '轻点放大'}
+      accessibilityRole={zoomed ? 'imagebutton' : undefined}
+      accessibilityLabel={zoomed ? '拖动查看细节，轻点缩小' : undefined}
     >
-      <Animated.Image source={{ uri }} resizeMode="contain" style={{ width, height, transform: [{ scale }] }} />
-    </Pressable>
+      <Pressable
+        disabled={zoomed}
+        onPress={toggle}
+        style={{ width, height, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}
+        accessibilityRole="imagebutton"
+        accessibilityLabel="轻点放大"
+      >
+        <Animated.Image
+          source={{ uri }}
+          resizeMode="contain"
+          style={{ width, height, transform: [{ translateX: panOffset.x }, { translateY: panOffset.y }, { scale }] }}
+        />
+      </Pressable>
+    </View>
   );
 }
 
@@ -152,7 +225,7 @@ function PhotoLightbox({ uris, index, onClose }: { uris: string[]; index: number
           </Pressable>
         </View>
         <View style={[styles.lightboxHintWrap, { bottom: insets.bottom + spacing.xl }]} pointerEvents="none">
-          <Text style={styles.lightboxHint}>{zoomed ? '轻点还原' : '轻点放大'}</Text>
+          <Text style={styles.lightboxHint}>{zoomed ? '拖动查看 · 轻点还原' : '轻点放大'}</Text>
         </View>
       </View>
     </Modal>
@@ -498,9 +571,17 @@ export function PinBottomSheet({
   const [rendered, setRendered] = useState<PinSheetState | null>(state);
   const [atMin, setAtMin] = useState(false);
   const open = state !== null;
+  const openRef = useRef(open);
+  openRef.current = open;
   // Latest onClose without rebuilding the PanResponder mid-gesture on every parent render.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPersistedRef = useRef(onPersisted);
+  onPersistedRef.current = onPersisted;
+  const safePersisted = useCallback((m: Manifest, action: 'saved' | 'deleted') => {
+    if (!openRef.current) return;
+    onPersistedRef.current(m, action);
+  }, []);
 
   // Track the keyboard to cap the sheet height (both platforms) and lift it (iOS only: Android's
   // adjustResize already moves the window bottom above the keyboard).
@@ -548,9 +629,13 @@ export function PinBottomSheet({
       const v = releaseVelocity.current;
       releaseVelocity.current = 0;
       animateTo(closedY, v, () => setRendered(null));
+    } else {
+      // Orientation change while closed: keep the offscreen offset synced with the new height.
+      tyNow.current = closedY;
+      ty.setValue(closedY);
     }
     // `rendered` is intentionally not a dependency: it only gates the close animation.
-  }, [state, sheetH, minY, closedY, animateTo]);
+  }, [state, sheetH, minY, closedY, animateTo, ty]);
 
   const pan = useMemo(
     () =>
@@ -594,7 +679,7 @@ export function PinBottomSheet({
         position={view.position}
         pin={null}
         onCancel={onClose}
-        onSaved={(m) => onPersisted(m, 'saved')}
+        onSaved={(m) => safePersisted(m, 'saved')}
       />
     );
   } else if (view.kind === 'edit') {
@@ -606,7 +691,7 @@ export function PinBottomSheet({
         position={pin.position}
         pin={pin}
         onCancel={() => onChange({ kind: 'view', pinId: pin.id })}
-        onSaved={(m) => onPersisted(m, 'saved')}
+        onSaved={(m) => safePersisted(m, 'saved')}
       />
     ) : (
       <Text style={styles.noteEmpty}>该记忆已被删除</Text>
@@ -628,7 +713,7 @@ export function PinBottomSheet({
               style: 'destructive',
               onPress: () => {
                 deletePin(spaceId, pin.id)
-                  .then((m) => onPersisted(m, 'deleted'))
+                  .then((m) => safePersisted(m, 'deleted'))
                   .catch((e: unknown) => Alert.alert('删除失败', e instanceof Error ? e.message : String(e)));
               },
             },
