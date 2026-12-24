@@ -449,10 +449,17 @@ def is_direct_localhost_request(request: Request) -> bool:
     if client != "testclient" and "host" in headers and not LOOPBACK_HOST.fullmatch(headers["host"]):
         return False
     # A third-party page can reach loopback through the browser under wildcard CORS.
+    # Allow Tauri v2's own loopback desktop origins (http/https/tauri://tauri.localhost)
+    # when the TCP peer & Host header are verified direct loopback.
     origin = headers.get("origin")
     if origin is not None:
         scheme, _, authority = origin.partition("://")
-        if scheme not in ("http", "https") or not LOOPBACK_HOST.fullmatch(authority):
+        authority_lower = authority.lower()
+        is_tauri_origin = (
+            (scheme in ("http", "https") and authority_lower == "tauri.localhost")
+            or (scheme == "tauri" and authority_lower == "localhost")
+        )
+        if not is_tauri_origin and (scheme not in ("http", "https") or not LOOPBACK_HOST.fullmatch(authority)):
             return False
     return True
 

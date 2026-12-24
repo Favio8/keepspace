@@ -20,7 +20,7 @@ const FORBIDDEN_NOTE = "请在家里电脑本机浏览器中开启或关闭远�
 
 function isLoopbackHost(host: string): boolean {
   const h = host.toLowerCase();
-  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "tauri.localhost";
 }
 
 function isDirectLocalhost(apiBaseUrl: string): boolean {

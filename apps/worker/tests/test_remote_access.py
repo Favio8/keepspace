@@ -42,6 +42,18 @@ def app(tmp_path, monkeypatch):
     return application
 
 
+def test_tauri_loopback_origins_allowed_on_direct_localhost(app):
+    with worker_client(app) as client:
+        assert client.get("/api/pairing/info", headers={"Origin": "https://evil.example"}).status_code == 401
+        assert client.post("/api/remote/tunnel/start", headers={"Origin": "https://evil.example"}).status_code == 403
+        for origin in ("http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"):
+            assert client.get("/api/pairing/info", headers={"Origin": origin}).status_code == 200
+            assert client.get(ASSET, headers={"Origin": origin}).status_code == 200
+            assert client.patch("/api/remote/settings", headers={"Origin": origin}, json={"keep_awake": True}).status_code == 200
+            # Proxied request spoofing tauri.localhost MUST still be rejected!
+            assert client.get("/api/pairing/info", headers={"Origin": origin, **PROXY}).status_code == 401
+
+
 @pytest.mark.parametrize("client_host,headers", [
     ("127.0.0.1", {"CF-Connecting-IP": "127.0.0.1"}),
     ("127.0.0.1", {"cf-RAY": ""}),
