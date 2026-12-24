@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,17 +107,29 @@ def smoke(bundle: Path) -> None:
                        env=env, check=True, timeout=60)
 
 
+def _rename_retry(src: Path, dst: Path) -> None:
+    """Retry directory rename on transient Windows Defender / handle-release locks."""
+    for attempt in range(25):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if attempt == 24:
+                raise
+            time.sleep(0.15)
+
+
 def swap_bundle(staging: Path, target: Path, backup: Path) -> None:
     if backup.exists():
         shutil.rmtree(backup)
     had_target = target.exists()
     if had_target:
-        target.rename(backup)
+        _rename_retry(target, backup)
     try:
-        staging.rename(target)
+        _rename_retry(staging, target)
     except Exception:
         if had_target and backup.exists() and not target.exists():
-            backup.rename(target)
+            _rename_retry(backup, target)
         raise
     if backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
