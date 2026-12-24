@@ -1,17 +1,17 @@
 /**
  * Binary PLY loader for standard 3DGS exports (INRIA / Brush / gsplat / KeepSpace MockEngine).
  * Handles any property order, extra properties (normals, …) and both endiannesses.
- * f_rest_* (9 / 24 / 45, channel-major) → SH degree 1 / 2 / 3, quantized to the SPZ byte domain.
- * f_dc is stored as the SPZ DC byte ("sh_dc" domain, decoded unclamped on the GPU).
- * Plain colored point clouds (red/green/blue, no scales) get isotropic "srgb" splats.
- * 解析标准 3DGS 二进制 PLY：x,y,z,f_dc_0..2,opacity,scale_0..2,rot_0..3（其它属性自动跳过）。
+ * Sanitizes non-finite coordinates/scales/colors and clamps log_scale ∈ [-15, 10].
+ * 解析标准 3DGS 二进制 PLY：自动过滤 NaN/Inf 脏点、裁剪 log_scale ∈ [-15, 10]。
  */
 import {
   allocSplatData,
   clamp01,
+  clampLogScale,
   compactDeadSplats,
   computeBounds,
   encodeDcByte,
+  MAX_SPLAT_COUNT,
   normalizeQuat,
   quantizeSh,
   shCoeffs,
@@ -58,7 +58,9 @@ export function parsePlyHeader(bytes: Uint8Array): PlyHeader {
       if (t[1] === "ascii") throw new Error("ASCII PLY is not supported; export binary_little_endian");
       littleEndian = t[1] !== "binary_big_endian";
     } else if (t[0] === "element") {
-      elements.push({ name: t[1] ?? "", count: Number(t[2] ?? 0), stride: 0, props: [], hasList: false });
+      const cnt = Number(t[2] ?? 0);
+      if (!Number.isSafeInteger(cnt) || cnt < 0) throw new Error(`Invalid PLY element count: ${t[2] ?? "?"}`);
+      elements.push({ name: t[1] ?? "", count: cnt, stride: 0, props: [], hasList: false });
     } else if (t[0] === "property") {
       const el = elements[elements.length - 1];
       if (!el) continue;
@@ -75,11 +77,6 @@ export function parsePlyHeader(bytes: Uint8Array): PlyHeader {
   return { littleEndian, headerLength, elements };
 }
 
-/**
- * Unaligned vertex blocks (header length not a multiple of 4) are decoded through one reusable
- * 64 KB aligned scratch buffer instead of copying the whole vertex block (a 124 MB copy for a
- * 1M-splat INRIA export, doubling peak RAM right when the WebView is most memory-starved).
- */
 const SCRATCH_BYTES = 64 * 1024;
 
 function readValue(view: DataView, type: PlyType, o: number, le: boolean): number {
@@ -95,12 +92,6 @@ function readValue(view: DataView, type: PlyType, o: number, le: boolean): numbe
   }
 }
 
-/**
- * SH properties in `SplatData.sh` order (coefficient-major, RGB interleaved) plus the degree,
- * or null when the PLY has no usable f_rest_*. 3DGS stores f_rest channel-major: K = N / 3
- * coefficients per channel (N = 9 / 24 / 45 → degree 1 / 2 / 3), so coefficient j of channel c
- * is f_rest_{c·K + j}. A non-standard K keeps the largest complete degree.
- */
 function shProperties(props: PlyProperty[]): { degree: ShDegree; props: PlyProperty[] } | null {
   const rest = new Map<number, PlyProperty>();
   for (const p of props) {
@@ -109,7 +100,7 @@ function shProperties(props: PlyProperty[]): { degree: ShDegree; props: PlyPrope
   }
   const count = rest.size;
   if (count < 9 || count % 3 !== 0) return null;
-  for (let i = 0; i < count; i++) if (!rest.has(i)) return null; // gaps: not a 3DGS SH layout
+  for (let i = 0; i < count; i++) if (!rest.has(i)) return null;
   const K = count / 3;
   const degree: ShDegree = K >= 15 ? 3 : K >= 8 ? 2 : 1;
   const coeffs = shCoeffs(degree);
@@ -118,7 +109,9 @@ function shProperties(props: PlyProperty[]): { degree: ShDegree; props: PlyPrope
   return { degree, props: out };
 }
 
-/** Accepts an ArrayBuffer or any Uint8Array view (e.g. a streamed buffer) without copying. */
+const safeRgbByte = (v: number): number => (Number.isFinite(v) ? Math.round(clamp01(v / 255) * 255) : 0);
+
+/** Accepts an ArrayBuffer or any Uint8Array view without copying. */
 export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const header = parsePlyHeader(bytes);
@@ -138,6 +131,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
     throw new Error("Compressed (chunked) PLY is not supported; export standard 3DGS PLY or .spz");
   }
   const n = vertex.count;
+  if (n > MAX_SPLAT_COUNT) throw new Error(`PLY vertex count ${n} exceeds safety limit (${MAX_SPLAT_COUNT})`);
   const stride = vertex.stride;
   if (offset + n * stride > bytes.length) {
     throw new Error(`PLY truncated: need ${offset + n * stride} bytes, have ${bytes.length}`);
@@ -158,7 +152,6 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const isGaussian = sc.every(Boolean) && rot.every(Boolean);
   const hasDc = dc.every(Boolean);
   const hasRgb = rgb.every(Boolean);
-  // SH bands only make sense on top of a DC term.
   const shInfo = hasDc ? shProperties(props) : null;
   const shProps = shInfo?.props ?? null;
   const shStride = shProps?.length ?? 0;
@@ -174,8 +167,6 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const absOffset = bytes.byteOffset + offset;
 
   if (le && stride % 4 === 0 && props.every((p) => p.type === "float")) {
-    // Fast path (the common 3DGS case): direct Float32Array indexing, no DataView calls.
-    // Zero-copy view when the vertex block is 4-byte aligned, else one aligned copy.
     const strideF = stride / 4;
     const k = (p: PlyProperty | null): number => (p ? p.offset / 4 : -1);
     const kx = k(pos[0]!), ky = k(pos[1]!), kz = k(pos[2]!);
@@ -185,13 +176,13 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
     const ks0 = k(sc[0]!), ks1 = k(sc[1]!), ks2 = k(sc[2]!);
     const kr0 = k(rot[0]!), kr1 = k(rot[1]!), kr2 = k(rot[2]!), kr3 = k(rot[3]!);
     const kSh = sh && shProps ? Int32Array.from(shProps, k) : null;
-    /** Decodes rows [i0, i1) from `floats`, where row i starts at float index i * strideF + base. */
     const decodeRows = (floats: Float32Array, i0: number, i1: number, base: number): void => {
       for (let i = i0; i < i1; i++) {
         const b = i * strideF + base;
-        centers[i * 3] = floats[b + kx]!;
-        centers[i * 3 + 1] = floats[b + ky]!;
-        centers[i * 3 + 2] = floats[b + kz]!;
+        const px = floats[b + kx]!, py = floats[b + ky]!, pz = floats[b + kz]!;
+        centers[i * 3] = px;
+        centers[i * 3 + 1] = py;
+        centers[i * 3 + 2] = pz;
         if (kSh) {
           const o = i * shStride;
           for (let j = 0; j < shStride; j++) sh![o + j] = quantizeSh(floats[b + kSh[j]!]!);
@@ -201,17 +192,23 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
           colors[i * 4 + 1] = encodeDcByte(floats[b + kd1]!);
           colors[i * 4 + 2] = encodeDcByte(floats[b + kd2]!);
         } else if (hasRgb) {
-          colors[i * 4] = Math.round(clamp01(floats[b + kc0]! / 255) * 255);
-          colors[i * 4 + 1] = Math.round(clamp01(floats[b + kc1]! / 255) * 255);
-          colors[i * 4 + 2] = Math.round(clamp01(floats[b + kc2]! / 255) * 255);
+          colors[i * 4] = safeRgbByte(floats[b + kc0]!);
+          colors[i * 4 + 1] = safeRgbByte(floats[b + kc1]!);
+          colors[i * 4 + 2] = safeRgbByte(floats[b + kc2]!);
         } else {
           colors[i * 4] = colors[i * 4 + 1] = colors[i * 4 + 2] = 204;
         }
-        colors[i * 4 + 3] = ko >= 0 ? Math.round(clamp01(sigmoid(floats[b + ko]!)) * 255) : 255;
+        const rawOp = ko >= 0 ? floats[b + ko]! : 10;
+        let alphaByte = ko >= 0 ? (Number.isNaN(rawOp) ? 0 : Math.round(clamp01(sigmoid(rawOp)) * 255)) : 255;
         if (isGaussian) {
-          scales[i * 3] = Math.exp(floats[b + ks0]!);
-          scales[i * 3 + 1] = Math.exp(floats[b + ks1]!);
-          scales[i * 3 + 2] = Math.exp(floats[b + ks2]!);
+          const ls0 = floats[b + ks0]!, ls1 = floats[b + ks1]!, ls2 = floats[b + ks2]!;
+          if (!Number.isFinite(ls0) || !Number.isFinite(ls1) || !Number.isFinite(ls2)) {
+            alphaByte = 0;
+          } else {
+            scales[i * 3] = Math.exp(clampLogScale(ls0));
+            scales[i * 3 + 1] = Math.exp(clampLogScale(ls1));
+            scales[i * 3 + 2] = Math.exp(clampLogScale(ls2));
+          }
           rotations[i * 4] = floats[b + kr0]!;
           rotations[i * 4 + 1] = floats[b + kr1]!;
           rotations[i * 4 + 2] = floats[b + kr2]!;
@@ -220,10 +217,10 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
         } else {
           rotations[i * 4] = 1;
         }
+        colors[i * 4 + 3] = alphaByte;
       }
     };
     if (absOffset % 4 === 0) {
-      // Zero-copy view when the vertex block is 4-byte aligned.
       decodeRows(new Float32Array(bytes.buffer, absOffset, n * strideF), 0, n, 0);
     } else {
       const rowsPerChunk = Math.max(1, Math.floor(SCRATCH_BYTES / stride));
@@ -248,23 +245,33 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
         const f = dc[c];
         const r = rgb[c];
         if (hasDc && f) colors[i * 4 + c] = encodeDcByte(get(f, base));
-        else colors[i * 4 + c] = Math.round(clamp01(hasRgb && r ? get(r, base) / 255 : 0.8) * 255);
+        else colors[i * 4 + c] = hasRgb && r ? safeRgbByte(get(r, base)) : 204;
       }
-      colors[i * 4 + 3] = Math.round(clamp01(op ? sigmoid(get(op, base)) : 1) * 255);
+      const rawOp = op ? get(op, base) : 10;
+      let alphaByte = op ? (Number.isNaN(rawOp) ? 0 : Math.round(clamp01(sigmoid(rawOp)) * 255)) : 255;
       if (isGaussian) {
-        for (let a = 0; a < 3; a++) scales[i * 3 + a] = Math.exp(get(sc[a]!, base));
+        let scalesOk = true;
+        for (let a = 0; a < 3; a++) {
+          const ls = get(sc[a]!, base);
+          if (!Number.isFinite(ls)) {
+            scalesOk = false;
+            break;
+          }
+          scales[i * 3 + a] = Math.exp(clampLogScale(ls));
+        }
+        if (!scalesOk) alphaByte = 0;
         for (let q = 0; q < 4; q++) rotations[i * 4 + q] = get(rot[q]!, base);
         normalizeQuat(rotations, i);
       } else {
         rotations[i * 4] = 1;
       }
+      colors[i * 4 + 3] = alphaByte;
     }
   }
 
   const live = compactDeadSplats(out);
   const bounds = computeBounds(live.centers, live.count);
   if (!isGaussian) {
-    // Point cloud: isotropic splat sized to the average inter-point spacing.
     const s = (bounds.radius * 2) / Math.max(1, Math.cbrt(live.count)) * 0.6;
     live.scales.fill(s);
   }

@@ -35,7 +35,16 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
   /** 技术详情 row (engine / splats / format / PSNR / load stats): closed by default. */
   const [tech, setTech] = useState(false);
   const titleInput = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(false);
+  const aliveRef = useRef(true);
   const readOnly = readOnlyReason !== null;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   // Another space (or read-only mode) cancels any half-finished edit / armed delete.
   useEffect(() => {
@@ -60,25 +69,32 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
   };
   const valid = title.trim().length > 0 && title.trim().length <= TITLE_MAX;
   const save = async (): Promise<void> => {
-    if (!valid || busy) return;
+    if (!valid || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onRename({ title: title.trim(), locationName: loc.trim() });
-      setEditing(false);
+      if (aliveRef.current) setEditing(false);
     } catch {
       /* the caller already toasted the reason; keep the form open for another try */
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (aliveRef.current) setBusy(false);
     }
   };
   const remove = async (): Promise<void> => {
+    if (busyRef.current) return;
     if (!confirm) return setConfirm(true);
+    busyRef.current = true;
     setBusy(true);
     try {
       await onDelete();
     } finally {
-      setBusy(false);
-      setConfirm(false);
+      busyRef.current = false;
+      if (aliveRef.current) {
+        setBusy(false);
+        setConfirm(false);
+      }
     }
   };
 

@@ -61,8 +61,7 @@
 .ks-hud--bottom { left: 50%; bottom: 32px; width: max-content; max-width: calc(100% - 48px); transform: translateX(-50%); }
 
 .ks-workspace.is-clean .ks-hud,
-.ks-workspace.is-clean .ks-hint,
-.ks-workspace.is-clean .ks-stats {
+.ks-workspace.is-clean .ks-hint {
   opacity: 0;
   pointer-events: none;
 }
@@ -234,38 +233,6 @@
 .ks-hud-chip:disabled { opacity: 0.45; cursor: not-allowed; }
 .ks-hud-chip--accent { border-color: transparent; background: var(--accent); }
 .ks-hud-chip--accent:hover:not(:disabled) { background: var(--accent-hover); }
-
-.ks-hud-info__badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
-}
-
-.ks-badge {
-  padding: 1px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(245, 245, 244, 0.86);
-  font-size: 10.5px;
-  line-height: 18px;
-}
-
-.ks-badge--engine {
-  border-color: rgba(217, 119, 6, 0.5);
-  color: #fbbf24;
-  font-family: var(--font-mono);
-}
-
-.ks-badge--engine.is-mock {
-  background: rgba(217, 119, 6, 0.16);
-}
-
-.ks-badge--psnr {
-  border-color: rgba(52, 211, 153, 0.45);
-  color: #6ee7b7;
-}
 
 .ks-dfield__hint {
   overflow: hidden;
@@ -445,16 +412,6 @@
 .ks-clean-exit:hover,
 .ks-clean-exit:focus-visible { opacity: 0.95; }
 
-.ks-stats {
-  position: absolute;
-  right: 34px;
-  bottom: 38px;
-  z-index: 4;
-  color: rgba(245, 245, 244, 0.62);
-  font-size: 10px;
-  pointer-events: none;
-}
-
 /* Loading / error overlays */
 .ks-loading {
   position: absolute;
@@ -479,8 +436,6 @@
   border-radius: 50%;
   animation: ks-spin 0.9s linear infinite;
 }
-
-@keyframes ks-spin { to { transform: rotate(360deg); } }
 
 /* Error veils are interactive (reload button) — the plain loading veil stays click-through. */
 .ks-loading--error { color: #fca5a5; pointer-events: auto; }
@@ -827,8 +782,6 @@
   max-width: calc(100% - 440px);
 }
 
-.ks-workspace.has-sheet .ks-stats { opacity: 0; }
-
 .ks-sheet__head {
   display: flex;
   align-items: flex-start;
@@ -863,25 +816,6 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.14em;
-}
-
-.ks-coords {
-  display: flex;
-  gap: 6px;
-  font-size: 11.5px;
-}
-
-.ks-coords span {
-  padding: 2px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg-card);
-}
-
-.ks-coords i {
-  margin-right: 4px;
-  color: var(--accent);
-  font-style: normal;
 }
 
 .ks-photos {
@@ -1093,13 +1027,13 @@
   transform: translateX(-50%);
 }
 
-/* Toasts: inside the workspace root (visible in fullscreen), top-centre below the HUD row,
-   re-centred over the free area while a pin sheet is open. */
+/* Toasts: inside the workspace root (visible in fullscreen), top-centre above modals
+   and clear of HudInfo / OfflinePanel; re-centred over the free area while a pin sheet is open. */
 .ks-toasts {
   position: absolute;
-  top: 152px;
+  top: 24px;
   left: 50%;
-  z-index: 30;
+  z-index: 150;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1137,20 +1071,14 @@
 
 /* ---------- Responsive: narrow desktop / split screen ---------- */
 @media (max-width: 1279.98px) {
-  .ks-tool__sub { display: none; }
-  .ks-tool { grid-template-rows: auto; padding: 8px 14px 8px 12px; }
+  .ks-tool { padding: 8px 14px 8px 12px; }
 }
 
 @media (max-width: 1179.98px) {
   /* With a sheet open the capsule only has ~280–520 px: icons only (titles keep the names). */
   .ks-workspace.has-sheet .ks-tool__label { display: none; }
-  .ks-workspace.has-sheet .ks-tool { column-gap: 0; padding: 9px 12px; }
+  .ks-workspace.has-sheet .ks-tool { gap: 0; padding: 9px 12px; }
   .ks-hud--tl { max-width: min(380px, 48%); }
-}
-
-/* The stats line would run into the centred tool capsule. */
-@media (max-width: 1159.98px) {
-  .ks-stats { display: none; }
 }
 
 @media (max-width: 959.98px) {

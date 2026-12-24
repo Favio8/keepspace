@@ -165,6 +165,76 @@ try {
       discoverThrew && client.baseUrl === "http://192.168.1.77:8787",
       `baseUrl=${client.baseUrl}`,
     );
+
+    // Priority-ordered discover(): slower higher-priority candidate beats faster lower-priority fallback
+    const abortedUrls = [];
+    const mockHealthRes = (tag) => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      text: async () => JSON.stringify({ status: "ok", version: tag, gpu: false, engines_available: [] }),
+    });
+    const waitSignal = (ms, signal) => new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(new Error("aborted")); return; }
+      const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+      const onAbort = () => { clearTimeout(t); reject(new Error("aborted")); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+    client.preferBase("http://primary.local:8787");
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.startsWith("http://primary.local:8787")) {
+        await waitSignal(35, init?.signal);
+        return mockHealthRes("primary");
+      }
+      if (s.startsWith("http://127.0.0.1:8787")) {
+        await waitSignal(5, init?.signal);
+        return mockHealthRes("fallback");
+      }
+      await waitSignal(200, init?.signal).catch((e) => { abortedUrls.push(s); throw e; });
+      return mockHealthRes("other");
+    };
+    const hPrimary = await client.discover();
+    check(
+      "ApiClient.discover() preserves strict candidate priority when slower primary succeeds",
+      hPrimary.version === "primary" && client.baseUrl === "http://primary.local:8787" && abortedUrls.some((u) => u.startsWith("http://localhost:5173")),
+      `winner=${hPrimary.version}, base=${client.baseUrl}, aborted=${abortedUrls.length}`,
+    );
+
+    // When primary fails slowly, already-resolved secondary wins and aborts lower-priority probes
+    abortedUrls.length = 0;
+    globalThis.window.location.search = "?api=http://secondary.local:8787";
+    client.preferBase("http://primary.local:8787");
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.startsWith("http://primary.local:8787")) {
+        await waitSignal(35, init?.signal);
+        throw new Error("ECONNREFUSED");
+      }
+      if (s.startsWith("http://secondary.local:8787")) {
+        await waitSignal(5, init?.signal);
+        return mockHealthRes("secondary");
+      }
+      await waitSignal(250, init?.signal).catch((e) => { abortedUrls.push(s); throw e; });
+      return mockHealthRes("late");
+    };
+    const hSecondary = await client.discover();
+    check(
+      "ApiClient.discover() falls back to highest-priority healthy candidate and aborts lower probes",
+      hSecondary.version === "secondary" && client.baseUrl === "http://secondary.local:8787" && abortedUrls.some((u) => u.startsWith("http://127.0.0.1:8787")),
+      `winner=${hSecondary.version}, base=${client.baseUrl}, aborted=${abortedUrls.length}`,
+    );
+
+    // clearPreferred() removes remembered base and resets baseUrl
+    globalThis.window.location.search = "";
+    client.clearPreferred("http://127.0.0.1:9876/");
+    const clearedCustom = client.baseUrl === "http://127.0.0.1:9876" && store.get("keepspace.apiBase") === undefined;
+    client.preferBase("http://remote.local:8787");
+    client.clearPreferred();
+    const clearedDefault = client.baseUrl === "http://127.0.0.1:8787" && store.get("keepspace.apiBase") === undefined;
+    check("ApiClient.clearPreferred() clears preferred + storage and resets baseUrl", clearedCustom && clearedDefault, `base=${client.baseUrl}`);
+
     globalThis.fetch = prevFetch;
     globalThis.window = prevWindow;
   }
@@ -277,16 +347,34 @@ try {
     const same2 = out2.byteLength === payload2.byteLength && out2.every((v, i) => v === payload2[i]);
     check("ChunkedReceiver handles single `=` padding split across chunks", b642.endsWith("=") && !b642.endsWith("==") && same2, `${out2.byteLength} B`);
 
-    // Dangling chars rejected by finish()
+    // Unpadded 2-char and 3-char base64 tails are padded cleanly by finish()
+    const unpad2Payload = new Uint8Array([0x12, 0x34, 0x56, 0x78]); // 4 bytes -> 6 unpadded chars (rem=2)
+    const unpad2B64 = Buffer.from(unpad2Payload).toString("base64").replace(/=+$/, "");
     r.start(4);
-    r.push("AAA");
+    r.push(unpad2B64);
+    const u2Out = r.finish();
+    const unpad3Payload = new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a]); // 5 bytes -> 7 unpadded chars (rem=3)
+    const unpad3B64 = Buffer.from(unpad3Payload).toString("base64").replace(/=+$/, "");
+    r.start(5);
+    r.push(unpad3B64);
+    const u3Out = r.finish();
+    check(
+      "ChunkedReceiver.finish() pads 2-char and 3-char unpadded base64 tails",
+      u2Out.length === 4 && u2Out.every((v, i) => v === unpad2Payload[i])
+        && u3Out.length === 5 && u3Out.every((v, i) => v === unpad3Payload[i]),
+      `rem2=${unpad2B64.length % 4}, rem3=${unpad3B64.length % 4}`,
+    );
+
+    // Truly invalid 1-char dangling base64 rejected by finish()
+    r.start(4);
+    r.push("A");
     let threw = false;
     try {
       r.finish();
     } catch {
       threw = true;
     }
-    check("ChunkedReceiver.finish() rejects dangling incomplete base64 chars", threw);
+    check("ChunkedReceiver.finish() rejects dangling 1-char incomplete base64", threw);
   }
 
   // ---------------- 5. SplatSorter oscillation & dolly-back while in-flight ----------------
@@ -321,9 +409,9 @@ try {
     const { SplatSorter } = await loadTsModule("src/viewer/render/sorter.ts", [fakeWorkerPlugin]);
     const count = 65_000; // > SYNC_THRESHOLD (60,000) to engage worker mode
     const centers = new Float32Array(count * 3);
-    const initial = new Float32Array(count);
+    const initial = new Uint32Array(count);
     const applied = [];
-    const sorter = new SplatSorter(centers, count, null, initial, (_idx, vis) => applied.push(vis));
+    const sorter = new SplatSorter(centers, count, { center: [0, 0, 0], radius: 2 }, initial, (_idx, vis) => applied.push(vis));
     const fw = globalThis.__lastFakeWorker;
     const sortMsgs = () => fw.posted.filter((m) => m.type === "sort");
 
@@ -356,8 +444,131 @@ try {
       `dispatched=${afterCull.length}, thirdRowZ=${afterCull[2]?.viewRow[3]}`,
     );
 
+    // 5c. Large forward dolly triggers re-sort to drop newly behind-camera splats!
+    const thirdMsg = afterCull[2];
+    fw.deliver(thirdMsg.id, thirdMsg.out, count);
+    sorter.request([0, 1, 0, 4.0]); // +1.0 > 0.25 * radius (0.5)
+    check(
+      "SplatSorter triggers re-sort on large forward dolly (> 0.25 * radius)",
+      sortMsgs().length === 4 && sortMsgs()[3].viewRow[3] === 4.0,
+      `dispatched=${sortMsgs().length}`,
+    );
+
     sorter.dispose();
     delete globalThis.__lastFakeWorker;
+  }
+
+  // ---------------- 6. Packed 16-bit radix sort + NaN/Inf compaction + validate FOV 10 ----------------
+  {
+    const { createScratch, sortSplats } = await loadTsModule("src/viewer/render/sortCore.ts");
+    const n = 500;
+    const centers = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      // Spread along -Z (in front of camera) and a few behind (+Z)
+      centers[i * 3 + 2] = i < 50 ? 2.0 : -0.5 - ((i * 37) % 450) * 0.02;
+    }
+    const out = new Uint32Array(n);
+    const scratch = createScratch(n);
+    const vis = sortSplats(centers, n, [0, 0, 1, 0], out, scratch, { center: [0, 0, -5], radius: 5 });
+    let ordered = vis === 450;
+    for (let j = 1; j < vis && ordered; j++) {
+      // Far to near => viewZ increasing (more negative first)
+      if (centers[out[j - 1] * 3 + 2] > centers[out[j] * 3 + 2] + 1e-4) ordered = false;
+    }
+    check("sortSplats packed 16-bit radix sort orders visible splats far-to-near and culls behind-camera", ordered, `visible=${vis}/450`);
+
+    const { allocSplatData, compactDeadSplats, encodeDcByte, quantizeSh } = await loadTsModule("src/viewer/splat/splatData.ts");
+    const d = allocSplatData(4);
+    d.centers.set([0, 0, 0, NaN, 0, 0, 1, 1, 1, 2, Infinity, 0]);
+    d.scales.set([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, NaN, 0.1, 0.1, 0.1, 0.1]);
+    d.colors.set([128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255]);
+    const clean = compactDeadSplats(d);
+    check(
+      "compactDeadSplats drops NaN/Inf center & scale rows and sanitizes NaN DC/SH",
+      clean.count === 1 && encodeDcByte(NaN) === 128 && quantizeSh(NaN) === 128,
+      `surviving=${clean.count}/4`,
+    );
+
+    const { asCameraPose } = await loadTsModule("src/bridge/validate.ts");
+    const narrowFov = asCameraPose({ position: [0, 0, 3], target: [0, 0, 0], up: [0, 1, 0], fov: 12 });
+    const clampedFov = asCameraPose({ position: [0, 0, 3], target: [0, 0, 0], up: [0, 1, 0], fov: 5 });
+    check("validate.asCameraPose aligns min FOV to 10", narrowFov?.fov === 12 && clampedFov?.fov === 10, `12->${narrowFov?.fov}, 5->${clampedFov?.fov}`);
+
+    // EPS_PHI overhead/nadir pole safety with poseIsUsable() & mat4LookAt()
+    const { EPS_PHI, Spherical, V3, createMat4, mat4LookAt } = await loadTsModule("src/viewer/math.ts");
+    const { poseIsUsable } = await loadTsModule("src/viewer/cameraRig.ts");
+    const bounds = { center: [0, 0, 0], radius: 2 };
+    const topPos = new Spherical(3, 0, 0.7).makeSafe().toV3(new V3());
+    const botPos = new Spherical(3, Math.PI, 0.7).makeSafe().toV3(new V3());
+    const topUsable = poseIsUsable({ position: [topPos.x, topPos.y, topPos.z], target: [0, 0, 0], up: [0, 1, 0], fov: 50 }, bounds);
+    const botUsable = poseIsUsable({ position: [botPos.x, botPos.y, botPos.z], target: [0, 0, 0], up: [0, 1, 0], fov: 50 }, bounds);
+    const viewM = mat4LookAt(createMat4(), topPos, new V3(0, 0, 0), new V3(0, 1, 0));
+    const viewFinite = viewM.every(Number.isFinite);
+    // At theta=0.7, right vector should align with (cos 0.7, 0, -sin 0.7) without pole fallback snap
+    const expectedRx = Math.cos(0.7);
+    const expectedRz = -Math.sin(0.7);
+    const noSnap = Math.abs(viewM[0] - expectedRx) < 1e-4 && Math.abs(viewM[8] - expectedRz) < 1e-4;
+    check(
+      "EPS_PHI overhead/nadir spherical clamp passes poseIsUsable() without mat4LookAt roll snap",
+      EPS_PHI === 0.002 && topUsable && botUsable && viewFinite && noSnap,
+      `EPS_PHI=${EPS_PHI}, top=${topUsable}, bot=${botUsable}, rx=${viewM[0].toFixed(4)}`,
+    );
+
+    // DecodeWorker pre-ready onerror falls back synchronously without neutering bytes and sets decodeWorkerBlocked
+    const blockedWorkerPlugin = {
+      name: "blocked-decode-worker",
+      setup(b) {
+        b.onResolve({ filter: /decodeWorker/ }, (args) => {
+          if (!args.path.includes("worker")) return null;
+          return { path: "blocked-decode-worker", namespace: "blocked-worker" };
+        });
+        b.onLoad({ filter: /.*/, namespace: "blocked-worker" }, () => ({
+          contents: `
+            export default class BlockedDecodeWorker {
+              constructor() {
+                globalThis.__decodeWorkerSpawns = (globalThis.__decodeWorkerSpawns || 0) + 1;
+                this.onmessage = null;
+                this.onerror = null;
+                queueMicrotask(() => this.onerror?.(new Error("CSP blocked")));
+              }
+              postMessage() { throw new Error("should not postMessage before ready"); }
+              terminate() {}
+            }
+          `,
+          loader: "js",
+        }));
+      },
+    };
+    const prevWorkerGlobal = globalThis.Worker;
+    globalThis.Worker = class {};
+    globalThis.__decodeWorkerSpawns = 0;
+    const { loadSplatSource } = await loadTsModule("src/viewer/splat/loadSplat.ts", [blockedWorkerPlugin]);
+    const mkSplatBuf = (nRows) => {
+      const buf = new Uint8Array(nRows * 32);
+      const dv = new DataView(buf.buffer);
+      for (let i = 0; i < nRows; i++) {
+        const o = i * 32;
+        dv.setFloat32(o, i * 0.01, true);
+        dv.setFloat32(o + 12, 0.1, true);
+        dv.setFloat32(o + 16, 0.1, true);
+        dv.setFloat32(o + 20, 0.1, true);
+        buf[o + 24] = 200; buf[o + 25] = 150; buf[o + 26] = 100; buf[o + 27] = 255;
+        buf[o + 28] = 255; buf[o + 29] = 128; buf[o + 30] = 128; buf[o + 31] = 128;
+      }
+      return buf;
+    };
+    const b1 = mkSplatBuf(4096); // 131072 B >= WORKER_DECODE_THRESHOLD
+    const res1 = await loadSplatSource({ bytes: b1, format: "splat" });
+    const spawnsAfterFirst = globalThis.__decodeWorkerSpawns;
+    const res2 = await loadSplatSource({ bytes: mkSplatBuf(4096), format: "splat" });
+    const spawnsAfterSecond = globalThis.__decodeWorkerSpawns;
+    globalThis.Worker = prevWorkerGlobal;
+    delete globalThis.__decodeWorkerSpawns;
+    check(
+      "loadSplatSource falls back synchronously on pre-ready worker.onerror without neutering buffer and caches decodeWorkerBlocked",
+      res1.data.count === 4096 && b1.byteLength === 4096 * 32 && spawnsAfterFirst === 1 && res2.data.count === 4096 && spawnsAfterSecond === 1,
+      `spawns=${spawnsAfterFirst}->${spawnsAfterSecond}, count=${res1.data.count}`,
+    );
   }
 } finally {
   for (const f of tmpFiles) {

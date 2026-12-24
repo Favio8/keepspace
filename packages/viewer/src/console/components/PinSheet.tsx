@@ -37,6 +37,7 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
   photosRef.current = photos;
   const inFlight = useRef(0);
   const aliveRef = useRef(true);
+  const savingRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -99,7 +100,8 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
   const save = async (): Promise<void> => {
     // `Enter` in the title submits the form directly, bypassing the disabled button: never
     // save while photos are still uploading (they would silently drop from the pin).
-    if (!title.trim() || saving || inFlight.current > 0) return;
+    if (!title.trim() || savingRef.current || inFlight.current > 0) return;
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -108,7 +110,7 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
         position: initial?.position ?? position,
         title: title.trim().slice(0, 100),
         note: note.slice(0, 2000),
-        photos,
+        photos: photosRef.current,
         created_at: initial?.created_at ?? isoWithOffset(),
       });
     } catch (err) {
@@ -116,6 +118,8 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
         setError(err instanceof Error ? err.message : String(err));
         setSaving(false);
       }
+    } finally {
+      savingRef.current = false;
     }
   };
 
@@ -140,7 +144,11 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
             {photos.map((p) => (
               <figure key={p} class="ks-photo">
                 <img src={photoUrl(p)} alt="" />
-                <button type="button" class="ks-photo__remove" aria-label="移除照片" onClick={() => setPhotos((cur) => cur.filter((x) => x !== p))}>
+                <button type="button" class="ks-photo__remove" aria-label="移除照片" onClick={() => setPhotos((cur) => {
+                  const next = cur.filter((x) => x !== p);
+                  photosRef.current = next;
+                  return next;
+                })}>
                   <Icon name="close" size={12} />
                 </button>
               </figure>
@@ -193,7 +201,15 @@ export function PinCard({ pin, photoUrl, onEdit, onDelete, onClose, onFocus, onO
   const [index, setIndex] = useState(0);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const aliveRef = useRef(true);
   const n = pin.photos.length;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setIndex(0);
     setConfirm(false); // an armed "确认删除" must never carry over to another pin
@@ -249,15 +265,18 @@ export function PinCard({ pin, photoUrl, onEdit, onDelete, onClose, onFocus, onO
           class={`ks-btn ks-btn--ghost ks-btn--danger${confirm ? " is-confirm" : ""}`}
           disabled={busy}
           onClick={async () => {
+            if (busyRef.current) return;
             if (!confirm) {
               setConfirm(true);
               return;
             }
+            busyRef.current = true;
             setBusy(true);
             try {
               await onDelete();
             } finally {
-              setBusy(false);
+              busyRef.current = false;
+              if (aliveRef.current) setBusy(false);
             }
           }}
         >

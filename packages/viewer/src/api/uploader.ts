@@ -2,7 +2,7 @@
  * Resumable 5 MiB chunked uploader: init → chunk × N (X-Chunk-SHA256) → complete (file SHA-256).
  * The upload_id is remembered per file (name+size+mtime) so a reload or network drop resumes
  * from the chunks the Worker already has. Network failures pause and retry with backoff.
- * 断点续传分片上传：记住 upload_id，断网自动暂停并在恢复后从已接收分片继续。
+ * 断点续传分片上传：安全访问 localStorage、全链路透传 AbortSignal、清理计时器与媒体元素。
  */
 import { ApiError, type ApiClient } from "./client";
 import { createIncrementalSha256, sha256Hex } from "./sha256";
@@ -28,13 +28,26 @@ export type UploadMeta = Omit<UploadInitRequest, "filename" | "total_size" | "ch
 
 const resumeKey = (f: File): string => `keepspace.upload:${f.name}:${f.size}:${f.lastModified}`;
 
+function safeStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new ApiError(0, "ERR_ABORTED", "Upload cancelled"));
   return new Promise((resolve, reject) => {
-    const t = window.setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => {
+    const onAbort = (): void => {
       window.clearTimeout(t);
       reject(new ApiError(0, "ERR_ABORTED", "Upload cancelled"));
-    }, { once: true });
+    };
+    const t = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -75,8 +88,6 @@ export class ChunkedUpload {
         if (this.progress.phase === "paused") this.emit({ phase: "uploading", message: "" });
         return out;
       } catch (err) {
-        // Retry only transient failures: network drops and 5xx — except 501 (not implemented)
-        // and 507 ERR_INSUFFICIENT_DISK, which will not fix themselves by waiting.
         const retriable = err instanceof ApiError && err.code !== "ERR_ABORTED" && err.code !== "ERR_INSUFFICIENT_DISK"
           && (err.offline || (err.status >= 500 && err.status !== 501 && err.status !== 507));
         if (!retriable || attempt >= MAX_ATTEMPTS || this.ctrl.signal.aborted) throw err;
@@ -88,26 +99,31 @@ export class ChunkedUpload {
 
   private async openSession(): Promise<{ uploadId: string; chunkSize: number; total: number; have: Set<number>; warnings: string[] }> {
     const key = resumeKey(this.file);
-    const saved = localStorage.getItem(key);
+    const storage = safeStorage();
+    const saved = storage?.getItem(key);
     if (saved) {
       try {
-        const s = await this.api.uploadStatus(saved);
+        const s = await this.api.uploadStatus(saved, this.ctrl.signal);
         if (s.status === "uploading" && s.total_size === this.file.size) {
           return { uploadId: s.upload_id, chunkSize: s.chunk_size, total: s.total_chunks, have: new Set(s.received_chunks), warnings: [] };
         }
-      } catch {
+      } catch (err) {
+        if (this.ctrl.signal.aborted) throw err;
         /* expired or unknown → start fresh */
       }
-      localStorage.removeItem(key);
+      storage?.removeItem(key);
     }
-    const init = await this.api.uploadInit({
-      ...this.meta,
-      filename: this.file.name,
-      total_size: this.file.size,
-      chunk_size: CHUNK_SIZE,
-      sha256: null,
-    });
-    localStorage.setItem(key, init.upload_id);
+    const init = await this.api.uploadInit(
+      {
+        ...this.meta,
+        filename: this.file.name,
+        total_size: this.file.size,
+        chunk_size: CHUNK_SIZE,
+        sha256: null,
+      },
+      this.ctrl.signal,
+    );
+    storage?.setItem(key, init.upload_id);
     return { uploadId: init.upload_id, chunkSize: init.chunk_size, total: init.total_chunks, have: new Set(init.received_chunks), warnings: init.warnings };
   }
 
@@ -133,8 +149,8 @@ export class ChunkedUpload {
       }
       this.emit({ phase: "finalizing", message: "校验并合并分片…" });
       const digest = fileHash.hex();
-      const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest));
-      localStorage.removeItem(resumeKey(this.file));
+      const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest, this.ctrl.signal));
+      safeStorage()?.removeItem(resumeKey(this.file));
       this.emit({ phase: "done", message: "上传完成，已加入重建队列" });
       return done;
     } catch (err) {
@@ -154,7 +170,16 @@ export function probeVideoDuration(file: File): Promise<number | null> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const v = document.createElement("video");
+    let settled = false;
+    let timer = 0;
     const done = (d: number | null): void => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      v.onloadedmetadata = null;
+      v.onerror = null;
+      v.removeAttribute("src");
+      v.load();
       URL.revokeObjectURL(url);
       resolve(d);
     };
@@ -162,7 +187,7 @@ export function probeVideoDuration(file: File): Promise<number | null> {
     v.muted = true;
     v.onloadedmetadata = () => done(Number.isFinite(v.duration) ? Math.round(v.duration * 10) / 10 : null);
     v.onerror = () => done(null);
-    window.setTimeout(() => done(null), 4000);
+    timer = window.setTimeout(() => done(null), 4000);
     v.src = url;
   });
 }

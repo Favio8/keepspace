@@ -43,6 +43,7 @@ export function App(): JSX.Element {
   const [detail, setDetail] = useState<SpaceDetail | null>(null);
   const [demo, setDemo] = useState<SpaceDetail | null>(null);
   const [pairingOpen, setPairingOpen] = useState(false);
+  const [pendingPairing, setPendingPairing] = useState(false);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === "1");
   const [narrow, setNarrow] = useState(() => matches(NARROW_QUERY));
   /** User expanded the sidebar while the window is narrow (not persisted). */
@@ -52,6 +53,11 @@ export function App(): JSX.Element {
   /** Auto-select the newest space once per session; never retry ids that failed to open. */
   const autoSelectedRef = useRef(false);
   const failedIds = useRef(new Set<string>());
+  const canLeaveRef = useRef<(() => boolean) | null>(null);
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const closeUpload = useCallback(() => setUploadFile(null), []);
+  const closePairing = useCallback(() => setPairingOpen(false), []);
 
   const onJobFinished = useCallback((job: JobStatus) => {
     if (job.status === "COMPLETED") toast(`「${job.title}」重建完成`, "success", 4500);
@@ -112,12 +118,23 @@ export function App(): JSX.Element {
     window.addEventListener("contextmenu", onContextMenu);
     window.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("keydown", onKeyDown);
-    const offPairing = onDesktopOpenPairing(() => {
-      if (!workerRef.current?.pairing) {
-        toast("节点尚未就绪，请稍候", "info");
-        return;
+    const requestPairing = (): void => {
+      if (workerRef.current?.pairing) {
+        setPendingPairing(false);
+        setPairingOpen(true);
+      } else {
+        setPendingPairing(true);
+        toast("节点尚未就绪，启动后将自动打开配对窗口", "info");
       }
-      setPairingOpen(true);
+    };
+    const w = window as unknown as { __KS_OPEN_PAIRING__?: boolean };
+    if (w.__KS_OPEN_PAIRING__) {
+      delete w.__KS_OPEN_PAIRING__;
+      requestPairing();
+    }
+    const offPairing = onDesktopOpenPairing(() => {
+      delete w.__KS_OPEN_PAIRING__;
+      requestPairing();
     });
     return () => {
       window.cancelAnimationFrame(rafId);
@@ -127,6 +144,14 @@ export function App(): JSX.Element {
       offPairing();
     };
   }, [desktop]);
+
+  // Open PairingModal automatically once Worker pairing info arrives for a cold-start tray click.
+  useEffect(() => {
+    if (pendingPairing && worker.pairing) {
+      setPendingPairing(false);
+      setPairingOpen(true);
+    }
+  }, [pendingPairing, worker.pairing]);
 
   // Leave demo once a real Worker shows up.
   useEffect(() => {
@@ -207,6 +232,11 @@ export function App(): JSX.Element {
 
   useEffect(() => {
     let depth = 0;
+    const resetDrag = (): void => {
+      if (depth === 0) return;
+      depth = 0;
+      setDragging(false);
+    };
     const onEnter = (e: DragEvent): void => {
       if (!hasFiles(e)) return;
       e.preventDefault();
@@ -238,11 +268,17 @@ export function App(): JSX.Element {
     window.addEventListener("dragover", onOver);
     window.addEventListener("dragleave", onLeave);
     window.addEventListener("drop", onDrop);
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    window.addEventListener("pointermove", resetDrag, { passive: true });
     return () => {
       window.removeEventListener("dragenter", onEnter);
       window.removeEventListener("dragover", onOver);
       window.removeEventListener("dragleave", onLeave);
       window.removeEventListener("drop", onDrop);
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+      window.removeEventListener("pointermove", resetDrag);
     };
   }, [openUpload]);
 
@@ -333,9 +369,11 @@ export function App(): JSX.Element {
       return;
     }
     toast(`已永久删除「${title}」`, "info", 4000);
-    const next = worker.spaces.find((s) => s.id !== id && !failedIds.current.has(s.id));
-    setDetail(null);
-    setSelectedId(next?.id ?? null);
+    if (selectedRef.current === id) {
+      const next = worker.spaces.find((s) => s.id !== id && !failedIds.current.has(s.id));
+      setDetail(null);
+      setSelectedId(next?.id ?? null);
+    }
     void worker.refreshSpaces();
   };
 
@@ -347,6 +385,7 @@ export function App(): JSX.Element {
       void worker.refreshJobs();
     } catch (err) {
       toast(`重算失败：${errText(err)}`, "error", 5000);
+      throw err;
     }
   };
 
@@ -369,7 +408,18 @@ export function App(): JSX.Element {
     }
   };
 
+  const selectSpace = useCallback((id: string): void => {
+    if (id === selectedRef.current) {
+      if (narrowRef.current) setNarrowOpen(false);
+      return;
+    }
+    if (canLeaveRef.current && !canLeaveRef.current()) return;
+    setSelectedId(id);
+    if (narrowRef.current) setNarrowOpen(false);
+  }, []);
+
   const sidebarCollapsed = narrow ? !narrowOpen : collapsed;
+  const sidebarOverlay = narrow && narrowOpen;
 
   const overlay = !online && !demoActive ? (
     <OfflinePanel
@@ -387,9 +437,13 @@ export function App(): JSX.Element {
   ) : null;
 
   const consoleView = (
-    <div class={`ks-console${sidebarCollapsed ? " is-collapsed" : ""}`}>
+    <div class={`ks-console${sidebarCollapsed ? " is-collapsed" : ""}${sidebarOverlay ? " is-narrow-open" : ""}`}>
+      {sidebarOverlay && (
+        <div class="ks-sidebar-scrim" aria-hidden="true" onClick={() => setNarrowOpen(false)} />
+      )}
       <Sidebar
         collapsed={sidebarCollapsed}
+        overlay={sidebarOverlay}
         onToggle={() => {
           if (narrow) return setNarrowOpen(!narrowOpen);
           localStorage.setItem(SIDEBAR_KEY, collapsed ? "0" : "1");
@@ -405,7 +459,7 @@ export function App(): JSX.Element {
         jobs={online ? worker.jobs : []}
         uploads={uploads.items}
         resolveUrl={(path) => (demoActive ? path : api.url(path))}
-        onSelect={(id) => setSelectedId(id)}
+        onSelect={selectSpace}
         onOpenPairing={() => setPairingOpen(true)}
         onCancelJob={cancelJob}
         onCancelUpload={uploads.cancel}
@@ -423,6 +477,7 @@ export function App(): JSX.Element {
         engines={online ? worker.engines : []}
         defaultEngine={worker.pairing?.engine ?? null}
         overlay={overlay}
+        canLeaveRef={canLeaveRef}
         photoUrl={photoUrl}
         onSavePins={savePins}
         onUploadPhoto={uploadPhoto}
@@ -437,7 +492,7 @@ export function App(): JSX.Element {
           file={uploadFile}
           engines={online ? worker.engines : []}
           defaultEngine={worker.pairing?.engine ?? null}
-          onCancel={() => setUploadFile(null)}
+          onCancel={closeUpload}
           onConfirm={(meta) => {
             const f = uploadFile;
             setUploadFile(null);
@@ -450,7 +505,7 @@ export function App(): JSX.Element {
           info={worker.pairing}
           api={api}
           onRefreshPairing={worker.refreshPairing}
-          onClose={() => setPairingOpen(false)}
+          onClose={closePairing}
         />
       )}
       {dragging && online && (

@@ -31,6 +31,7 @@ export function useToasts(): Toast[] {
   const [list, setList] = useState<Toast[]>(toasts);
   useEffect(() => {
     listeners.add(setList);
+    setList(toasts);
     return () => {
       listeners.delete(setList);
     };

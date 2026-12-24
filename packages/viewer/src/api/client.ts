@@ -1,11 +1,10 @@
 /**
  * KeepSpace Worker API client.
- * - Base URL discovery: `?api=` → VITE_API_BASE_URL → same origin (when served by the Worker)
- *   → http://127.0.0.1:8787 (Vite dev / file://).
+ * - Base URL discovery: concurrent candidate probing (aborting losing probes) with an optional
+ *   fast 500 ms `desktopOnly` probe during Tauri cold-start.
  * - Auth bootstrap: `GET /api/pairing/info` works without a token from localhost; the returned
- *   token is attached as `X-KeepSpace-Token` to every later call. Remote LAN browsers can pass
- *   `?token=` once (persisted in localStorage).
- * Worker API 客户端：自动发现地址、本机免 Token 引导配对、统一错误信封解析。
+ *   token is attached as `X-KeepSpace-Token` to every later call.
+ * Worker API 客户端：并发节点探测、本机免 Token 引导配对、统一错误信封解析。
  */
 import type { MemoryPin } from "../bridge/protocol";
 import { getDesktopWorkerUrl, isTauriDesktop } from "../desktop/tauriBridge";
@@ -101,6 +100,11 @@ interface RequestOptions {
   baseUrl?: string;
 }
 
+export interface DiscoverOptions {
+  desktopOnly?: boolean;
+  signal?: AbortSignal;
+}
+
 export class ApiClient {
   baseUrl: string;
   token: string | null;
@@ -115,27 +119,130 @@ export class ApiClient {
     this.token = queryToken ?? safeStorage()?.getItem(TOKEN_KEY) ?? null;
   }
 
-  /** Probes candidate URLs without clobbering `this.baseUrl` until `/api/health` succeeds. */
-  async discover(): Promise<HealthInfo> {
-    let lastErr: unknown = null;
+  /**
+   * Probes candidate URLs concurrently without clobbering `this.baseUrl` until `/api/health`
+   * succeeds, aborting losing probes immediately. Pass `{ desktopOnly: true }` during Tauri
+   * cold-start for a fast 500 ms local desktop probe only.
+   */
+  async discover(opts: DiscoverOptions = {}): Promise<HealthInfo> {
     const prevBase = this.baseUrl;
-    const baseCandidates = candidateBaseUrls(this.preferred);
     const desktopUrl = isTauriDesktop() ? await getDesktopWorkerUrl() : null;
+
+    if (opts.desktopOnly) {
+      const target = trimSlash(desktopUrl ?? DEFAULT_WORKER_URL);
+      try {
+        const reqOpts: RequestOptions = { auth: false, timeoutMs: 500, baseUrl: target };
+        if (opts.signal) reqOpts.signal = opts.signal;
+        const health = await this.request<HealthInfo>("/api/health", reqOpts);
+        this.baseUrl = target;
+        safeStorage()?.setItem(BASE_KEY, target);
+        return health;
+      } catch (err) {
+        this.baseUrl = this.preferred ?? prevBase;
+        throw err instanceof ApiError ? err : new ApiError(0, "ERR_OFFLINE", "Worker unreachable");
+      }
+    }
+
+    const baseCandidates = candidateBaseUrls(this.preferred);
     const candidates = desktopUrl
       ? [...new Set(this.preferred ? [trimSlash(this.preferred), trimSlash(desktopUrl), ...baseCandidates] : [trimSlash(desktopUrl), ...baseCandidates])]
       : baseCandidates;
-    for (const candidate of candidates) {
+
+    if (candidates.length === 1) {
+      const candidate = candidates[0]!;
       try {
-        const health = await this.request<HealthInfo>("/api/health", { auth: false, timeoutMs: 2500, baseUrl: candidate });
+        const reqOpts: RequestOptions = { auth: false, timeoutMs: 2500, baseUrl: candidate };
+        if (opts.signal) reqOpts.signal = opts.signal;
+        const health = await this.request<HealthInfo>("/api/health", reqOpts);
         this.baseUrl = candidate;
         safeStorage()?.setItem(BASE_KEY, candidate);
         return health;
       } catch (err) {
-        lastErr = err;
+        this.baseUrl = this.preferred ?? prevBase;
+        throw err instanceof ApiError ? err : new ApiError(0, "ERR_OFFLINE", "Worker unreachable");
       }
     }
-    this.baseUrl = this.preferred ?? prevBase;
-    throw lastErr instanceof ApiError ? lastErr : new ApiError(0, "ERR_OFFLINE", "Worker unreachable");
+
+    // Concurrent probing preserving strict candidate priority order: record each outcome and
+    // resolve with the highest-priority healthy candidate once all higher-priority probes finish.
+    const ctrls = candidates.map(() => new AbortController());
+    const abortAll = (): void => {
+      for (let i = 0; i < ctrls.length; i++) ctrls[i]!.abort();
+    };
+    if (opts.signal?.aborted) {
+      abortAll();
+      this.baseUrl = this.preferred ?? prevBase;
+      throw new ApiError(0, "ERR_ABORTED", "Request aborted");
+    }
+
+    let onExtAbort: (() => void) | null = null;
+    try {
+      const winner = await new Promise<{ candidate: string; health: HealthInfo }>((resolve, reject) => {
+        type ProbeOutcome = { ok: true; health: HealthInfo } | { ok: false; err: unknown };
+        const results: Array<ProbeOutcome | undefined> = new Array(candidates.length);
+        let settled = false;
+
+        const evaluate = (): void => {
+          if (settled) return;
+          if (opts.signal?.aborted) {
+            settled = true;
+            abortAll();
+            reject(new ApiError(0, "ERR_ABORTED", "Request aborted"));
+            return;
+          }
+          let lastErr: unknown = null;
+          for (let i = 0; i < candidates.length; i++) {
+            const r = results[i];
+            if (!r) return; // wait for higher-priority candidate
+            if (r.ok) {
+              settled = true;
+              for (let j = i + 1; j < ctrls.length; j++) ctrls[j]!.abort();
+              resolve({ candidate: candidates[i]!, health: r.health });
+              return;
+            }
+            lastErr = r.err;
+          }
+          settled = true;
+          reject(lastErr);
+        };
+
+        onExtAbort = (): void => {
+          abortAll();
+          if (!settled) {
+            settled = true;
+            reject(new ApiError(0, "ERR_ABORTED", "Request aborted"));
+          }
+        };
+        opts.signal?.addEventListener("abort", onExtAbort, { once: true });
+
+        candidates.forEach((candidate, idx) => {
+          void this.request<HealthInfo>("/api/health", {
+            auth: false,
+            timeoutMs: 2500,
+            baseUrl: candidate,
+            signal: ctrls[idx]!.signal,
+          }).then(
+            (health) => {
+              results[idx] = { ok: true, health };
+              for (let j = idx + 1; j < ctrls.length; j++) ctrls[j]!.abort();
+              evaluate();
+            },
+            (err) => {
+              results[idx] = { ok: false, err };
+              evaluate();
+            },
+          );
+        });
+      });
+      this.baseUrl = winner.candidate;
+      safeStorage()?.setItem(BASE_KEY, winner.candidate);
+      return winner.health;
+    } catch (err) {
+      this.baseUrl = this.preferred ?? prevBase;
+      throw err instanceof ApiError ? err : new ApiError(0, "ERR_OFFLINE", "Worker unreachable");
+    } finally {
+      if (onExtAbort) opts.signal?.removeEventListener("abort", onExtAbort);
+    }
   }
 
   /** Remembers a user-chosen node address (`keepspace.apiBase`) and tries it first next time. */
@@ -143,6 +250,13 @@ export class ApiClient {
     this.preferred = trimSlash(url);
     this.baseUrl = this.preferred;
     safeStorage()?.setItem(BASE_KEY, this.preferred);
+  }
+
+  /** Clears any user-chosen preferred node and resets baseUrl to the local fallback. */
+  clearPreferred(fallbackUrl?: string): void {
+    this.preferred = null;
+    safeStorage()?.removeItem(BASE_KEY);
+    this.baseUrl = trimSlash(fallbackUrl ?? DEFAULT_WORKER_URL);
   }
 
   /** Bootstraps pairing info (and the token on localhost). */
@@ -181,6 +295,9 @@ export class ApiClient {
   }
 
   async request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+    if (opts.signal?.aborted) {
+      throw new ApiError(0, "ERR_ABORTED", "Request aborted");
+    }
     const headers: Record<string, string> = { Accept: "application/json", ...opts.headers };
     if (opts.auth !== false && this.token) headers["X-KeepSpace-Token"] = this.token;
     let body = opts.body ?? null;
@@ -192,6 +309,7 @@ export class ApiClient {
     const timer = window.setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 30_000);
     const onAbort = (): void => ctrl.abort();
     opts.signal?.addEventListener("abort", onAbort);
+    if (opts.signal?.aborted) ctrl.abort();
     let res: Response;
     try {
       res = await fetch(`${opts.baseUrl ?? this.baseUrl}${path}`, {
@@ -261,10 +379,6 @@ export class ApiClient {
   patchSpace(id: string, patch: SpacePatch): Promise<SpaceDetail> {
     return this.request(`/api/spaces/${encodeURIComponent(id)}`, { method: "PATCH", json: patch });
   }
-  /**
-   * Permanently deletes `vault/{id}/`. Rejects with `409 ERR_SPACE_BUSY` while a
-   * reconstruction job still targets the space (CONTRACTS §2.5).
-   */
   deleteSpace(id: string): Promise<{ deleted: boolean; space_id: string }> {
     return this.request(`/api/spaces/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
@@ -290,11 +404,15 @@ export class ApiClient {
   }
 
   // ---- Chunked uploads (see uploader.ts for the resumable driver) ----
-  uploadInit(req: UploadInitRequest): Promise<UploadInitResponse> {
-    return this.request("/api/uploads/init", { method: "POST", json: req });
+  uploadInit(req: UploadInitRequest, signal?: AbortSignal): Promise<UploadInitResponse> {
+    const opts: RequestOptions = { method: "POST", json: req };
+    if (signal) opts.signal = signal;
+    return this.request("/api/uploads/init", opts);
   }
-  uploadStatus(uploadId: string): Promise<UploadStatus> {
-    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`);
+  uploadStatus(uploadId: string, signal?: AbortSignal): Promise<UploadStatus> {
+    const opts: RequestOptions = {};
+    if (signal) opts.signal = signal;
+    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`, opts);
   }
   uploadChunk(uploadId: string, index: number, data: ArrayBuffer, sha256: string, signal?: AbortSignal): Promise<{ received_chunks: number[] }> {
     const opts: RequestOptions = {
@@ -306,7 +424,9 @@ export class ApiClient {
     if (signal) opts.signal = signal;
     return this.request(`/api/uploads/${encodeURIComponent(uploadId)}/chunk/${index}`, opts);
   }
-  uploadComplete(uploadId: string, sha256: string): Promise<UploadCompleteResponse> {
-    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", json: { sha256 }, timeoutMs: 300_000 });
+  uploadComplete(uploadId: string, sha256: string, signal?: AbortSignal): Promise<UploadCompleteResponse> {
+    const opts: RequestOptions = { method: "POST", json: { sha256 }, timeoutMs: 300_000 };
+    if (signal) opts.signal = signal;
+    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, opts);
   }
 }

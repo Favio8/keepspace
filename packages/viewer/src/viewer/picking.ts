@@ -5,9 +5,10 @@
  * accumulated alpha first reaches 0.5 (PRD §5.3). No hit → null → ERR_NO_SURFACE_HIT.
  *
  * Acceleration: splats are bucketed in Morton (Z-curve) order into blocks of 128, and each
- * block stores the AABB of its splats' 3σ extents. A ray only visits blocks whose AABB it
- * crosses, so on a 500k-splat room the inner ellipsoid test runs on ~1–2% of the splats.
- * 射线与高斯椭球求交（前到后 alpha 累积 ≥0.5 视为表面）；128 个高斯一块的 AABB 分块索引加速。
+ * block stores the AABB of its splats' 3σ extents. Hit blocks are sorted front-to-back by
+ * entry distance `t0` so rays early-terminate once accumulated alpha reaches `surfaceAlpha`
+ * before the next block starts — skipping all occluded blocks behind the front surface.
+ * 射线与高斯椭球求交（前到后 alpha 累积 ≥0.5 视为表面）；AABB 分块按进入距离 t0 前→后排序并提前终止。
  */
 import type { Vec3 } from "../bridge/protocol";
 import type { SplatData } from "./splat/splatData";
@@ -49,7 +50,6 @@ export interface PickIndex {
 
 const indexCache = new WeakMap<SplatData, PickIndex>();
 
-/** Spreads the low 5 bits of v so there are two zero bits between each (for 3D Morton). */
 function part1By2(v: number): number {
   v &= 0x1f;
   v = (v | (v << 8)) & 0x0300f00f;
@@ -69,9 +69,6 @@ export function buildPickIndex(data: SplatData, sigma = DEFAULT_SIGMA, minOpacit
   const { centers: c, scales: s, colors } = data;
   const { center, radius } = data.bounds;
   const alphaFloor = minOpacity * 255;
-  // Quantize into a 32³ grid spanning the robust scene box (floaters clamp to the edges),
-  // and precompute each splat's 3σ reach (-1 = below the opacity floor) in the same
-  // sequential pass so the gather below touches as little memory as possible.
   const ext = Math.max(radius * 2.5, 1e-3);
   const lx = center[0] - ext, ly = center[1] - ext, lz = center[2] - ext;
   const q = GRID / (2 * ext);
@@ -115,7 +112,6 @@ export function buildPickIndex(data: SplatData, sigma = DEFAULT_SIGMA, minOpacit
       if (pz + r > z1) z1 = pz + r;
     }
     const o = b * 6;
-    // Empty block (all below the floor) keeps an inverted box that no ray can hit.
     boxes[o] = x0; boxes[o + 1] = y0; boxes[o + 2] = z0;
     boxes[o + 3] = x1; boxes[o + 4] = y1; boxes[o + 5] = z1;
   }
@@ -124,29 +120,95 @@ export function buildPickIndex(data: SplatData, sigma = DEFAULT_SIGMA, minOpacit
   return index;
 }
 
-/** Slab test: does the ray segment [near, far] cross the box at block b? */
-function rayHitsBox(boxes: Float32Array, b: number, ox: number, oy: number, oz: number, ix: number, iy: number, iz: number, near: number, far: number): boolean {
+/** Slab test returning entry distance `t0` if the ray segment [near, far] hits block b, or -1 on miss. */
+function rayBoxEntry(
+  boxes: Float32Array,
+  b: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  ix: number,
+  iy: number,
+  iz: number,
+  near: number,
+  far: number,
+): number {
   const o = b * 6;
-  if (boxes[o]! > boxes[o + 3]!) return false; // empty block
+  if (boxes[o]! > boxes[o + 3]!) return -1;
   let t0 = near, t1 = far;
   let ta = (boxes[o]! - ox) * ix, tb = (boxes[o + 3]! - ox) * ix;
   if (ta > tb) { const s = ta; ta = tb; tb = s; }
   if (ta > t0) t0 = ta;
   if (tb < t1) t1 = tb;
-  if (t0 > t1) return false;
+  if (t0 > t1) return -1;
   ta = (boxes[o + 1]! - oy) * iy; tb = (boxes[o + 4]! - oy) * iy;
   if (ta > tb) { const s = ta; ta = tb; tb = s; }
   if (ta > t0) t0 = ta;
   if (tb < t1) t1 = tb;
-  if (t0 > t1) return false;
+  if (t0 > t1) return -1;
   ta = (boxes[o + 2]! - oz) * iz; tb = (boxes[o + 5]! - oz) * iz;
   if (ta > tb) { const s = ta; ta = tb; tb = s; }
   if (ta > t0) t0 = ta;
   if (tb < t1) t1 = tb;
-  return t0 <= t1;
+  return t0 <= t1 ? t0 : -1;
 }
 
 interface Candidate { t: number; a: number; m2: number; i: number }
+
+// Reusable scratch arrays for block sorting & hit accumulation (zero per-pick array churn).
+let scratchCap = 0;
+let scratchBlocks = new Int32Array(0);
+let scratchT0 = new Float32Array(0);
+const scratchHits: Candidate[] = [];
+
+function ensureScratch(cap: number): void {
+  if (cap <= scratchCap) return;
+  const next = Math.max(256, cap);
+  scratchBlocks = new Int32Array(next);
+  scratchT0 = new Float32Array(next);
+  scratchCap = next;
+}
+
+/** In-place quicksort of parallel (blocks, t0) arrays by entry distance ascending. */
+function sortHitBlocks(blocks: Int32Array, t0: Float32Array, lo: number, hi: number): void {
+  while (lo < hi) {
+    if (hi - lo < 16) {
+      for (let i = lo + 1; i <= hi; i++) {
+        const keyT = t0[i]!;
+        const keyB = blocks[i]!;
+        let j = i - 1;
+        while (j >= lo && t0[j]! > keyT) {
+          t0[j + 1] = t0[j]!;
+          blocks[j + 1] = blocks[j]!;
+          j--;
+        }
+        t0[j + 1] = keyT;
+        blocks[j + 1] = keyB;
+      }
+      return;
+    }
+    const pivot = t0[(lo + hi) >> 1]!;
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (t0[i]! < pivot) i++;
+      while (t0[j]! > pivot) j--;
+      if (i <= j) {
+        const tt = t0[i]!; t0[i] = t0[j]!; t0[j] = tt;
+        const tb = blocks[i]!; blocks[i] = blocks[j]!; blocks[j] = tb;
+        i++;
+        j--;
+      }
+    }
+    if (j - lo < hi - i) {
+      if (lo < j) sortHitBlocks(blocks, t0, lo, j);
+      lo = i;
+    } else {
+      if (i < hi) sortHitBlocks(blocks, t0, i, hi);
+      hi = j;
+    }
+  }
+}
 
 /** Ray in the splat buffer's own (mesh-local) space; `dir` need not be normalized. */
 export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOptions = {}): PickHit | null {
@@ -161,7 +223,8 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
   const dx = dir[0] / len, dy = dir[1] / len, dz = dir[2] / len;
   const { centers: c, scales: s, rotations: q, colors } = data;
   const minAlphaByte = minOpacity * 255;
-  const hits: Candidate[] = [];
+  const hits = scratchHits;
+  hits.length = 0;
 
   const test = (i: number): void => {
     if (colors[i * 4 + 3]! <= minAlphaByte) return;
@@ -173,13 +236,11 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
     const perp2 = vx * vx + vy * vy + vz * vz - tc * tc;
     if (perp2 > reach * reach) return;
 
-    // Rotate (origin - center) and dir into the splat's local frame: Rᵀ·v, then divide by scale.
     const w = q[i * 4]!, x = q[i * 4 + 1]!, y = q[i * 4 + 2]!, z = q[i * 4 + 3]!;
     const r00 = 1 - 2 * (y * y + z * z), r01 = 2 * (x * y - w * z), r02 = 2 * (x * z + w * y);
     const r10 = 2 * (x * y + w * z), r11 = 1 - 2 * (x * x + z * z), r12 = 2 * (y * z - w * x);
     const r20 = 2 * (x * z - w * y), r21 = 2 * (y * z + w * x), r22 = 1 - 2 * (x * x + y * y);
     const isx = 1 / Math.max(sx, 1e-7), isy = 1 / Math.max(sy, 1e-7), isz = 1 / Math.max(sz, 1e-7);
-    // local origin = Rᵀ(o - c) = -Rᵀ v
     const lox = -(r00 * vx + r10 * vy + r20 * vz) * isx;
     const loy = -(r01 * vx + r11 * vy + r21 * vz) * isy;
     const loz = -(r02 * vx + r12 * vy + r22 * vz) * isz;
@@ -200,10 +261,38 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
   if (minAlphaByte >= DEFAULT_MIN_OPACITY * 255 - 1e-6 && cutoff <= DEFAULT_SIGMA) {
     const index = buildPickIndex(data);
     const { order, boxes, blockCount } = index;
-    // Box near/far are padded by the largest reach implicitly (boxes are already 3σ-expanded).
     const ix = 1 / (dx === 0 ? 1e-30 : dx), iy = 1 / (dy === 0 ? 1e-30 : dy), iz = 1 / (dz === 0 ? 1e-30 : dz);
+    ensureScratch(blockCount);
+    let hitCount = 0;
     for (let b = 0; b < blockCount; b++) {
-      if (!rayHitsBox(boxes, b, ox, oy, oz, ix, iy, iz, near, far)) continue;
+      const entryT = rayBoxEntry(boxes, b, ox, oy, oz, ix, iy, iz, near, far);
+      if (entryT >= 0) {
+        scratchBlocks[hitCount] = b;
+        scratchT0[hitCount] = entryT;
+        hitCount++;
+      }
+    }
+    if (hitCount > 1) sortHitBlocks(scratchBlocks, scratchT0, 0, hitCount - 1);
+
+    // Traverse hit blocks front-to-back and early-terminate once all hits strictly in front of
+    // the next block's entry `t0` already reach `surfaceAlpha` (guaranteed exact!).
+    for (let hIdx = 0; hIdx < hitCount; hIdx++) {
+      const nextT0 = scratchT0[hIdx]!;
+      if (hits.length > 0 && hIdx > 0) {
+        hits.sort((h1, h2) => h1.t - h2.t || h1.i - h2.i);
+        let tr = 1;
+        for (let k = 0; k < hits.length; k++) {
+          const cand = hits[k]!;
+          if (cand.t > nextT0) break;
+          tr *= 1 - Math.min(0.99, cand.a);
+          if (1 - tr >= surfaceAlpha) {
+            const out = toHit(origin, [dx, dy, dz], cand, 1 - tr);
+            hits.length = 0;
+            return out;
+          }
+        }
+      }
+      const b = scratchBlocks[hIdx]!;
       const end = Math.min(data.count, (b + 1) * PICK_BLOCK_SIZE);
       for (let k = b * PICK_BLOCK_SIZE; k < end; k++) test(order[k]!);
     }
@@ -212,16 +301,20 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
   }
   if (hits.length === 0) return null;
 
-  // Tie-break on splat index so the result never depends on candidate visiting order.
   hits.sort((h1, h2) => h1.t - h2.t || h1.i - h2.i);
   let transmittance = 1;
   for (const h of hits) {
     transmittance *= 1 - Math.min(0.99, h.a);
-    if (1 - transmittance >= surfaceAlpha) return toHit(origin, [dx, dy, dz], h, 1 - transmittance);
+    if (1 - transmittance >= surfaceAlpha) {
+      const out = toHit(origin, [dx, dy, dz], h, 1 - transmittance);
+      hits.length = 0;
+      return out;
+    }
   }
-  // Sparse region: accept the front-most splat whose 1σ core the ray actually pierces.
   const core = hits.find((h) => h.m2 <= 1);
-  return core ? toHit(origin, [dx, dy, dz], core, 1 - transmittance) : null;
+  const out = core ? toHit(origin, [dx, dy, dz], core, 1 - transmittance) : null;
+  hits.length = 0;
+  return out;
 }
 
 function toHit(o: Vec3, d: Vec3, h: Candidate, alpha: number): PickHit {

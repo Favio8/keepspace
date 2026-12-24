@@ -42,6 +42,12 @@ export interface SplatData {
 export type ColorDomain = "sh_dc" | "srgb";
 export type ShDegree = 0 | 1 | 2 | 3;
 
+/** Hard safety cap on decoded Gaussian count to prevent OOM on malformed headers. */
+export const MAX_SPLAT_COUNT = 20_000_000;
+/** Safe log-scale bounds before exp(): [e^-15 ≈ 3e-7, e^10 ≈ 22026]. */
+export const LOG_SCALE_MIN = -15;
+export const LOG_SCALE_MAX = 10;
+
 /** Non-DC SH coefficients per color channel for a degree: 0, 3, 8, 15. */
 export function shCoeffs(degree: number): number {
   return degree === 1 ? 3 : degree === 2 ? 8 : degree === 3 ? 15 : 0;
@@ -53,14 +59,20 @@ export const shBytesPerSplat = (degree: number): number => shCoeffs(degree) * 3;
 /** SPZ color scale: DC byte / 255 = f_dc · COLOR_SCALE + 0.5. */
 export const SPZ_COLOR_SCALE = 0.15;
 
-/** f_dc → SPZ DC byte (the "sh_dc" color domain). */
-export const encodeDcByte = (fdc: number): number => Math.round(clamp01(fdc * SPZ_COLOR_SCALE + 0.5) * 255);
+/** f_dc → SPZ DC byte (the "sh_dc" color domain). Non-finite input sanitizes to neutral 128. */
+export const encodeDcByte = (fdc: number): number =>
+  Number.isFinite(fdc) ? Math.round(clamp01(fdc * SPZ_COLOR_SCALE + 0.5) * 255) : 128;
 
-/** SPZ / KeepSpace SH quantization: coeff → byte (inverse of `(byte - 128) / 128`). */
+/** SPZ / KeepSpace SH quantization: coeff → byte (inverse of `(byte - 128) / 128`). Non-finite → 128. */
 export const quantizeSh = (v: number): number => {
+  if (!Number.isFinite(v)) return 128;
   const q = Math.round(v * 128 + 128);
   return q < 0 ? 0 : q > 255 ? 255 : q;
 };
+
+/** Clamps a log-scale to [-15, 10] before Math.exp(). */
+export const clampLogScale = (v: number): number =>
+  v < LOG_SCALE_MIN ? LOG_SCALE_MIN : v > LOG_SCALE_MAX ? LOG_SCALE_MAX : v;
 
 export interface SplatBounds {
   min: [number, number, number];
@@ -72,7 +84,7 @@ export interface SplatBounds {
 
 export const SH_C0 = 0.28209479177387814;
 
-export const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
+export const sigmoid = (x: number): number => (Number.isFinite(x) ? 1 / (1 + Math.exp(-x)) : x > 0 ? 1 : 0);
 
 export const clamp01 = (x: number): number => (x < 0 ? 0 : x > 1 ? 1 : x);
 
@@ -119,10 +131,8 @@ function percentile(sorted: Float32Array, p: number): number {
 export const BOUNDS_SAMPLES = 16_384;
 
 /**
- * Removes splats whose opacity byte is 0 (fully transparent "dead" Gaussians left behind by
- * pruning-free trainers). They are never drawn (shader culls α < 1/255) nor picked, yet they
- * cost texture memory, sort time and an instanced quad each. Compacts in place and returns the
- * surviving count. When more than 10% die, the arrays are reallocated so the memory is freed.
+ * Removes dead splats (opacity byte === 0) and malformed splats with non-finite center/scale
+ * or negative scale. Compacts in place and shrinks backing buffers when > 10% are dropped.
  */
 export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData, "bounds"> {
   const n = d.count;
@@ -132,16 +142,29 @@ export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData,
   let k = 0;
   for (let i = 0; i < n; i++) {
     if (col[i * 4 + 3] === 0) continue;
+    const i3 = i * 3;
+    const cx = c[i3]!, cy = c[i3 + 1]!, cz = c[i3 + 2]!;
+    const sx = s[i3]!, sy = s[i3 + 1]!, sz = s[i3 + 2]!;
+    if (
+      !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)
+      || !Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz)
+      || sx < 0 || sy < 0 || sz < 0
+    ) {
+      continue;
+    }
     if (k !== i) {
-      c[k * 3] = c[i * 3]!; c[k * 3 + 1] = c[i * 3 + 1]!; c[k * 3 + 2] = c[i * 3 + 2]!;
-      s[k * 3] = s[i * 3]!; s[k * 3 + 1] = s[i * 3 + 1]!; s[k * 3 + 2] = s[i * 3 + 2]!;
-      r[k * 4] = r[i * 4]!; r[k * 4 + 1] = r[i * 4 + 1]!; r[k * 4 + 2] = r[i * 4 + 2]!; r[k * 4 + 3] = r[i * 4 + 3]!;
-      col[k * 4] = col[i * 4]!; col[k * 4 + 1] = col[i * 4 + 1]!; col[k * 4 + 2] = col[i * 4 + 2]!; col[k * 4 + 3] = col[i * 4 + 3]!;
+      const k3 = k * 3;
+      const k4 = k * 4;
+      const i4 = i * 4;
+      c[k3] = cx; c[k3 + 1] = cy; c[k3 + 2] = cz;
+      s[k3] = sx; s[k3 + 1] = sy; s[k3 + 2] = sz;
+      r[k4] = r[i4]!; r[k4 + 1] = r[i4 + 1]!; r[k4 + 2] = r[i4 + 2]!; r[k4 + 3] = r[i4 + 3]!;
+      col[k4] = col[i4]!; col[k4 + 1] = col[i4 + 1]!; col[k4 + 2] = col[i4 + 2]!; col[k4 + 3] = col[i4 + 3]!;
       if (sh) sh.copyWithin(k * shStride, i * shStride, (i + 1) * shStride);
     }
     k++;
   }
-  if (k === n) return d; // nothing dead (k === 0 yields count 0 → "zero Gaussians" error upstream)
+  if (k === n) return d;
   const copy = n - k > n * 0.1;
   const cut = <T extends Float32Array | Uint8Array>(a: T, len: number): T => (copy ? a.slice(0, len) : a.subarray(0, len)) as T;
   const out = { ...d, count: k, centers: cut(c, k * 3), scales: cut(s, k * 3), rotations: cut(r, k * 4), colors: cut(col, k * 4) };
@@ -150,10 +173,9 @@ export function compactDeadSplats(d: Omit<SplatData, "bounds">): Omit<SplatData,
 }
 
 export function computeBounds(centers: Float32Array, count: number): SplatBounds {
+  if (count === 0) return { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], radius: 1 };
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  // Robust percentile stats from ≤ ~16k evenly strided samples (3 tiny sorts instead of
-  // sorting 200k floats per axis); min/max still see every splat.
   const step = Math.max(1, Math.floor(count / BOUNDS_SAMPLES));
   const n = Math.ceil(count / step);
   const axes = [new Float32Array(n), new Float32Array(n), new Float32Array(n)] as const;
@@ -171,7 +193,6 @@ export function computeBounds(centers: Float32Array, count: number): SplatBounds
       k++;
     }
   }
-  if (count === 0) return { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], radius: 1 };
   const center: [number, number, number] = [0, 0, 0];
   let radius = 0;
   for (let a = 0; a < 3; a++) {

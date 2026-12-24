@@ -119,10 +119,21 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const logRef = useRef<HTMLPreElement>(null);
+  const aliveRef = useRef(true);
+  const busyRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const pinnedRef = useRef(true);
   const active = ACTIVE_JOB_STATES.includes(job.status);
   const telemetry = TELEMETRY_STATES.includes(job.status) ? formatTelemetry(parseTrainingTelemetry(job.log_tail) ?? { step: null, total: null, psnr: null }) : null;
   const hint = job.status === "FAILED" ? (job.error_code && JOB_ERROR_HINTS[job.error_code]) || "任务未能完成，可展开「技术详情」查看具体原因。" : null;
   const rawError = job.status === "FAILED" && (job.error_code || job.error_message);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!confirm) return;
@@ -131,8 +142,18 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
   }, [confirm]);
 
   useEffect(() => {
-    if (details && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [details, job.log_tail.length]);
+    if (!details) {
+      wasOpenRef.current = false;
+      pinnedRef.current = true;
+      return;
+    }
+    const el = logRef.current;
+    if (!el) return;
+    if (!wasOpenRef.current || pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    wasOpenRef.current = true;
+  }, [details, job.log_tail]);
 
   return (
     <article class={`ks-job ks-job--${job.status.toLowerCase()}`}>
@@ -161,11 +182,19 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
             class={`ks-link ks-link--danger${confirm ? " is-confirm" : ""}`}
             disabled={busy}
             onClick={async () => {
+              if (busyRef.current) return;
               if (!confirm) return setConfirm(true);
+              busyRef.current = true;
               setBusy(true);
-              await onCancel(job.job_id);
-              setBusy(false);
-              setConfirm(false);
+              try {
+                await onCancel(job.job_id);
+              } finally {
+                busyRef.current = false;
+                if (aliveRef.current) {
+                  setBusy(false);
+                  setConfirm(false);
+                }
+              }
             }}
           >
             {confirm ? "确认终止？" : "取消"}
@@ -187,7 +216,14 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
           {rawError && (
             <p class="ks-job__error"><b class="mono">{job.error_code}</b> {job.error_message}</p>
           )}
-          <pre class="ks-job__log mono" ref={logRef}>{job.log_tail.length ? job.log_tail.join("\n") : "（暂无日志）"}</pre>
+          <pre
+            class="ks-job__log mono"
+            ref={logRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+            }}
+          >{job.log_tail.length ? job.log_tail.join("\n") : "（暂无日志）"}</pre>
         </div>
       )}
     </article>

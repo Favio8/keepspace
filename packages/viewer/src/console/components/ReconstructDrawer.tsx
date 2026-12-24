@@ -4,7 +4,7 @@
  * 重新生成空间抽屉（高级选项）。
  */
 import type { JSX } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { EngineName, PresetName, ReconstructRequest, SpaceDetail } from "../../api/types";
 import { engineLabel, formatCount, formatPsnr, visibleEngines } from "../format";
 import { Icon } from "./Icon";
@@ -47,7 +47,23 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
   // Free-form text while typing; clamped only on blur / submit.
   const [itersText, setItersText] = useState(String(PRESETS[startPreset].iters));
   const [busy, setBusy] = useState(false);
+  const aliveRef = useRef(true);
+  const busyRef = useRef(false);
   const iters = clampIters(itersText, PRESETS[preset].iters);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const engineListKey = engineList.join(",");
+  useEffect(() => {
+    if (engineList.length > 0 && !engineList.includes(engine)) {
+      setEngine(defaultEngine && engineList.includes(defaultEngine) ? defaultEngine : engineList[0]!);
+    }
+  }, [engineListKey, engine, defaultEngine]);
 
   const pickPreset = (p: Exclude<PresetName, "custom">): void => {
     setPreset(p);
@@ -126,12 +142,15 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
             class="ks-btn ks-btn--primary"
             disabled={disabled || busy}
             onClick={async () => {
+              if (disabled || busyRef.current) return;
               setItersText(String(iters));
+              busyRef.current = true;
               setBusy(true);
               try {
                 await onSubmit({ engine, preset: custom ? "custom" : preset, target_frames: frames, max_splats: splats, iterations: iters });
               } finally {
-                setBusy(false);
+                busyRef.current = false;
+                if (aliveRef.current) setBusy(false);
               }
             }}
           >

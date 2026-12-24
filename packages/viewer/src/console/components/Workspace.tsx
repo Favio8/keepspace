@@ -5,7 +5,7 @@
  * 右侧 3D 工作区：全幅查看器 + 悬浮 HUD + 底部工具胶囊 + 锚点抽屉 + 重算抽屉 + 大图浏览 + 通知。
  */
 import type { ComponentChildren, JSX } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRef } from "preact/hooks";
 import type { CameraPose, MemoryPin, Vec3, ViewerMode } from "../../bridge/protocol";
 import { stripVaultSig } from "../../api/hmac";
 import type { EngineName, ReconstructRequest, SpaceDetail } from "../../api/types";
@@ -37,6 +37,8 @@ export interface WorkspaceProps {
   engines: EngineName[];
   defaultEngine: EngineName | null;
   overlay: ComponentChildren;
+  /** Exposes the unsaved-pin-draft guard so App can confirm before switching spaces. */
+  canLeaveRef?: MutableRef<(() => boolean) | null>;
   photoUrl(path: string): string;
   onSavePins(pins: MemoryPin[]): Promise<void>;
   onUploadPhoto(file: File): Promise<string>;
@@ -71,7 +73,13 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const dirtyRef = useRef(false);
   const space = p.space;
   const pins = space?.pins ?? [];
-  const editing = sheet?.kind === "create" || sheet?.kind === "edit";
+  const spaceIdRef = useRef<string | null>(space?.id ?? null);
+  spaceIdRef.current = space?.id ?? null;
+  const modeRef = useRef<ViewerMode>(mode);
+  modeRef.current = mode;
+  const viewPin = sheet && sheet.kind !== "create" ? pins.find((x) => x.id === sheet.pinId) ?? null : null;
+  const sheetVisible = sheet?.kind === "create" || (sheet !== null && viewPin !== null);
+  const editing = sheet?.kind === "create" || (sheet?.kind === "edit" && viewPin !== null);
 
   /** Pixels to keep a focused pin left of centre so the right-hand sheet does not cover it. */
   const sheetOffset = (): number => ((host.current?.clientWidth ?? 0) >= 640 ? SHEET_SPACE_PX / 2 : 0);
@@ -83,6 +91,10 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     dirtyRef.current = false;
     return true;
   };
+  if (p.canLeaveRef) p.canLeaveRef.current = confirmDiscard;
+  useEffect(() => () => {
+    if (p.canLeaveRef) p.canLeaveRef.current = null;
+  }, [p.canLeaveRef]);
 
   const { engine, state } = useViewerEngine(host, {
     onPinPlaced: (position) => {
@@ -156,12 +168,20 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     setMode("orbit");
   }, [space?.id, setMode]);
 
-  // A pin sheet and the reconstruct drawer compete for the same lower-right area.
-  const hasSheet = sheet !== null;
+  // Auto-clear ghost sheet when the target pin disappears externally (e.g. edited/deleted elsewhere).
   useEffect(() => {
-    if (hasSheet) setPanel((x) => (x === "reconstruct" ? null : x));
+    if (sheet && sheet.kind !== "create" && !viewPin) {
+      setSheet(null);
+      dirtyRef.current = false;
+      engine.current?.setSelectedPin(null);
+    }
+  }, [engine, sheet, viewPin]);
+
+  // A pin sheet and the reconstruct drawer compete for the same lower-right area.
+  useEffect(() => {
+    if (sheetVisible) setPanel((x) => (x === "reconstruct" ? null : x));
     else setLightbox(null);
-  }, [hasSheet]);
+  }, [sheetVisible]);
 
   const closeSheet = useCallback(() => {
     setSheet(null);
@@ -229,16 +249,16 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     if (e.repeat && key !== "Escape") return;
     switch (key) {
       case "Escape":
-        if (sheet) {
+        if (sheetVisible) {
           if (confirmDiscard()) closeSheet();
         } else if (panel) setPanel(null);
         else if (mode !== "orbit") setMode("orbit");
         return;
       case "1": setMode("orbit"); return;
       case "2": setMode("pin"); return;
-      case "3": setPanel((x) => (x === "pins" ? null : "pins")); return;
+      case "3": if (mode !== "clean") setPanel((x) => (x === "pins" ? null : "pins")); return;
       case "4": setMode(mode === "clean" ? "orbit" : "clean"); return;
-      case "5": setPanel((x) => (x === "reconstruct" ? null : "reconstruct")); return;
+      case "5": if (mode !== "clean" && !sheetVisible) setPanel((x) => (x === "reconstruct" ? null : "reconstruct")); return;
       case "m": toggleAudio(); return;
       case "o": toggleSway(); return;
       case "p": togglePins(); return;
@@ -253,23 +273,31 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   }, []);
 
   const savePin = async (pin: MemoryPin): Promise<void> => {
+    const targetSpaceId = space?.id ?? null;
+    if (!targetSpaceId) return;
     const exists = pins.some((x) => x.id === pin.id);
     if (!exists && pins.length >= 100) throw new Error("已达到单空间 100 个锚点上限");
     await p.onSavePins(exists ? pins.map((x) => (x.id === pin.id ? pin : x)) : [...pins, pin]);
+    if (spaceIdRef.current !== targetSpaceId) return;
     dirtyRef.current = false;
     engine.current?.setDraftPin(null);
-    if (mode === "pin") setMode("orbit");
+    if (modeRef.current === "pin") setMode("orbit");
     setSheet({ kind: "view", pinId: pin.id });
     toast(exists ? "记忆已更新" : "记忆已钉在这里", "success");
   };
 
   const deletePin = async (id: string): Promise<void> => {
+    const targetSpaceId = space?.id ?? null;
+    if (!targetSpaceId) return;
     try {
       await p.onSavePins(pins.filter((x) => x.id !== id));
+      if (spaceIdRef.current !== targetSpaceId) return;
       closeSheet();
       toast("记忆锚点已删除", "info");
     } catch (err) {
-      toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, "error", 5000);
+      if (spaceIdRef.current === targetSpaceId) {
+        toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, "error", 5000);
+      }
     }
   };
 
@@ -281,14 +309,18 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
 
   const saveView = async (): Promise<void> => {
     const e = engine.current;
-    if (!e) return;
+    const targetSpaceId = space?.id ?? null;
+    if (!e || !targetSpaceId) return;
     const cam = e.getCameraPose();
     try {
       await p.onSetDefaultView(cam);
+      if (spaceIdRef.current !== targetSpaceId) return;
       e.setInitialCamera(cam);
       toast(p.demo ? "演示模式：默认视角仅在本次会话生效" : "已设为默认封面视角", "success");
     } catch (err) {
-      toast(`保存视角失败：${err instanceof Error ? err.message : String(err)}`, "error");
+      if (spaceIdRef.current === targetSpaceId) {
+        toast(`保存视角失败：${err instanceof Error ? err.message : String(err)}`, "error");
+      }
     }
   };
 
@@ -298,7 +330,6 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const closeLightbox = useCallback(() => setLightbox(null), []);
 
   const clean = mode === "clean";
-  const viewPin = sheet && sheet.kind !== "create" ? pins.find((x) => x.id === sheet.pinId) ?? null : null;
   const noRawReason = !space?.has_raw_video ? "原始视频已清理，无法重新生成" : !p.canReconstruct ? "电脑离线或演示模式下无法重新生成" : null;
   const readOnlyReason = p.canWrite ? null : p.demo ? "演示模式下无法修改空间" : "节点离线，无法修改空间";
 
@@ -314,7 +345,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const lightboxPin = lightbox && viewPin && viewPin.id === lightbox.pinId ? viewPin : null;
 
   return (
-    <main class={`ks-workspace${clean ? " is-clean" : ""}${sheet ? " has-sheet" : ""}`} ref={root} data-mode={mode}>
+    <main class={`ks-workspace${clean ? " is-clean" : ""}${sheetVisible ? " has-sheet" : ""}`} ref={root} data-mode={mode}>
       <div class="ks-stage" ref={host} />
       <div class="ks-stage__frame" aria-hidden="true" />
 
@@ -401,8 +432,12 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
               disabledReason={noRawReason}
               onClose={() => setPanel(null)}
               onSubmit={async (req) => {
-                await p.onReconstruct(req);
-                setPanel(null);
+                try {
+                  await p.onReconstruct(req);
+                  setPanel(null);
+                } catch {
+                  /* error toasted by caller; keep drawer open so custom parameters aren't lost */
+                }
               }}
             />
           )}

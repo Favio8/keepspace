@@ -1,23 +1,21 @@
 /**
- * WebGL2 (GLSL 3.00 ES) 3D Gaussian Splatting shaders.
- * Vertex: projects each 3D covariance to a 2D screen-space ellipse (EWA, Zwicker et al. /
- * Kerbl et al. 2023), eigen-decomposes it and expands an instanced quad along its axes.
- * Fragment: elliptical Gaussian falloff exp(-½ r²), premultiplied alpha, back-to-front blend.
+ * Pure WebGL2 (GLSL 3.00 ES) 3D Gaussian Splatting shaders.
+ *
+ * Packed 32 B/splat `RGBA32UI` layout (`uSplats`, 2 texels per splat):
+ * - Texel 2*i + 0: [floatBitsToUint(cx), floatBitsToUint(cy), floatBitsToUint(cz), packedRGBA8]
+ * - Texel 2*i + 1: [packHalf2x16(cxx/m, cxy/m), packHalf2x16(cxz/m, cyy/m), packHalf2x16(cyz/m, czz/m), floatBitsToUint(m)]
+ *   where m = max(cxx, cyy, czz, 1e-30) preserves full fp32 dynamic range with zero fp16 underflow.
  *
  * Color follows the Brush / gsplat / INRIA forward pass exactly: base = 0.5 + SH_C0 · f_dc
  * (decoded from the SPZ DC byte, never clamped on its own), plus real SH bands of degree 1–3
  * (Sloan's real spherical harmonics, dir = splat − eye), then a lower clamp only (max(rgb, 0)).
  *
  * Robustness (mobile GPUs):
- * - Kerbl §4 Jacobian clamp: tx/tz, ty/tz limited to ±1.3·tan(fov/2) so splats near the
- *   frustum edge / near plane cannot explode into screen-wide streaks.
- * - Culling: behind / near the camera, outside near/far, coarse 3× clip pre-cull, invisible
- *   (α < 1/255), then an exact screen-space bounding-box test of the projected ellipse, so
- *   large splats whose center is off-screen still draw their visible part (no edge popping).
- * - Screen radius capped at 35% of the larger viewport side (no 5,800 px quads on a
- *   1840×2800 tablet).
- * - Quad extent shrinks with opacity (translucent splats cover fewer pixels).
- * 顶点着色器：3D 协方差 → 屏幕 2D 椭圆（雅可比视锥截断 + 包围盒剔除 + 半径上限）；完整 SH0–3 着色。
+ * - Near-plane cull uses `uNear` (`viewCenter.z > -max(uNear, 1e-4)`) so close splats never hole.
+ * - Numerically stable eigenvalue radius `sqrt((0.5*(a-d))^2 + b^2)` + NaN-safe `!(lambda2 > 0.0)`.
+ * - True 35% screen radius cap on `r1 * extent` and `r2 * extent`.
+ * - Fragment early-out on `r2 > vExtent2` skips `exp()` in outer quad corners of translucent splats.
+ * 纯原生 WebGL2 (GLSL 3.00 ES) 高斯泼溅着色器：32B 紧凑纹理 + 稳定特征值 + 真正 35% 半径上限 + 完整 SH0–3。
  */
 
 /**
@@ -34,7 +32,7 @@ export const TEX_WIDTH = 2048;
 export const TEX_WIDTH_SHIFT = 11;
 if (TEX_WIDTH !== 1 << TEX_WIDTH_SHIFT) throw new Error("TEX_WIDTH must equal 1 << TEX_WIDTH_SHIFT");
 
-/** Max screen-space std-dev as a fraction of max(viewport.x, viewport.y). */
+/** Max screen-space splat radius (in pixels, including extent) as a fraction of max(viewport). */
 export const MAX_RADIUS_FRACTION = 0.35;
 
 /** Real SH constants (INRIA `sh_utils.py`, Brush `sh.wgsl`, gsplat `eval_sh`). */
@@ -48,15 +46,19 @@ export const SH_C3 = [
 
 const f = (v: number): string => v.toPrecision(17);
 
-export const splatVertexShader = /* glsl */ `
+export const splatVertexShader = `#version 300 es
 precision highp float;
 precision highp int;
-precision highp sampler2D;
 precision highp usampler2D;
 
-uniform sampler2D uCenters;
-uniform sampler2D uCovariances;
-uniform sampler2D uColors;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform float uNear;
+
+// Packed 32 B/splat RGBA32UI (2 texels per splat):
+// texel 2*i + 0: (cx, cy, cz, rgba8)
+// texel 2*i + 1: (packHalf2x16(cxx/m, cxy/m), packHalf2x16(cxz/m, cyy/m), packHalf2x16(cyz/m, czz/m), m)
+uniform usampler2D uSplats;
 // SH bands 1..15 as RGBA32UI: each texel = 16 SH bytes (4 per uint, little-endian), uShDegree
 // texels per splat (degree 1: 9 B → 1 texel, 2: 24 B → 2, 3: 45 B → 3). Byte → (b - 128) / 128.
 // SH0 scenes bind a 1×1 dummy and set uShDegree = 0, so they never fetch it.
@@ -64,7 +66,7 @@ uniform usampler2D uSh;
 uniform int uShDegree;
 // 1.0: colors hold the SPZ DC byte (b / 255 = f_dc · 0.15 + 0.5); 0.0: direct display color.
 uniform float uColorDomain;
-// Camera position in the mesh's local (splat) frame.
+// Camera position in the splat's local frame.
 uniform vec3 uCameraPos;
 
 uniform vec2 uViewport;
@@ -73,10 +75,12 @@ uniform float uOpacity;
 // 1.0 for SPZ FLAG_ANTIALIASED (Mip-Splatting style) scenes: compensate opacity for the low-pass.
 uniform float uAntialiased;
 
-in float splatIndex;
+layout(location = 0) in vec2 aCorner;
+layout(location = 1) in uint aSplatIndex;
 
 out vec4 vColor;
 out vec2 vPosition;
+flat out float vExtent2;
 
 const vec4 CULLED = vec4(0.0, 0.0, 2.0, 1.0);
 const float SH_C0 = ${f(SH_C0)};
@@ -129,17 +133,19 @@ vec3 evalSh(int idx, vec3 d) {
 }
 
 void main() {
-  int idx = int(splatIndex + 0.5);
-  vec3 center = texelFetch(uCenters, texCoord(idx), 0).xyz;
-  vec4 viewCenter = modelViewMatrix * vec4(center, 1.0);
-  // Behind or practically on the camera plane.
-  if (viewCenter.z > -0.05) {
+  int idx = int(aSplatIndex);
+  int texBase = idx << 1;
+  uvec4 t0 = texelFetch(uSplats, texCoord(texBase), 0);
+  vec3 center = uintBitsToFloat(t0.xyz);
+  vec4 viewCenter = uView * vec4(center, 1.0);
+  // Behind or practically on the camera near plane.
+  if (viewCenter.z > -max(uNear, 1e-4)) {
     gl_Position = CULLED;
     return;
   }
-  vec4 clipCenter = projectionMatrix * viewCenter;
-  // Coarse pre-cull only (cheap, before any texture fetch beyond the center): the exact
-  // per-splat screen bounding-box test below decides for anything within 3× the frustum.
+  vec4 clipCenter = uProj * viewCenter;
+  // Coarse pre-cull only (cheap, before covariance / SH fetches): the exact per-splat
+  // screen bounding-box test below decides for anything within 3× the frustum.
   float clipBound = 3.0 * clipCenter.w;
   if (abs(clipCenter.z) > clipCenter.w || clipCenter.x < -clipBound || clipCenter.x > clipBound
       || clipCenter.y < -clipBound || clipCenter.y > clipBound) {
@@ -147,19 +153,22 @@ void main() {
     return;
   }
 
-  vec4 color = texelFetch(uColors, texCoord(idx), 0);
+  vec4 color = vec4((uvec4(t0.w) >> uvec4(0u, 8u, 16u, 24u)) & 0xFFu) / 255.0;
   float alpha = color.a * uOpacity;
   if (alpha < 1.0 / 255.0) {
     gl_Position = CULLED;
     return;
   }
 
-  vec4 covA = texelFetch(uCovariances, texCoord(idx * 2), 0);
-  vec4 covB = texelFetch(uCovariances, texCoord(idx * 2 + 1), 0);
+  uvec4 t1 = texelFetch(uSplats, texCoord(texBase + 1), 0);
+  float covScale = uintBitsToFloat(t1.w);
+  vec2 c0 = unpackHalf2x16(t1.x) * covScale;
+  vec2 c1 = unpackHalf2x16(t1.y) * covScale;
+  vec2 c2 = unpackHalf2x16(t1.z) * covScale;
   mat3 Vrk = mat3(
-    covA.x, covA.y, covA.z,
-    covA.y, covA.w, covB.x,
-    covA.z, covB.x, covB.y
+    c0.x, c0.y, c1.x,
+    c0.y, c1.y, c2.x,
+    c1.x, c2.x, c2.y
   );
 
   // Kerbl et al. §4: clamp the point used for the Jacobian to 1.3× the half-FOV tangent.
@@ -174,7 +183,7 @@ void main() {
     0.0, uFocal.y / z, -(uFocal.y * ty) * invZ2,
     0.0, 0.0, 0.0
   );
-  mat3 W = transpose(mat3(modelViewMatrix));
+  mat3 W = transpose(mat3(uView));
   mat3 T = W * J;
   mat3 cov2D = transpose(T) * Vrk * T;
 
@@ -193,11 +202,13 @@ void main() {
     }
   }
 
+  // Numerically stable eigenvalues of symmetric 2×2 [[a, b], [b, d]]; NaN-safe cull.
   float mid = 0.5 * (a + d);
-  float radius = sqrt(max(mid * mid - det, 0.0));
+  float diff = 0.5 * (a - d);
+  float radius = sqrt(diff * diff + b * b);
   float lambda1 = mid + radius;
   float lambda2 = mid - radius;
-  if (lambda2 <= 0.0) {
+  if (!(lambda2 > 0.0)) {
     gl_Position = CULLED;
     return;
   }
@@ -216,12 +227,14 @@ void main() {
     return;
   }
 
+  // True 35% viewport radius cap on the expanded ellipse (r * extent <= 0.35 * maxViewport).
   float maxR = max(uViewport.x, uViewport.y) * ${MAX_RADIUS_FRACTION.toFixed(2)};
-  float r1 = min(sqrt(lambda1), maxR);
-  float r2 = min(sqrt(lambda2), maxR);
+  float maxSigma = maxR / max(extent, 1e-4);
+  float r1 = min(sqrt(lambda1), maxSigma);
+  float r2 = min(sqrt(lambda2), maxSigma);
   vec2 axis1 = abs(b) > 1e-7 ? normalize(vec2(b, lambda1 - a)) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
   vec2 axis2 = vec2(-axis1.y, axis1.x);
-  vec2 corner = position.xy * (extent / ${QUAD_SIGMA.toFixed(6)});
+  vec2 corner = aCorner * (extent / ${QUAD_SIGMA.toFixed(6)});
 
   // Base color: unclamped SH DC decode (range [-0.44, 1.44]) or direct display color.
   vec3 rgb = uColorDomain > 0.5 ? 0.5 + SH_C0 * (color.rgb - 0.5) / 0.15 : color.rgb;
@@ -232,26 +245,63 @@ void main() {
 
   vColor = vec4(rgb, alpha);
   vPosition = corner;
+  vExtent2 = extent * extent;
 
   vec2 offsetPx = corner.x * r1 * axis1 + corner.y * r2 * axis2;
   vec2 ndc = ndcCenter + 2.0 * offsetPx / uViewport;
-  gl_Position = vec4(ndc, clipCenter.z / clipCenter.w, 1.0);
+  gl_Position = vec4(ndc, 0.0, 1.0);
 }
 `;
 
-export const splatFragmentShader = /* glsl */ `
+export const splatFragmentShader = `#version 300 es
 precision highp float;
 
 in vec4 vColor;
 in vec2 vPosition;
+flat in float vExtent2;
 
 layout(location = 0) out vec4 fragColor;
 
 void main() {
   float r2 = dot(vPosition, vPosition);
-  if (r2 > ${(QUAD_SIGMA * QUAD_SIGMA).toFixed(4)}) discard;
+  if (r2 > vExtent2) discard;
   float alpha = vColor.a * exp(-0.5 * r2);
   if (alpha < 1.0 / 255.0) discard;
   fragColor = vec4(vColor.rgb * alpha, alpha);
 }
 `;
+
+/** Compile + link helper for native WebGL2 shader programs. */
+export function createProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+  const compile = (type: number, src: string): WebGLShader => {
+    const sh = gl.createShader(type);
+    if (!sh) throw new Error("Failed to allocate WebGL2 shader");
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh) || "unknown compile error";
+      gl.deleteShader(sh);
+      throw new Error(`WebGL2 shader compile failed: ${log}`);
+    }
+    return sh;
+  };
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error("Failed to allocate WebGL2 program");
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || "unknown link error";
+    gl.deleteProgram(prog);
+    throw new Error(`WebGL2 program link failed: ${log}`);
+  }
+  return prog;
+}

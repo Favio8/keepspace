@@ -36,6 +36,8 @@ export function useUploads(api: ApiClient): UploadsHook {
   }, []);
 
   useEffect(() => () => {
+    for (const job of running.current.values()) job.cancel();
+    running.current.clear();
     for (const t of timers.current.values()) window.clearTimeout(t);
     timers.current.clear();
   }, []);
@@ -48,7 +50,6 @@ export function useUploads(api: ApiClient): UploadsHook {
   const dismissIfCurrent = useCallback((key: string, expectedId?: number) => {
     if (expectedId !== undefined && instanceIds.current.get(key) !== expectedId) return;
     clearTimer(key);
-    if (expectedId === undefined) running.current.delete(key);
     setItems((list) => list.filter((it) => it.key !== key));
   }, [clearTimer]);
 
@@ -97,7 +98,6 @@ export function useUploads(api: ApiClient): UploadsHook {
   const cancel = useCallback((key: string) => {
     const runId = instanceIds.current.get(key);
     running.current.get(key)?.cancel();
-    running.current.delete(key);
     clearTimer(key);
     timers.current.set(key, window.setTimeout(() => dismissIfCurrent(key, runId), 1200));
   }, [clearTimer, dismissIfCurrent]);

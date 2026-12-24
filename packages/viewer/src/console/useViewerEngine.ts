@@ -63,6 +63,10 @@ export function useViewerEngine(
         patch({ progress: pct === null ? null : pct / 100 });
       },
       onLoaded: (info) => patch({ phase: "ready", info, progress: 1 }),
+      onClear: () => {
+        lastPct = undefined;
+        patch({ phase: "idle", progress: null, info: null, error: null, swaying: false });
+      },
       onPinPlaced: (pos) => h.current.onPinPlaced(pos),
       onPinSelected: (pin) => h.current.onPinSelected(pin),
       onAudioChange: (available, playing) => patch({ audioAvailable: available, audioPlaying: playing }),

@@ -8,6 +8,7 @@ html.ks-console-root body {
    only below 768 px does the page scroll horizontally. dvh: no clipping under mobile/tablet
    browser chrome. */
 .ks-console {
+  position: relative;
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -17,8 +18,21 @@ html.ks-console-root body {
   transition: grid-template-columns 280ms var(--ease);
 }
 
-.ks-console.is-collapsed {
+.ks-console.is-collapsed,
+.ks-console.is-narrow-open {
   grid-template-columns: 60px minmax(0, 1fr);
+}
+
+.ks-console.is-narrow-open > .ks-workspace {
+  grid-column: 2;
+}
+
+.ks-sidebar-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  background: rgba(28, 25, 23, 0.24);
+  animation: ks-fade 160ms ease;
 }
 
 @media (max-width: 767.98px) {
@@ -42,6 +56,16 @@ html.ks-console-root body {
   align-items: center;
   gap: 14px;
   padding: 16px 0;
+}
+
+.ks-sidebar.is-overlay {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  width: 280px;
+  box-shadow: var(--shadow-pop);
 }
 
 .ks-rail-btn {
@@ -72,16 +96,14 @@ html.ks-console-root body {
 }
 
 .ks-mark {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
+  display: block;
+  width: 30px;
+  height: 30px;
+  padding: 4px;
+  border: 1px solid var(--border);
   border-radius: 9px;
-  background: var(--text-primary);
-  color: #fbbf24;
-  font-family: var(--font-serif);
-  font-size: 17px;
-  font-weight: 600;
+  background: var(--bg-card);
+  box-shadow: var(--shadow-card);
 }
 
 .ks-brand {
@@ -300,10 +322,18 @@ html.ks-console-root body {
 
 .ks-dot--warn { background: var(--warn); }
 .ks-dot--offline { background: var(--error); }
-.ks-dot--connecting { background: var(--warn); animation: ks-breathe 1s ease-in-out infinite; }
+.ks-dot--connecting {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+  animation: ks-breathe-warn 1s ease-in-out infinite;
+}
 
 @keyframes ks-breathe {
   50% { box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.04); opacity: 0.75; }
+}
+
+@keyframes ks-breathe-warn {
+  50% { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.04); opacity: 0.75; }
 }
 
 .ks-sidebar__scroll {
@@ -1151,6 +1181,11 @@ html.ks-console-root body {
   text-align: center;
 }
 
+.ks-pairing__qr-placeholder .ks-loading__ring {
+  border-color: var(--border);
+  border-top-color: var(--accent);
+}
+
 .ks-pairing__routes {
   display: flex;
   flex-wrap: wrap;
@@ -1225,14 +1260,27 @@ html.ks-console-root body {
   background: var(--bg-card);
 }
 
-.ks-copyfield__row code {
+.ks-copyfield__row code,
+.ks-copyfield__secret {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ks-copyfield__row code {
   cursor: text;
+}
+
+.ks-copyfield__secret {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .ks-remote {

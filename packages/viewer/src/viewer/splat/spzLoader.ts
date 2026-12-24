@@ -1,16 +1,15 @@
 /**
  * Niantic SPZ loader (gzipped, quantized Gaussians), versions 2 and 3.
- * Decompression uses fflate (pure JS) so it never depends on WASM or DecompressionStream.
- * Coordinates are taken as stored (no RUB→RDF flip), matching what the KeepSpace Worker writes;
- * SH coefficients are kept in that same frame, all degrees (1 / 2 / 3 → 9 / 24 / 45 bytes per
- * splat). The DC color byte is stored raw ("sh_dc" domain): the shader decodes it unclamped.
- * SPZ：gzip 压缩的量化高斯格式（v2/v3），纯 JS 解压，零 WASM 依赖。
+ * Decompression uses fflate streaming `Gunzip` with a strict uncompressed-size cap (512 MiB)
+ * to defend against zip bombs without WASM or DecompressionStream dependencies.
+ * SPZ：gzip 压缩的量化高斯格式（v2/v3），纯 JS 流式解压 + 512 MiB 解压上限防炸弹。
  */
-import { gunzipSync } from "fflate";
+import { Gunzip } from "fflate";
 import {
   allocSplatData,
   compactDeadSplats,
   computeBounds,
+  MAX_SPLAT_COUNT,
   normalizeQuat,
   shBytesPerSplat,
   type ShDegree,
@@ -20,11 +19,10 @@ import {
 const SPZ_MAGIC = 0x5053474e; // "NGSP"
 /** Header flag bit 0: splats were trained with antialiasing (Mip-Splatting style 2D filter). */
 export const SPZ_FLAG_ANTIALIASED = 0x1;
+/** Maximum allowed uncompressed SPZ payload (512 MiB) to guard against gzip zip bombs. */
+export const MAX_SPZ_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
+const GUNZIP_FEED_CHUNK = 16 * 1024; // 16 KiB feed slices (~16 MiB worst-case single-push expansion before 512 MiB guard)
 
-/**
- * Every quantized SPZ scale byte maps to a fixed value, so decode via a 256-entry table instead
- * of 3 × Math.exp per splat (≈ 3M transcendental calls for 1M splats).
- */
 const SCALE_LUT = new Float32Array(256);
 for (let b = 0; b < 256; b++) SCALE_LUT[b] = Math.exp(b / 16 - 10);
 
@@ -32,9 +30,37 @@ export function isGzip(bytes: Uint8Array): boolean {
   return bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
+/** Streams gzip decompression with a hard output byte limit (protects against zip bombs). */
+function safeGunzip(input: Uint8Array, maxBytes = MAX_SPZ_UNCOMPRESSED_BYTES): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overflow = false;
+  const gunzip = new Gunzip((chunk) => {
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      overflow = true;
+      throw new Error(`SPZ uncompressed size exceeds safety limit (${Math.round(maxBytes / (1024 * 1024))} MiB)`);
+    }
+    chunks.push(chunk);
+  });
+  for (let off = 0; off < input.byteLength; off += GUNZIP_FEED_CHUNK) {
+    const end = Math.min(input.byteLength, off + GUNZIP_FEED_CHUNK);
+    gunzip.push(input.subarray(off, end), end === input.byteLength);
+    if (overflow) throw new Error(`SPZ uncompressed size exceeds safety limit (${Math.round(maxBytes / (1024 * 1024))} MiB)`);
+  }
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
 export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   const input = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  const raw = isGzip(input) ? gunzipSync(input) : input;
+  const raw = isGzip(input) ? safeGunzip(input) : input;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   if (raw.byteLength < 16 || view.getUint32(0, true) !== SPZ_MAGIC) throw new Error("Not an SPZ file (bad magic)");
   const version = view.getUint32(4, true);
@@ -43,6 +69,7 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   const fractionalBits = view.getUint8(13);
   const flags = view.getUint8(14);
   if (version < 2 || version > 3) throw new Error(`Unsupported SPZ version ${version}`);
+  if (n > MAX_SPLAT_COUNT) throw new Error(`SPZ splat count ${n} exceeds safety limit (${MAX_SPLAT_COUNT})`);
   if (shDegree > 3) throw new Error(`Invalid SPZ shDegree ${shDegree} (expected 0..3)`);
   if (fractionalBits > 24) throw new Error(`Invalid SPZ fractionalBits ${fractionalBits}`);
 
@@ -62,8 +89,6 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   const out = allocSplatData(n);
   const { centers, scales, rotations, colors } = out;
   if (shStride > 0) {
-    // SPZ already stores SH exactly in the SplatData layout (per splat, coefficient-major,
-    // RGB interleaved, (byte - 128) / 128): one copy, so the gunzipped buffer can be freed.
     out.shDegree = shDegree as ShDegree;
     out.sh = raw.slice(shOff, shOff + n * shStride);
   }
@@ -75,7 +100,7 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
       if (v & 0x800000) v |= ~0xffffff; // sign-extend 24-bit
       centers[i * 3 + a] = v * posScale;
       scales[i * 3 + a] = SCALE_LUT[raw[scaleOff + i * 3 + a]!]!;
-      colors[i * 4 + a] = raw[colorOff + i * 3 + a]!; // raw DC byte ("sh_dc"), decoded unclamped on the GPU
+      colors[i * 4 + a] = raw[colorOff + i * 3 + a]!;
     }
     colors[i * 4 + 3] = raw[alphaOff + i]!;
     decodeRotation(raw, rotOff, i, version, rotations);
@@ -89,10 +114,9 @@ const qTmp = new Float64Array(4);
 
 /** Writes (w, x, y, z) into rotations[i*4..]. SPZ stores (x, y, z[, w]). */
 function decodeRotation(raw: Uint8Array, rotOff: number, i: number, version: number, rot: Float32Array): void {
-  const q = qTmp; // x y z w
+  const q = qTmp;
   q.fill(0);
   if (version === 3) {
-    // "smallest three": 2-bit index of largest component, 3 × (9-bit magnitude + sign bit)
     const b = rotOff + i * 4;
     let comp = (raw[b]! | (raw[b + 1]! << 8) | (raw[b + 2]! << 16) | (raw[b + 3]! << 24)) >>> 0;
     const largest = comp >>> 30;

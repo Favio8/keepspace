@@ -168,6 +168,64 @@ export function onDesktopWorkerState(handler: (state: DesktopWorkerState) => voi
 }
 
 /**
+ * Subscribes to native desktop window maximize state changes (`ks:window-maximized`),
+ * emitted by the Rust `WindowEvent::Resized` handler only when the maximize bit flips.
+ * Eliminates high-frequency resize IPC polling on the frontend.
+ */
+export function onDesktopWindowMaximized(handler: (maximized: boolean) => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const domListener = (e: Event): void => {
+    const detail = (e as CustomEvent<unknown>).detail;
+    if (typeof detail === "boolean") handler(detail);
+  };
+  window.addEventListener("ks:window-maximized", domListener);
+
+  let disposed = false;
+  let eventId: number | null = null;
+  let callbackId: number | null = null;
+  const internals = (window as unknown as TauriWindow).__TAURI_INTERNALS__;
+  if (typeof internals?.invoke === "function" && typeof internals?.transformCallback === "function") {
+    try {
+      callbackId = internals.transformCallback((event: unknown) => {
+        if (disposed) return;
+        const payload = event && typeof event === "object" && "payload" in event
+          ? (event as { payload?: unknown }).payload
+          : event;
+        if (typeof payload === "boolean") handler(payload);
+      });
+      void internals.invoke<number>("plugin:event|listen", {
+        event: "ks:window-maximized",
+        target: { kind: "Any" },
+        handler: callbackId,
+      }).then((id) => {
+        if (disposed) {
+          void internals.invoke?.("plugin:event|unlisten", { event: "ks:window-maximized", eventId: id }).catch(() => undefined);
+        } else {
+          eventId = id;
+        }
+      }).catch(() => undefined);
+    } catch {
+      /* fall back to DOM CustomEvent listener */
+    }
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener("ks:window-maximized", domListener);
+    if (eventId !== null) {
+      void internals?.invoke?.("plugin:event|unlisten", { event: "ks:window-maximized", eventId }).catch(() => undefined);
+    }
+    if (callbackId !== null) {
+      try {
+        internals?.unregisterCallback?.(callbackId);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+}
+
+/**
  * Subscribes to the Rust system tray's "手机配对与出门远程" event (`ks:open-pairing`).
  * Returns an unsubscribe cleanup callback.
  */

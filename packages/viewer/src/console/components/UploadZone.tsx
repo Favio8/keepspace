@@ -49,12 +49,20 @@ export function UploadZone({ disabled, disabledReason, onPick }: ZoneProps): JSX
         aria-disabled={disabled}
         title={disabled ? disabledReason : "拖入或点击选择环绕拍摄的视频"}
         onClick={() => !disabled && input.current?.click()}
-        onKeyDown={(e) => !disabled && (e.key === "Enter" || e.key === " ") && input.current?.click()}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            input.current?.click();
+          }
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           if (!disabled) setOver(true);
         }}
-        onDragLeave={() => setOver(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
+        }}
         onDrop={(e) => {
           e.preventDefault();
           setOver(false);
@@ -93,7 +101,7 @@ export interface UploadDialogProps {
 }
 
 export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: UploadDialogProps): JSX.Element {
-  const captured = new Date(file.lastModified || Date.now());
+  const [captured] = useState(() => new Date(file.lastModified || Date.now()));
   const base = file.name.replace(/\.[^.]+$/, "");
   const [title, setTitle] = useState(`${captured.getFullYear()}.${String(captured.getMonth() + 1).padStart(2, "0")} ${base}`.slice(0, 60));
   const [location, setLocation] = useState("");
@@ -101,9 +109,17 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   // The demo `mock` engine is only offered when nothing real exists (or it is the node default,
   // so the preselected engine never silently changes).
   const shownEngines = visibleEngines(engines, defaultEngine);
-  const [engine, setEngine] = useState<EngineName | null>(defaultEngine);
+  const [engine, setEngine] = useState<EngineName | null>(() => defaultEngine ?? shownEngines[0] ?? null);
   const [audio, setAudio] = useState(true);
   const [duration, setDuration] = useState<number | null | undefined>(undefined);
+
+  const shownKey = shownEngines.join(",");
+  useEffect(() => {
+    if (shownEngines.length === 0) return;
+    if (engine === null || !shownEngines.includes(engine)) {
+      setEngine(defaultEngine && shownEngines.includes(defaultEngine) ? defaultEngine : shownEngines[0] ?? null);
+    }
+  }, [shownKey, engine, defaultEngine]);
 
   useEffect(() => {
     let alive = true;

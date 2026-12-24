@@ -11,14 +11,34 @@ import { ACTIVE_JOB_STATES, type EngineName, type HealthInfo, type JobStatus, ty
 import {
   desktopRestartWorker,
   desktopWorkerState,
+  getDesktopWorkerUrl,
   isTauriDesktop,
   onDesktopWorkerState,
   type DesktopWorkerState,
 } from "../desktop/tauriBridge";
+import { setTelemetry } from "./telemetryStore";
 
 export type ConnState = "connecting" | "online" | "offline" | "unauthorized";
 
 const STARTUP_BACKOFF_MS = [250, 500, 1000, 3000, 5000] as const;
+const RESTART_FALLBACK_MS = 6000;
+
+const trimSlash = (s: string): string => s.replace(/\/+$/, "");
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/** Structural key of PairingInfo excluding volatile 8 s telemetry meters. */
+function pairingStructuralKey(info: PairingInfo): string {
+  const { cpu_percent: _c, memory_percent: _m, disk_free_bytes: _df, disk_total_bytes: _dt, ...rest } = info;
+  return JSON.stringify(rest);
+}
 
 export interface WorkerHook {
   api: ApiClient;
@@ -67,15 +87,20 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
   const spacesSnap = useRef("");
   const jobsSnap = useRef("");
   const healthSnap = useRef("");
+  const pairingSnap = useRef("");
   /** Monotonic sequence guarding concurrent `connect()` calls and `changeBase()` switches. */
   const connectSeq = useRef(0);
+  const restartSeq = useRef(0);
   const baseGen = useRef(0);
   const connRef = useRef<ConnState>(conn);
   connRef.current = conn;
   const desktopStateRef = useRef<DesktopWorkerState | null>(desktopState);
   desktopStateRef.current = desktopState;
+  const desktopUrlRef = useRef<string | null>(null);
+  const customBaseRef = useRef(false);
   const backoffIdx = useRef(0);
   const backoffTimer = useRef(0);
+  const restartTimer = useRef(0);
 
   const clearBackoff = useCallback(() => {
     if (backoffTimer.current) {
@@ -84,12 +109,45 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     }
   }, []);
 
+  const clearRestartFallback = useCallback(() => {
+    if (restartTimer.current) {
+      window.clearTimeout(restartTimer.current);
+      restartTimer.current = 0;
+    }
+  }, []);
+
+  const targetsLocalDesktop = useCallback((): boolean => {
+    const cur = trimSlash(api.baseUrl);
+    const desk = desktopUrlRef.current
+      ? trimSlash(desktopUrlRef.current)
+      : desktopStateRef.current?.port
+        ? `http://127.0.0.1:${desktopStateRef.current.port}`
+        : null;
+    if (desk && cur === desk) return true;
+    if (customBaseRef.current) return false;
+    return isLoopbackUrl(cur);
+  }, [api]);
+
+  const applyPairing = useCallback((info: PairingInfo): void => {
+    setTelemetry({
+      cpu_percent: info.cpu_percent,
+      memory_percent: info.memory_percent,
+      disk_free_bytes: info.disk_free_bytes,
+      disk_total_bytes: info.disk_total_bytes,
+    });
+    const snap = pairingStructuralKey(info);
+    if (snap !== pairingSnap.current) {
+      pairingSnap.current = snap;
+      setPairing(info);
+    }
+  }, []);
+
   const handleErr = useCallback((err: unknown): void => {
     if (err instanceof ApiError && err.status === 401) {
       setConn("unauthorized");
       setConnError("需要配对 Token 才能访问此节点");
     } else if (err instanceof ApiError && err.offline) {
-      if (desktopStateRef.current?.status === "starting") {
+      if (desktopStateRef.current?.status === "starting" && targetsLocalDesktop()) {
         setConn("connecting");
         setConnError(null);
       } else {
@@ -97,18 +155,18 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
         setConnError(err.message);
       }
     }
-  }, []);
+  }, [targetsLocalDesktop]);
 
   const refreshPairing = useCallback(async () => {
     const gen = baseGen.current;
     try {
       const info = await api.pairingInfo();
       if (gen !== baseGen.current) return;
-      setPairing(info);
+      applyPairing(info);
     } catch (err) {
       if (gen === baseGen.current) handleErr(err);
     }
-  }, [api, handleErr]);
+  }, [api, applyPairing, handleErr]);
 
   const refreshSpaces = useCallback(async () => {
     const gen = baseGen.current;
@@ -165,21 +223,30 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     setConn("connecting");
     setConnError(null);
     if (isTauriDesktop() && desktopStateRef.current === null) {
-      const initial = await desktopWorkerState();
+      const [initial, url] = await Promise.all([desktopWorkerState(), getDesktopWorkerUrl()]);
       if (seq !== connectSeq.current) return;
+      if (url) desktopUrlRef.current = url;
       if (initial) {
         desktopStateRef.current = initial;
         setDesktopState(initial);
       }
     }
+    const desktopStarting =
+      isTauriDesktop()
+      && desktopStateRef.current?.status === "starting"
+      && targetsLocalDesktop();
     try {
-      const h = await api.discover();
+      const h = await api.discover(desktopStarting ? { desktopOnly: true } : undefined);
       if (seq !== connectSeq.current) return;
       const info = await api.bootstrap();
       if (seq !== connectSeq.current) return;
       backoffIdx.current = 0;
-      setHealth(h);
-      setPairing(info);
+      const hSnap = JSON.stringify(h);
+      if (hSnap !== healthSnap.current) {
+        healthSnap.current = hSnap;
+        setHealth(h);
+      }
+      applyPairing(info);
       setConn("online");
       setConnError(null);
       await Promise.all([refreshSpaces(), refreshJobs()]);
@@ -191,7 +258,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
         if (api.token) api.setToken(null);
         setConn("unauthorized");
         setConnError("请输入节点终端中显示的配对 Token");
-      } else if (desktopStateRef.current?.status === "starting") {
+      } else if (desktopStateRef.current?.status === "starting" && targetsLocalDesktop()) {
         // Desktop cold-start: keep UI in "connecting" with fast backoff instead of flashing offline.
         setConn("connecting");
         setConnError(null);
@@ -203,17 +270,27 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
         }, delay);
       } else {
         setConn("offline");
-        const desktopMsg = desktopStateRef.current?.status === "error" ? desktopStateRef.current.message : null;
+        const desktopMsg = targetsLocalDesktop() && desktopStateRef.current?.status === "error"
+          ? desktopStateRef.current.message
+          : null;
         setConnError(desktopMsg ?? (err instanceof Error ? err.message : String(err)));
       }
     }
-  }, [api, clearBackoff, refreshJobs, refreshSpaces]);
+  }, [api, applyPairing, clearBackoff, refreshJobs, refreshSpaces, targetsLocalDesktop]);
   connectRef.current = connect;
 
   const restartWorker = useCallback(async () => {
+    api.clearPreferred(desktopUrlRef.current ?? undefined);
     clearBackoff();
+    clearRestartFallback();
+    connectSeq.current++;
     backoffIdx.current = 0;
-    const starting: DesktopWorkerState = { status: "starting" };
+    customBaseRef.current = false;
+    const reqGen = ++restartSeq.current;
+    const starting: DesktopWorkerState = {
+      status: "starting",
+      ...(desktopStateRef.current?.port ? { port: desktopStateRef.current.port } : {}),
+    };
     desktopStateRef.current = starting;
     setDesktopState(starting);
     setConn("connecting");
@@ -221,6 +298,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     try {
       await desktopRestartWorker();
     } catch (err) {
+      if (reqGen !== restartSeq.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       const failed: DesktopWorkerState = { status: "error", message: msg };
       desktopStateRef.current = failed;
@@ -229,8 +307,16 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
       setConnError(msg);
       return;
     }
-    void connect();
-  }, [clearBackoff, connect]);
+    if (reqGen !== restartSeq.current) return;
+    // Wait for `ks:worker-state` "ready" instead of racing against the dying process;
+    // arm a safety timer in case the push event is delayed or missed.
+    if (desktopStateRef.current?.status === "starting") {
+      restartTimer.current = window.setTimeout(() => {
+        restartTimer.current = 0;
+        if (connRef.current === "connecting") void connectRef.current();
+      }, RESTART_FALLBACK_MS);
+    }
+  }, [api, clearBackoff, clearRestartFallback]);
 
   const submitToken = useCallback(async (token: string) => {
     api.setToken(token.trim());
@@ -240,60 +326,83 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
 
   const changeBase = useCallback(async (url: string) => {
     baseGen.current++;
+    clearRestartFallback();
     backoffIdx.current = 0;
     seededRef.current = false;
     prevJobs.current.clear();
     spacesSnap.current = "";
     jobsSnap.current = "";
     healthSnap.current = "";
+    pairingSnap.current = "";
+    setTelemetry(null);
     setSpaces([]);
     setSpacesLoaded(false);
     setJobs([]);
     setPairing(null);
     setHealth(null);
+    const normalized = trimSlash(url);
+    const desk = desktopUrlRef.current
+      ? trimSlash(desktopUrlRef.current)
+      : desktopStateRef.current?.port
+        ? `http://127.0.0.1:${desktopStateRef.current.port}`
+        : null;
+    customBaseRef.current = desk ? normalized !== desk : !isLoopbackUrl(normalized);
     api.preferBase(url);
     await connect();
-  }, [api, connect]);
+  }, [api, clearRestartFallback, connect]);
 
   // Subscribe to Tauri desktop managed Worker lifecycle events (`ks:worker-state`).
   useEffect(() => {
     if (!isTauriDesktop()) return;
-    const applyState = (st: DesktopWorkerState): void => {
+    void getDesktopWorkerUrl().then((url) => {
+      if (url) desktopUrlRef.current = url;
+    });
+    const applyState = (st: DesktopWorkerState, fromEvent: boolean): void => {
       desktopStateRef.current = st;
       setDesktopState(st);
+      if (st.port && !desktopUrlRef.current) {
+        desktopUrlRef.current = `http://127.0.0.1:${st.port}`;
+      }
+      // Never hijack connection state when the user manually pointed to a remote LAN node.
+      if (!targetsLocalDesktop()) return;
       if (st.status === "starting") {
         backoffIdx.current = 0;
-        if (connRef.current !== "online") {
-          setConn("connecting");
-          setConnError(null);
-        }
+        connectSeq.current++;
+        setConn("connecting");
+        setConnError(null);
       } else if (st.status === "ready") {
         clearBackoff();
+        clearRestartFallback();
         backoffIdx.current = 0;
-        void connectRef.current();
+        if (fromEvent || connRef.current === "offline") {
+          void connectRef.current();
+        }
       } else if (st.status === "error") {
         clearBackoff();
-        if (connRef.current !== "online") {
-          connectSeq.current++;
-          setConn("offline");
-          setConnError(st.message ?? "算力节点启动失败");
-        }
+        clearRestartFallback();
+        connectSeq.current++;
+        setConn("offline");
+        setConnError(st.message ?? "算力节点启动失败");
       }
     };
-    const off = onDesktopWorkerState(applyState);
+    const off = onDesktopWorkerState((st) => applyState(st, true));
     void desktopWorkerState().then((st) => {
-      if (st) applyState(st);
+      if (st) applyState(st, false);
     });
     return () => {
       off();
       clearBackoff();
+      clearRestartFallback();
     };
-  }, [clearBackoff]);
+  }, [clearBackoff, clearRestartFallback, targetsLocalDesktop]);
 
   useEffect(() => {
     void connect();
-    return () => clearBackoff();
-  }, [clearBackoff, connect]);
+    return () => {
+      clearBackoff();
+      clearRestartFallback();
+    };
+  }, [clearBackoff, clearRestartFallback, connect]);
 
   // Back from a hidden tab: catch up immediately when online, or reconnect immediately when offline.
   useEffect(() => {
@@ -318,7 +427,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     const t = window.setInterval(() => {
       if (hidden()) return;
       api.pairingInfo().then((info) => {
-        if (gen === baseGen.current) setPairing(info);
+        if (gen === baseGen.current) applyPairing(info);
       }, (err) => {
         if (gen === baseGen.current) handleErr(err);
       });
@@ -331,9 +440,13 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
       }, () => undefined);
     }, 8000);
     return () => window.clearInterval(t);
-  }, [api, conn, handleErr]);
+  }, [api, applyPairing, conn, handleErr]);
 
-  const engines = useMemo(() => mergeEngines(pairing?.available_engines, health?.engines_available), [pairing, health]);
+  const enginesKey = mergeEngines(pairing?.available_engines, health?.engines_available).join(",");
+  const engines = useMemo<EngineName[]>(
+    () => (enginesKey ? (enginesKey.split(",") as EngineName[]) : []),
+    [enginesKey],
+  );
 
   // Jobs: 1.5 s while anything is running, 6 s otherwise
   const anyActive = jobs.some(isActive);

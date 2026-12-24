@@ -33,7 +33,7 @@ export function asCameraPose(v: unknown): CameraPose | null {
   if (!isObj(v)) return null;
   const { position, target, up, fov } = v;
   if (!isVec3(position) || !isVec3(target) || !isVec3(up) || !isNum(fov)) return null;
-  return { position, target, up, fov: Math.min(120, Math.max(20, fov)) };
+  return { position, target, up, fov: Math.min(120, Math.max(10, fov)) };
 }
 
 export function asPin(v: unknown): MemoryPin | null {

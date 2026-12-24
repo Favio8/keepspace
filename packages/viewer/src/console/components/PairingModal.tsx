@@ -7,7 +7,7 @@
  * `qrcode-generator` is fetched on first open (separate chunk), not at console startup.
  */
 import type { JSX } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, type ApiClient } from "../../api/client";
 import type { PairingInfo, RemoteAccessStatus } from "../../api/types";
 import { Icon } from "./Icon";
@@ -70,12 +70,29 @@ async function copyText(text: string): Promise<boolean> {
 function CopyField({ label, value, secret }: { label: string; value: string; secret?: boolean }): JSX.Element {
   const [copied, setCopied] = useState(false);
   const [reveal, setReveal] = useState(!secret);
+  const timerRef = useRef(0);
+  useEffect(() => () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+  }, []);
   const shown = reveal ? value : `${value.slice(0, 5)}${"•".repeat(Math.max(4, value.length - 9))}${value.slice(-4)}`;
   return (
     <div class="ks-copyfield">
       <span class="ks-copyfield__label">{label}</span>
       <div class="ks-copyfield__row">
-        <code class="mono" onClick={() => setReveal(true)} title={secret ? "点击显示" : undefined}>{shown}</code>
+        {secret ? (
+          <button
+            type="button"
+            class="ks-copyfield__secret mono"
+            aria-pressed={reveal}
+            aria-label={reveal ? `隐藏${label}` : `显示${label}`}
+            title={reveal ? "点击隐藏" : "点击显示"}
+            onClick={() => setReveal((r) => !r)}
+          >
+            {shown}
+          </button>
+        ) : (
+          <code class="mono">{shown}</code>
+        )}
         <button
           type="button"
           class="ks-iconbtn ks-iconbtn--sm"
@@ -83,7 +100,11 @@ function CopyField({ label, value, secret }: { label: string; value: string; sec
           onClick={async () => {
             if (await copyText(value)) {
               setCopied(true);
-              window.setTimeout(() => setCopied(false), 1600);
+              if (timerRef.current) window.clearTimeout(timerRef.current);
+              timerRef.current = window.setTimeout(() => {
+                timerRef.current = 0;
+                setCopied(false);
+              }, 1600);
             }
           }}
         >
@@ -116,15 +137,29 @@ export function PairingModal({ info, api, onRefreshPairing, onClose }: PairingMo
   const [busy, setBusy] = useState<BusyAction>(null);
   const [forbidden, setForbidden] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const aliveRef = useRef(true);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const remote = localRemote ?? info.remote ?? null;
   const directLocal = isDirectLocalhost(api.baseUrl);
   const canControl = directLocal && !forbidden;
 
-  // Sync local override away once fresh pairing info arrives from the worker hook.
+  // Clear optimistic localRemote only when server-reported `info.remote` actually changes.
+  const remoteJson = JSON.stringify(info.remote ?? null);
+  const prevRemoteJson = useRef(remoteJson);
   useEffect(() => {
-    setLocalRemote(null);
-  }, [info.remote]);
+    if (remoteJson !== prevRemoteJson.current) {
+      prevRemoteJson.current = remoteJson;
+      setLocalRemote(null);
+    }
+  }, [remoteJson]);
 
   // Refresh pairing info once on open so QR & remote tunnel status are always up to date.
   useEffect(() => {
@@ -158,14 +193,17 @@ export function PairingModal({ info, api, onRefreshPairing, onClose }: PairingMo
   }, [info.qr_payload]);
 
   const runRemoteAction = async (kind: Exclude<BusyAction, null>, action: () => Promise<RemoteAccessStatus>): Promise<void> => {
-    if (busy !== null) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(kind);
     setActionError(null);
     try {
       const next = await action();
+      if (!aliveRef.current) return;
       setLocalRemote(next);
       await onRefreshPairing();
     } catch (err) {
+      if (!aliveRef.current) return;
       if (err instanceof ApiError && (err.status === 403 || err.code === "ERR_FORBIDDEN")) {
         setForbidden(true);
       } else {
@@ -173,7 +211,8 @@ export function PairingModal({ info, api, onRefreshPairing, onClose }: PairingMo
         void onRefreshPairing();
       }
     } finally {
-      setBusy(null);
+      busyRef.current = false;
+      if (aliveRef.current) setBusy(null);
     }
   };
 

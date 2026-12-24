@@ -10,27 +10,57 @@ import {
   isDesktopWindowMaximized,
   isTauriDesktop,
   minimizeDesktopWindow,
+  onDesktopWindowMaximized,
   startDesktopWindowDragging,
   toggleMaximizeDesktopWindow,
 } from "../../desktop/tauriBridge";
+
+const RESIZE_FALLBACK_DEBOUNCE_MS = 250;
 
 export function Titlebar(): JSX.Element | null {
   const desktop = isTauriDesktop();
   const [maximized, setMaximized] = useState(false);
   const [fullscreen, setFullscreen] = useState(() => typeof document !== "undefined" && document.fullscreenElement !== null);
   const lastToggleRef = useRef(0);
+  const seqRef = useRef(0);
 
   useEffect(() => {
     if (!desktop) return;
     let alive = true;
-    void isDesktopWindowMaximized().then((next) => {
-      if (alive) setMaximized(next);
-    });
-    const onResize = (): void => {
+    let gotPushEvent = false;
+    let resizeTimer = 0;
+
+    const queryMaximized = (): void => {
+      const seq = ++seqRef.current;
       void isDesktopWindowMaximized().then((next) => {
-        if (alive) setMaximized(next);
+        if (alive && seq === seqRef.current) setMaximized(next);
       });
     };
+
+    queryMaximized();
+
+    // Primary path: Rust emits `ks:window-maximized` only when the maximize bit changes.
+    const offMaximized = onDesktopWindowMaximized((next) => {
+      if (!alive) return;
+      gotPushEvent = true;
+      if (resizeTimer) {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = 0;
+      }
+      seqRef.current++;
+      setMaximized(next);
+    });
+
+    // Debounced fallback only for older Rust hosts that do not emit `ks:window-maximized`.
+    const onResize = (): void => {
+      if (gotPushEvent) return;
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = 0;
+        if (alive && !gotPushEvent) queryMaximized();
+      }, RESIZE_FALLBACK_DEBOUNCE_MS);
+    };
+
     const onFullscreen = (): void => {
       setFullscreen(document.fullscreenElement !== null);
     };
@@ -38,6 +68,8 @@ export function Titlebar(): JSX.Element | null {
     document.addEventListener("fullscreenchange", onFullscreen);
     return () => {
       alive = false;
+      offMaximized();
+      if (resizeTimer) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("fullscreenchange", onFullscreen);
     };
@@ -45,8 +77,9 @@ export function Titlebar(): JSX.Element | null {
 
   const handleToggleMaximize = useCallback(async () => {
     lastToggleRef.current = Date.now();
+    const seq = ++seqRef.current;
     const next = await toggleMaximizeDesktopWindow();
-    setMaximized(next);
+    if (seq === seqRef.current) setMaximized(next);
   }, []);
 
   if (!desktop || fullscreen) return null;

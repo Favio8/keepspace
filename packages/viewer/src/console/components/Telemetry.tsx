@@ -8,6 +8,7 @@ import { useState } from "preact/hooks";
 import type { PairingInfo } from "../../api/types";
 import type { ConnState } from "../useWorker";
 import { engineLabel, formatBytes } from "../format";
+import { useTelemetry } from "../telemetryStore";
 import { Icon } from "./Icon";
 
 function Meter({ label, value, detail }: { label: string; value: number; detail?: string }): JSX.Element {
@@ -33,10 +34,15 @@ const STATUS: Record<ConnState, string> = {
 
 export function Telemetry({ conn, info, demo }: { conn: ConnState; info: PairingInfo | null; demo: boolean }): JSX.Element {
   const [open, setOpen] = useState(false);
-  const diskUsed = info && info.disk_total_bytes > 0 ? (1 - info.disk_free_bytes / info.disk_total_bytes) * 100 : 0;
+  const live = useTelemetry();
   const isDemo = demo && conn !== "online";
   const dot = conn === "online" ? "online" : isDemo ? "idle" : conn === "connecting" ? "connecting" : conn === "unauthorized" ? "warn" : "offline";
   const details = info && conn === "online" ? info : null;
+  const cpu = live?.cpu_percent ?? details?.cpu_percent ?? 0;
+  const memory = live?.memory_percent ?? details?.memory_percent ?? 0;
+  const diskFree = live?.disk_free_bytes ?? details?.disk_free_bytes ?? 0;
+  const diskTotal = live?.disk_total_bytes ?? details?.disk_total_bytes ?? 0;
+  const diskUsed = diskTotal > 0 ? (1 - diskFree / diskTotal) * 100 : 0;
   const status = isDemo ? "离线演示" : STATUS[conn];
 
   const head = (
@@ -45,8 +51,8 @@ export function Telemetry({ conn, info, demo }: { conn: ConnState; info: Pairing
       <span class="ks-telemetry__status">{status}</span>
       {details && (
         <>
-          <span class="ks-telemetry__summary num" title={`可用 ${formatBytes(details.disk_free_bytes)} / 共 ${formatBytes(details.disk_total_bytes)}`}>
-            剩余 {formatBytes(details.disk_free_bytes)}
+          <span class="ks-telemetry__summary num" title={`可用 ${formatBytes(diskFree)} / 共 ${formatBytes(diskTotal)}`}>
+            剩余 {formatBytes(diskFree)}
           </span>
           <Icon name={open ? "chevronUp" : "chevronDown"} size={14} class="ks-telemetry__chevron" />
         </>
@@ -77,12 +83,12 @@ export function Telemetry({ conn, info, demo }: { conn: ConnState; info: Pairing
             <div><dt>生成方式</dt><dd class="ks-telemetry__engine" title={details.engine}>{engineLabel(details.engine)}</dd></div>
             <div><dt>显卡</dt><dd class="ks-telemetry__gpu-name" title={details.gpu_info}>{details.gpu_info || "未知显卡"}</dd></div>
           </dl>
-          <Meter label="CPU" value={details.cpu_percent} />
-          <Meter label="内存" value={details.memory_percent} />
+          <Meter label="CPU" value={cpu} />
+          <Meter label="内存" value={memory} />
           <Meter
             label="磁盘"
             value={diskUsed}
-            detail={`可用 ${formatBytes(details.disk_free_bytes)} / 共 ${formatBytes(details.disk_total_bytes)}`}
+            detail={`可用 ${formatBytes(diskFree)} / 共 ${formatBytes(diskTotal)}`}
           />
         </div>
       )}

@@ -3,11 +3,11 @@
  * an inline Blob worker. If the worker cannot start (CSP, file:// origin quirks in some
  * WebViews), it falls back to main-thread sorting transparently.
  *
- * Zero-allocation: two pre-allocated index buffers ping-pong between the GPU attribute
- * (front) and the worker (back) as Transferables. A re-sort is triggered only when the view
- * direction changes; pure dolly / pinch-zoom (translation only) re-sorts only if it could
- * reveal splats that the last pass culled as "behind the camera".
- * 小场景主线程同步排序；大场景用内联 Worker（双缓冲零分配），Worker 不可用时自动降级。
+ * Zero-allocation: two pre-allocated Uint32Array index buffers ping-pong between the GPU VBO
+ * (front) and the worker (back) as Transferables. A re-sort is triggered on rotation, backward
+ * dolly (revealing previously culled behind-camera splats), or large forward dolly (dropping
+ * splats that moved behind the camera).
+ * 小场景主线程同步排序；大场景用内联 Worker（双缓冲零分配），支持前后推拉剔除更新。
  */
 import SortWorker from "./sortWorker?worker&inline";
 import { BEHIND_CAMERA_Z, createScratch, sortSplats, type SortBounds, type SortScratch } from "./sortCore";
@@ -15,17 +15,14 @@ import type { SortRequest, SortResponse } from "./sortWorker";
 
 const SYNC_THRESHOLD = 60_000;
 /**
- * Re-sort once any view-direction component moved by ≥ 0.005 (≈ 0.29° of rotation). Below
- * that the back-to-front order is visually identical (with 65,536 depth levels a coarser
- * threshold would let stale order show at layered edges), and OrbitControls' damping tail
- * (dozens of sub-0.1° frames) still does not trigger a full O(n) sort per frame.
+ * Re-sort once any view-direction component moved by ≥ 0.005 (≈ 0.29° of rotation).
  */
 const DIR_EPS = 0.005;
 
 export type Row = [number, number, number, number];
 
-/** Receives the buffer to draw from and how many leading instances are visible. */
-export type ApplySorted = (indices: Float32Array, visible: number) => void;
+/** Receives the Uint32 index buffer to draw from and how many leading instances are visible. */
+export type ApplySorted = (indices: Uint32Array, visible: number) => void;
 
 export class SplatSorter {
   mode: "worker" | "main-thread" = "main-thread";
@@ -39,14 +36,14 @@ export class SplatSorter {
   private inFlight = false;
   private seq = 0;
   private visible: number;
-  private front: Float32Array;
-  private back: Float32Array | null;
+  private front: Uint32Array;
+  private back: Uint32Array | null;
 
   constructor(
     private readonly centers: Float32Array,
     private readonly count: number,
     private readonly bounds: SortBounds | null,
-    initial: Float32Array,
+    initial: Uint32Array,
     private readonly apply: ApplySorted,
   ) {
     this.front = initial;
@@ -58,6 +55,10 @@ export class SplatSorter {
   private startWorker(): void {
     try {
       const worker = new SortWorker();
+      if (typeof worker.postMessage !== "function") {
+        this.stopWorker();
+        return;
+      }
       worker.onmessage = (e: MessageEvent<SortResponse>) => this.onWorkerResult(e.data);
       worker.onerror = (e) => {
         console.warn("[splat-sort] worker failed, falling back to main thread", e.message);
@@ -72,7 +73,7 @@ export class SplatSorter {
       const init: SortRequest = { type: "init", centers, count: this.count, bounds: this.bounds };
       worker.postMessage(init, [centers.buffer]);
       this.worker = worker;
-      this.back = new Float32Array(this.count);
+      this.back = new Uint32Array(this.count);
       this.mode = "worker";
     } catch (err) {
       console.warn("[splat-sort] worker unavailable, using main thread", err);
@@ -91,9 +92,11 @@ export class SplatSorter {
     if (!last) return true;
     const rotated = Math.abs(last[0] - row[0]) >= DIR_EPS || Math.abs(last[1] - row[1]) >= DIR_EPS || Math.abs(last[2] - row[2]) >= DIR_EPS;
     if (rotated) return true;
-    // Same view direction ⇒ same order. Moving back (z offset decreasing) can only matter
-    // when the previous pass culled splats behind the camera.
-    return this.visible < this.count && last[3] - row[3] > BEHIND_CAMERA_Z;
+    // Backward dolly (row[3] decreasing): re-sort if behind-camera splats were culled.
+    if (this.visible < this.count && last[3] - row[3] > BEHIND_CAMERA_Z) return true;
+    // Large forward dolly (row[3] increasing): re-sort to drop newly behind-camera splats.
+    const forwardThresh = Math.max(BEHIND_CAMERA_Z, (this.bounds?.radius ?? 2) * 0.25);
+    return row[3] - last[3] > forwardThresh;
   }
 
   /** Requests a depth order for `row`. Main-thread mode applies it before returning. */

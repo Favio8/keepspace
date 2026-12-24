@@ -3,19 +3,19 @@
  * through a GainNode with 300 ms linear ramps (no clicks/pops). Fallback: HTMLAudioElement
  * `loop` with a rAF-driven linear volume ramp. Silently inert when a space has no audio.
  *
- * Autoplay: when the browser blocks playback (suspended AudioContext / NotAllowedError), the
- * "wants to play" intent is kept silently and playback starts on the first user gesture
- * (`unlock()`). `onStateChange(true)` fires only once audio is actually running.
- * 环境音：Web Audio GainNode 300ms 线性淡入淡出 + 无缝循环；自动播放被拦截时静默等待首次手势。
+ * Race-safe: `toggleSeq` guards every async suspension so rapid mute/unmute toggles never fight,
+ * previous `rampElement` promises always resolve before cancelling rAF, and `<audio>` errors
+ * report cleanly.
+ * 环境音：Web Audio GainNode 300ms 线性淡入淡出 + 无缝循环；防并发 toggle 竞态与 Promise 泄漏。
  */
 import { fetchArrayBuffer } from "./splat/loadSplat";
 
 export const AUDIO_FADE_MS = 300;
 const DEFAULT_VOLUME = 0.8;
-/** resume() can stay pending forever without a gesture; never block a toggle on it. */
 const RESUME_WAIT_MS = 250;
 
 type AudioCtor = typeof AudioContext;
+type HoldableAudioParam = AudioParam & { cancelAndHoldAtTime?: (cancelTime: number) => AudioParam };
 
 function audioContextCtor(): AudioCtor | null {
   const w = window as unknown as { AudioContext?: AudioCtor; webkitAudioContext?: AudioCtor };
@@ -39,9 +39,10 @@ export class AudioController {
   private buffer: AudioBuffer | null = null;
   private element: HTMLAudioElement | null = null;
   private rampRaf = 0;
-  /** Pending "stop the source once the fade-out has finished" timer. */
+  private rampResolve: (() => void) | null = null;
   private stopTimer = 0;
   private loadToken = 0;
+  private toggleSeq = 0;
   private loadAbort: AbortController | null = null;
   private _muted = true;
   private _volume = DEFAULT_VOLUME;
@@ -54,7 +55,6 @@ export class AudioController {
     return this._available;
   }
 
-  /** True only when sound is actually audible-capable (context running / element playing). */
   get playing(): boolean {
     if (!this._available || this._muted) return false;
     if (this.buffer && this.ctx) return this.ctx.state === "running";
@@ -69,9 +69,20 @@ export class AudioController {
     this.onStateChange?.(now);
   }
 
+  private cancelElementRamp(): void {
+    if (this.rampRaf) {
+      cancelAnimationFrame(this.rampRaf);
+      this.rampRaf = 0;
+    }
+    const prev = this.rampResolve;
+    this.rampResolve = null;
+    prev?.();
+  }
+
   /** Loads (or clears) the ambient track. Resolves false when there is no audio or superseded. */
   async load(source: AudioSource): Promise<boolean> {
     const token = ++this.loadToken;
+    this.toggleSeq++;
     this.unload();
     this.emitState();
     const src = source.base64
@@ -87,7 +98,6 @@ export class AudioController {
           this.ctx = new Ctor();
           this.ctx.onstatechange = () => this.emitState();
         }
-        // fetch() for http(s)/data/blob, XHR for file:// and content:// (Android WebView).
         const data = await fetchArrayBuffer(src, undefined, abort.signal);
         if (token !== this.loadToken || abort.signal.aborted) return false;
         const decoded = await this.ctx.decodeAudioData(data);
@@ -107,14 +117,20 @@ export class AudioController {
     }
     if (token !== this.loadToken) return false;
     const el = new Audio();
-    // Only remote URLs need CORS; setting it on file:// / content:// breaks playback.
     if (/^https?:/i.test(src)) el.crossOrigin = "anonymous";
     el.loop = true;
     el.preload = "auto";
     el.volume = 0;
-    el.src = src;
     el.addEventListener("playing", () => this.emitState());
     el.addEventListener("pause", () => this.emitState());
+    el.addEventListener("error", () => {
+      if (this.element !== el) return;
+      this._muted = true;
+      this.emitState();
+      const code = el.error?.code;
+      this.onError?.(code ? `Audio element error (code ${code})` : "Audio playback failed");
+    });
+    el.src = src;
     this.element = el;
     this._available = true;
     return true;
@@ -122,17 +138,17 @@ export class AudioController {
 
   /** `muted` undefined → toggle. Ramps over 300 ms. */
   async toggle(muted?: boolean, volume?: number): Promise<void> {
-    if (!this._available) return; // spaces without audio: silently ignore (CONTRACTS §3.3.5)
+    if (!this._available) return;
     if (volume !== undefined) this._volume = Math.min(1, Math.max(0, volume));
     const nextMuted = muted ?? !this._muted;
     this._muted = nextMuted;
     const token = this.loadToken;
+    const seq = ++this.toggleSeq;
     try {
-      if (this.buffer && this.ctx && this.gain) await this.rampWebAudio(nextMuted, token);
-      else if (this.element) await this.rampElement(nextMuted, token);
+      if (this.buffer && this.ctx && this.gain) await this.rampWebAudio(nextMuted, token, seq);
+      else if (this.element) await this.rampElement(nextMuted, token, seq);
     } catch (err) {
-      if (token !== this.loadToken) return;
-      // Autoplay blocked: keep the intent, start on the first gesture (unlock()).
+      if (token !== this.loadToken || seq !== this.toggleSeq) return;
       if (isNotAllowed(err)) {
         this.emitState();
         return;
@@ -142,33 +158,33 @@ export class AudioController {
       this.onError?.(err instanceof Error ? err.message : String(err));
       return;
     }
-    if (token === this.loadToken) this.emitState();
+    if (token === this.loadToken && seq === this.toggleSeq) this.emitState();
   }
 
   /** Browsers start audio suspended until a user gesture; call from any gesture. */
   unlock(): void {
     if (this._muted || !this._available) return;
     const token = this.loadToken;
+    const seq = this.toggleSeq;
     if (this.ctx && this.ctx.state === "suspended") {
       this.ctx.resume().then(() => token === this.loadToken && this.emitState(), () => undefined);
     } else if (this.element && this.element.paused) {
       const el = this.element;
       el.play().then(() => {
-        if (token !== this.loadToken || this.element !== el) return;
-        void this.rampElement(this._muted, token).catch(() => undefined);
+        if (token !== this.loadToken || seq !== this.toggleSeq || this.element !== el) return;
+        void this.rampElement(this._muted, token, seq).catch(() => undefined);
       }, () => undefined);
     }
   }
 
-  private async rampWebAudio(muted: boolean, token: number): Promise<void> {
+  private async rampWebAudio(muted: boolean, token: number, seq: number): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
     if (ctx.state === "suspended" && !muted) {
       await Promise.race([ctx.resume().catch(() => undefined), wait(RESUME_WAIT_MS)]);
     }
-    // The space may have switched (or the controller been disposed) while we awaited.
-    if (token !== this.loadToken || this.ctx !== ctx || !this.gain || !this.buffer) return;
-    const gain = this.gain.gain;
+    if (token !== this.loadToken || seq !== this.toggleSeq || this.ctx !== ctx || !this.gain || !this.buffer) return;
+    const gain = this.gain.gain as HoldableAudioParam;
     if (!muted && !this.node) {
       const node = ctx.createBufferSource();
       node.buffer = this.buffer;
@@ -178,19 +194,20 @@ export class AudioController {
       this.node = node;
     }
     const now = ctx.currentTime;
-    gain.cancelScheduledValues(now);
-    gain.setValueAtTime(gain.value, now);
+    if (typeof gain.cancelAndHoldAtTime === "function") {
+      gain.cancelAndHoldAtTime(now);
+    } else {
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(gain.value, now);
+    }
     gain.linearRampToValueAtTime(muted ? 0 : this._volume, now + AUDIO_FADE_MS / 1000);
     window.clearTimeout(this.stopTimer);
     this.stopTimer = 0;
     if (muted && this.node) {
-      // A silent looping source still keeps the audio thread (and the device's DSP) busy:
-      // stop it once the fade-out has landed. An unmute in between clears this timer, and
-      // the identity checks below make a late timer harmless.
       const node = this.node;
       this.stopTimer = window.setTimeout(() => {
         this.stopTimer = 0;
-        if (!this._muted || this.node !== node || token !== this.loadToken) return;
+        if (!this._muted || this.node !== node || token !== this.loadToken || seq !== this.toggleSeq) return;
         try {
           node.stop();
         } catch {
@@ -202,32 +219,40 @@ export class AudioController {
     }
   }
 
-  private async rampElement(muted: boolean, token: number): Promise<void> {
+  private async rampElement(muted: boolean, token: number, seq: number): Promise<void> {
     const el = this.element;
     if (!el) return;
     if (!muted && el.paused) await el.play();
-    if (token !== this.loadToken || this.element !== el) return;
+    if (token !== this.loadToken || seq !== this.toggleSeq || this.element !== el) return;
     const from = el.volume;
     const to = muted ? 0 : this._volume;
     const start = performance.now();
-    cancelAnimationFrame(this.rampRaf);
+    this.cancelElementRamp();
     await new Promise<void>((resolve) => {
+      this.rampResolve = resolve;
+      const done = (): void => {
+        if (this.rampResolve === resolve) this.rampResolve = null;
+        this.rampRaf = 0;
+        resolve();
+      };
       const step = (now: number): void => {
-        if (this.element !== el) return resolve();
+        if (this.element !== el || token !== this.loadToken || seq !== this.toggleSeq) return done();
         const t = Math.min(1, (now - start) / AUDIO_FADE_MS);
         el.volume = from + (to - from) * t;
         if (t < 1) this.rampRaf = requestAnimationFrame(step);
-        else resolve();
+        else done();
       };
       this.rampRaf = requestAnimationFrame(step);
     });
-    if (muted && this._muted && this.element === el) el.pause();
+    if (muted && this._muted && this.element === el && token === this.loadToken && seq === this.toggleSeq) {
+      el.pause();
+    }
   }
 
   private unload(): void {
     this.loadAbort?.abort();
     this.loadAbort = null;
-    cancelAnimationFrame(this.rampRaf);
+    this.cancelElementRamp();
     window.clearTimeout(this.stopTimer);
     this.stopTimer = 0;
     try {
@@ -250,15 +275,16 @@ export class AudioController {
     this._muted = true;
   }
 
-  /** Stops and forgets the current track (space cleared). */
   clear(): void {
     this.loadToken++;
+    this.toggleSeq++;
     this.unload();
     this.emitState();
   }
 
   dispose(): void {
     this.loadToken++;
+    this.toggleSeq++;
     this.unload();
     if (this.ctx) this.ctx.onstatechange = null;
     void this.ctx?.close();

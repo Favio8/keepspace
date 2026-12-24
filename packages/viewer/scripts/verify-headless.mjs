@@ -208,7 +208,8 @@ async function openPage(url, preload, { block = [] } = {}) {
     if (msg.method === "Runtime.consoleAPICalled") logs.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
     if (msg.method === "Runtime.exceptionThrown") logs.push(`EXCEPTION: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
     // Simulate "Worker unreachable" even when a real Worker is running on this machine.
-    if (msg.method === "Fetch.requestPaused") void s("Fetch.failRequest", { requestId: msg.params.requestId, errorReason: "ConnectionRefused" });
+    // Ignore "Invalid InterceptionId" when the page aborts a losing probe before Fetch.failRequest lands.
+    if (msg.method === "Fetch.requestPaused") void s("Fetch.failRequest", { requestId: msg.params.requestId, errorReason: "ConnectionRefused" }).catch(() => {});
   });
   if (block.length) await s("Fetch.enable", { patterns: block.map((urlPattern) => ({ urlPattern })) });
   await s("Runtime.enable");

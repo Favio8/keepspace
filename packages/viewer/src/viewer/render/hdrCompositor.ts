@@ -1,165 +1,256 @@
 /**
- * RGBA16F offscreen accumulation + fullscreen-triangle blit.
+ * Pure Native WebGL2 RGBA16F offscreen accumulation + zero-reallocation sub-viewport DRS blit.
  *
- * In an 8-bit drawing buffer every premultiplied splat contribution above 1.0 is clamped before
- * blending, the running sum is re-quantised to 8 bits after every splat, and dark gradients band.
- * When the GPU can render to half-float textures (WebGL2 + EXT_color_buffer_float or
- * EXT_color_buffer_half_float, and the framebuffer really is complete) the splats are accumulated
- * unclamped into an RGBA16F target cleared to transparent black, exactly like gsplat / Brush,
- * and one blit composites `C · exposure + background · (1 − A)` and clamps to [0, 1] once.
- * Without half-float FBO support the engine keeps rendering straight to the canvas.
- * HDR 半精度离屏累积 + 全屏三角形合成；不支持时自动回退到 8 位直接渲染。
+ * When the GPU supports rendering to half-float color attachments (`EXT_color_buffer_float` or
+ * `EXT_color_buffer_half_float`), an RGBA16F FBO is allocated ONCE at the full drawing-buffer
+ * size (`fboW × fboH`, updated only on debounced container resize). During Dynamic Resolution
+ * Scaling (DRS), splats render into the sub-rectangle `gl.viewport(0, 0, renderW, renderH)` and
+ * the blit shader upscales `[0..renderW/fboW, 0..renderH/fboH]` smoothly with hardware `LINEAR`
+ * filtering (`RGBA16F` is texture-filterable in WebGL2 core) — ZERO FBO or swapchain reallocations!
+ * Without half-float FBO support, falls back cleanly to direct 8-bit rendering onto the canvas.
+ * 纯原生 WebGL2 HDR 离屏累积 + 零重分配子视口 DRS 线性上采样合成。
  */
-import * as THREE from "three";
+import { createProgram } from "./splatShaders";
 
-const blitVertexShader = /* glsl */ `
+const blitVertexShader = `#version 300 es
+out vec2 vUv;
 void main() {
-  gl_Position = vec4(position.xy, 0.0, 1.0);
+  // Fullscreen triangle via gl_VertexID (zero VBO required).
+  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
 }
 `;
 
-const blitFragmentShader = /* glsl */ `
+const blitFragmentShader = `#version 300 es
 precision highp float;
 precision highp sampler2D;
 
 uniform sampler2D uScene;
 uniform vec3 uBackground;
 uniform float uExposure;
+uniform vec2 uUvScale;
+uniform vec2 uUvMin;
+uniform vec2 uUvMax;
 
+in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 
 void main() {
-  // Same size as the drawing buffer: fetch the exact texel (no filtering, no UV rounding).
-  vec4 c = texelFetch(uScene, ivec2(gl_FragCoord.xy), 0);
+  vec2 uv = clamp(vUv * uUvScale, uUvMin, uUvMax);
+  vec4 c = texture(uScene, uv);
   float coverage = clamp(c.a, 0.0, 1.0);
   fragColor = vec4(clamp(c.rgb * uExposure + uBackground * (1.0 - coverage), 0.0, 1.0), 1.0);
 }
 `;
 
+interface BlitLocs {
+  uScene: WebGLUniformLocation | null;
+  uBackground: WebGLUniformLocation | null;
+  uExposure: WebGLUniformLocation | null;
+  uUvScale: WebGLUniformLocation | null;
+  uUvMin: WebGLUniformLocation | null;
+  uUvMax: WebGLUniformLocation | null;
+}
+
 export class HdrCompositor {
-  private target: THREE.WebGLRenderTarget | null = null;
-  private readonly scene = new THREE.Scene();
-  private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  private readonly material: THREE.ShaderMaterial;
-  private readonly geometry: THREE.BufferGeometry;
-  private readonly size = new THREE.Vector2();
-  private readonly clearTmp = new THREE.Color();
-  private readonly background: THREE.Color;
+  private readonly bg: [number, number, number];
+  private fbo: WebGLFramebuffer | null = null;
+  private tex: WebGLTexture | null = null;
+  private program: WebGLProgram | null = null;
+  private locs: BlitLocs | null = null;
+  private emptyVao: WebGLVertexArrayObject | null = null;
+  private fboW = 0;
+  private fboH = 0;
+  private _exposure = 1;
+  private _active = false;
 
   /** `background` is the display (sRGB-encoded) viewport color, e.g. 0x0b0b0c. */
-  constructor(private readonly renderer: THREE.WebGLRenderer, background: number) {
-    this.background = new THREE.Color().setHex(background, THREE.NoColorSpace);
-    this.geometry = new THREE.BufferGeometry();
-    // One triangle covering the whole clip square (no diagonal seam, fewer fragments than a quad).
-    this.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
-    this.material = new THREE.ShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: blitVertexShader,
-      fragmentShader: blitFragmentShader,
-      uniforms: {
-        uScene: { value: null },
-        uBackground: { value: new THREE.Vector3(this.background.r, this.background.g, this.background.b) },
-        uExposure: { value: 1 },
-      },
-      depthTest: false,
-      depthWrite: false,
-      blending: THREE.NoBlending,
-    });
-    const quad = new THREE.Mesh(this.geometry, this.material);
-    quad.frustumCulled = false;
-    this.scene.add(quad);
-    this.target = this.createTarget();
+  constructor(private readonly gl: WebGL2RenderingContext, background: number) {
+    this.bg = [
+      ((background >> 16) & 0xff) / 255,
+      ((background >> 8) & 0xff) / 255,
+      (background & 0xff) / 255,
+    ];
+    this.init();
   }
 
   /** True when splats are accumulated in RGBA16F (false = direct 8-bit fallback). */
   get active(): boolean {
-    return this.target !== null;
+    return this._active;
   }
 
   set exposure(v: number) {
-    this.material.uniforms.uExposure!.value = v;
+    this._exposure = v;
   }
 
   get exposure(): number {
-    return this.material.uniforms.uExposure!.value as number;
+    return this._exposure;
   }
 
-  private static supported(renderer: THREE.WebGLRenderer): boolean {
-    const gl = renderer.getContext();
-    if (typeof WebGL2RenderingContext === "undefined" || !(gl instanceof WebGL2RenderingContext)) return false;
-    const ext = renderer.extensions;
-    return ext.has("EXT_color_buffer_float") || ext.has("EXT_color_buffer_half_float");
-  }
+  private init(): void {
+    const gl = this.gl;
+    this._active = false;
+    const ext = gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+    if (!ext) return;
 
-  /** Creates the half-float target and proves it is framebuffer-complete; null = fallback. */
-  private createTarget(): THREE.WebGLRenderTarget | null {
-    const r = this.renderer;
-    if (!HdrCompositor.supported(r)) return null;
-    r.getDrawingBufferSize(this.size);
-    const target = new THREE.WebGLRenderTarget(Math.max(1, this.size.x), Math.max(1, this.size.y), {
-      type: THREE.HalfFloatType,
-      format: THREE.RGBAFormat,
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      generateMipmaps: false,
-      depthBuffer: false,
-      stencilBuffer: false,
-    });
-    let complete = false;
-    try {
-      const previous = r.getRenderTarget();
-      r.setRenderTarget(target);
-      const gl = r.getContext();
-      complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-      r.setRenderTarget(previous);
-    } catch {
-      complete = false;
-    }
-    if (!complete) {
-      target.dispose();
-      console.warn("[viewer] RGBA16F render target incomplete; using direct 8-bit rendering");
-      return null;
-    }
-    return target;
-  }
-
-  /** Renders `scene` into the HDR target and composites it onto the canvas. */
-  render(scene: THREE.Scene, camera: THREE.Camera): void {
-    const r = this.renderer;
-    const target = this.target;
-    if (!target) {
-      r.render(scene, camera);
+    const w = Math.max(1, gl.drawingBufferWidth);
+    const h = Math.max(1, gl.drawingBufferHeight);
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    const vao = gl.createVertexArray();
+    if (!tex || !fbo || !vao) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      if (vao) gl.deleteVertexArray(vao);
       return;
     }
-    // Tracks every drawing-buffer change (debounced resize, DPR change, dynamic resolution).
-    r.getDrawingBufferSize(this.size);
-    if (target.width !== this.size.x || target.height !== this.size.y) target.setSize(this.size.x, this.size.y);
-    const clear = this.clearTmp;
-    r.getClearColor(clear);
-    const clearAlpha = r.getClearAlpha();
-    r.setRenderTarget(target);
-    r.setClearColor(0x000000, 0);
-    r.render(scene, camera);
-    r.setRenderTarget(null);
-    r.setClearColor(clear, clearAlpha);
-    this.material.uniforms.uScene!.value = target.texture;
-    r.render(this.scene, this.camera);
+
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    if (!complete) {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      gl.deleteVertexArray(vao);
+      console.warn("[viewer] RGBA16F render target incomplete; using direct 8-bit rendering");
+      return;
+    }
+
+    let program: WebGLProgram;
+    try {
+      program = createProgram(gl, blitVertexShader, blitFragmentShader);
+    } catch (err) {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      gl.deleteVertexArray(vao);
+      console.warn("[viewer] HDR blit shader compile failed; using direct 8-bit rendering", err);
+      return;
+    }
+
+    this.fbo = fbo;
+    this.tex = tex;
+    this.emptyVao = vao;
+    this.program = program;
+    this.locs = {
+      uScene: gl.getUniformLocation(program, "uScene"),
+      uBackground: gl.getUniformLocation(program, "uBackground"),
+      uExposure: gl.getUniformLocation(program, "uExposure"),
+      uUvScale: gl.getUniformLocation(program, "uUvScale"),
+      uUvMin: gl.getUniformLocation(program, "uUvMin"),
+      uUvMax: gl.getUniformLocation(program, "uUvMax"),
+    };
+    this.fboW = w;
+    this.fboH = h;
+    this._active = true;
+  }
+
+  /** Resizes the backing RGBA16F texture (called only when full drawing buffer size changes, NOT during DRS). */
+  resize(width: number, height: number): void {
+    const w = Math.max(1, width | 0);
+    const h = Math.max(1, height | 0);
+    if (!this._active || !this.tex || (w === this.fboW && h === this.fboH)) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.fboW = w;
+    this.fboH = h;
   }
 
   /**
-   * After `webglcontextrestored` three.js has rebuilt its GL state from scratch: the old target's
-   * GPU objects belong to the lost context, so drop it (never dispose it through the new state)
-   * and re-detect support on the restored context.
+   * Executes `drawScene(renderW, renderH)` into the HDR sub-rect (when active) or directly onto
+   * the 8-bit canvas (fallback), then composites the result onto the full canvas.
    */
+  render(drawScene: (renderW: number, renderH: number) => void, drsScale = 1): void {
+    const gl = this.gl;
+    const canvasW = Math.max(1, gl.drawingBufferWidth);
+    const canvasH = Math.max(1, gl.drawingBufferHeight);
+
+    if (!this._active || !this.fbo || !this.tex || !this.program || !this.locs || !this.emptyVao) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvasW, canvasH);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(this.bg[0], this.bg[1], this.bg[2], 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      drawScene(canvasW, canvasH);
+      return;
+    }
+
+    if (this.fboW !== canvasW || this.fboH !== canvasH) this.resize(canvasW, canvasH);
+
+    const scale = Math.min(1, Math.max(0.25, drsScale));
+    const renderW = Math.max(1, Math.min(this.fboW, Math.round(this.fboW * scale)));
+    const renderH = Math.max(1, Math.min(this.fboH, Math.round(this.fboH * scale)));
+
+    // 1. Accumulate unclamped premultiplied splats in RGBA16F sub-rect [0..renderW, 0..renderH].
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.viewport(0, 0, renderW, renderH);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, renderW, renderH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
+
+    drawScene(renderW, renderH);
+
+    // 2. Blit & composite sub-rect onto the full canvas with hardware linear filtering.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvasW, canvasH);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+
+    gl.useProgram(this.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.uniform1i(this.locs.uScene, 0);
+    gl.uniform3f(this.locs.uBackground, this.bg[0], this.bg[1], this.bg[2]);
+    gl.uniform1f(this.locs.uExposure, this._exposure);
+    gl.uniform2f(this.locs.uUvScale, renderW / this.fboW, renderH / this.fboH);
+    gl.uniform2f(this.locs.uUvMin, 0.5 / this.fboW, 0.5 / this.fboH);
+    gl.uniform2f(this.locs.uUvMax, (renderW - 0.5) / this.fboW, (renderH - 0.5) / this.fboH);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+  }
+
+  /** Re-creates GPU resources after `webglcontextrestored`. */
   restore(): void {
-    this.target = this.createTarget();
-    this.material.needsUpdate = true;
+    this.fbo = null;
+    this.tex = null;
+    this.program = null;
+    this.locs = null;
+    this.emptyVao = null;
+    this.fboW = 0;
+    this.fboH = 0;
+    this.init();
   }
 
   dispose(): void {
-    this.target?.dispose();
-    this.target = null;
-    this.material.dispose();
-    this.geometry.dispose();
+    const gl = this.gl;
+    if (!gl.isContextLost()) {
+      if (this.fbo) gl.deleteFramebuffer(this.fbo);
+      if (this.tex) gl.deleteTexture(this.tex);
+      if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
+      if (this.program) gl.deleteProgram(this.program);
+    }
+    this.fbo = null;
+    this.tex = null;
+    this.emptyVao = null;
+    this.program = null;
+    this.locs = null;
+    this._active = false;
   }
 }

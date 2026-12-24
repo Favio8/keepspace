@@ -41,3 +41,32 @@ export function demoScenePlugin(): Plugin {
     },
   };
 }
+
+/**
+ * Minifies inline GLSL 3.00 ES shader template literals (strips `//` comments and redundant
+ * indentation while preserving `#version 300 es\n` on line 1 and `${...}` interpolations).
+ */
+export function minifyGlslPlugin(): Plugin {
+  return {
+    name: "keepspace-minify-glsl",
+    enforce: "pre",
+    transform(code, id) {
+      if (!id.endsWith(".ts") || !code.includes("#version 300 es")) return null;
+      const out = code.replace(/`#version 300 es[\s\S]*?`/g, (lit) => {
+        const inner = lit.slice(1, -1);
+        const lines = inner
+          .split(/\r?\n/)
+          .map((line) => line.replace(/\/\/.*$/, "").trim())
+          .filter((line) => line.length > 0);
+        if (lines.length === 0) return lit;
+        const [first, ...rest] = lines;
+        const body = rest
+          .join("\n")
+          .replace(/[ \t]+/g, " ")
+          .replace(/ *([=,;{}():?]) */g, "$1");
+        return `\`${first}\n${body}\``;
+      });
+      return out === code ? null : { code: out, map: null };
+    },
+  };
+}

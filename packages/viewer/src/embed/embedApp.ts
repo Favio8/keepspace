@@ -1,12 +1,18 @@
 /**
  * Embedded pure-canvas mode (`?embed=1` and the offline single-file `embed.html`).
  * Full-bleed #0B0B0C canvas, zero chrome, driven entirely by keepspace-bridge/v1.
- * 嵌入式纯画布模式：无任何桌面 UI，完全由 bridge 消息驱动。
+ * 嵌入式纯画布模式：无任何桌面 UI，完全由 bridge 消息驱动；支持分片流式加载与卸载销毁钩子。
  */
 import { HostBridge } from "../bridge/hostBridge";
-import { BRIDGE_PROTOCOL, type CameraPose, type HostToViewerMessage, type LoadSpacePayload } from "../bridge/protocol";
+import {
+  BRIDGE_PROTOCOL,
+  type CameraPose,
+  type HostToViewerMessage,
+  type LoadSpacePayload,
+  type ViewerErrorCode,
+} from "../bridge/protocol";
 import { parseHostMessage } from "../bridge/validate";
-import { SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
+import { decodeBase64QuantumInto, SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
 import { ViewerEngine } from "../viewer/viewerEngine";
 import "../styles/viewer.css";
 import "../styles/embed.css";
@@ -17,25 +23,13 @@ declare global {
   interface Window {
     /** Convenience hook for `injectJavaScript`: `window.KeepSpaceViewer.receive(raw)`. */
     KeepSpaceViewer?: { receive(raw: string | object): void; version: string; inspect(): ViewerInspection };
-    /**
-     * Chunked binary receiver (offline Android WebView): avoids one giant postMessage string.
-     *   __ksStreamStart(totalBytes)            → allocate one Uint8Array of the decoded size
-     *   __ksStreamChunk(base64Slice)           → decode & append (any length; returns bytes so far)
-     *   __ksStreamFinish(loadSpaceMsg)         → LOAD_SPACE (full bridge message or bare payload,
-     *                                            JSON string or object, no splatBase64) using
-     *                                            the assembled bytes as the splat binary
-     *   __ksStreamAbort()                      → drop a partial stream
-     */
     __ksStreamStart?: (totalBytes: number) => boolean;
     __ksStreamChunk?: (base64Slice: string) => number;
     __ksStreamFinish?: (loadSpaceMsg: string | object) => Promise<boolean>;
     __ksStreamAbort?: () => void;
-    /**
-     * Volumetric sway toggle for the host (outside keepspace-bridge/v1, like `__ksStream*`):
-     *   __ksSetSway(true | false) → returns whether sway is now running. Any drag / pinch / wheel
-     *   or SET_MODE pin switches it off again; there is no bridge message for it.
-     */
     __ksSetSway?: (enabled: boolean) => boolean;
+    /** Disposes the WebGL2 engine and releases GPU context immediately before WebView unmount. */
+    __ksDispose?: () => void;
   }
 }
 
@@ -48,7 +42,7 @@ export interface ViewerInspection {
   camera: CameraPose;
 }
 
-/** Stream assembler: base64 slices → one pre-sized Uint8Array (grows only if the host lied). */
+/** Stream assembler: base64 slices → one pre-sized Uint8Array (direct LUT decode, zero `atob()` peak). */
 export class ChunkedReceiver {
   private buf: Uint8Array | null = null;
   private length = 0;
@@ -73,25 +67,30 @@ export class ChunkedReceiver {
   push(slice: string): number {
     if (!this.buf) throw new Error("__ksStreamChunk called before __ksStreamStart");
     let s = this.carry + (/[\s]/.test(slice) ? slice.replace(/\s+/g, "") : slice);
-    // Only consume complete 4-char base64 quanta so a split `==` padding across chunk
-    // boundaries carries into `this.carry` until the quantum completes or `finish()` runs.
     const usable = s.length - (s.length % 4);
     this.carry = s.slice(usable);
     s = s.slice(0, usable);
     if (s.length === 0) return this.length;
-    const bin = atob(s);
-    this.ensure(this.length + bin.length);
-    const buf = this.buf!;
-    let o = this.length;
-    for (let i = 0; i < bin.length; i++) buf[o++] = bin.charCodeAt(i);
-    this.length = o;
+    const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+    const added = (s.length >> 2) * 3 - pad;
+    this.ensure(this.length + added);
+    this.length = decodeBase64QuantumInto(s, this.buf!, this.length);
     return this.length;
   }
 
-  /** Returns the assembled bytes (zero-copy when the declared size was exact) and resets. */
+  /** Returns the assembled bytes (padding 2/3-char unpadded base64 tails cleanly) and resets. */
   finish(): Uint8Array {
     if (!this.buf) throw new Error("__ksStreamFinish called before __ksStreamStart");
-    if (this.carry.length > 0) throw new Error(`base64 stream ended with ${this.carry.length} dangling chars`);
+    if (this.carry.length === 1) {
+      throw new Error("base64 stream ended with 1 dangling char");
+    }
+    if (this.carry.length === 2 || this.carry.length === 3) {
+      const padded = this.carry.length === 2 ? `${this.carry}==` : `${this.carry}=`;
+      const added = this.carry.length === 2 ? 1 : 2;
+      this.ensure(this.length + added);
+      this.length = decodeBase64QuantumInto(padded, this.buf, this.length);
+      this.carry = "";
+    }
     const out = this.length === this.buf.byteLength ? this.buf : this.buf.subarray(0, this.length);
     this.reset();
     return out;
@@ -131,8 +130,13 @@ export function startEmbed(root: HTMLElement): void {
     }
   };
 
-  let spaceId = "";
+  let pendingSpaceId = "";
   let hideTimer = 0;
+  // Declared before `new ViewerEngine` to avoid TDZ crash when WebGL2 is unavailable synchronously.
+  let bridge: HostBridge | null = null;
+  const earlyErrors: Array<{ code: ViewerErrorCode; message: string; recoverable: boolean }> = [];
+  const activeSpaceId = (): string => engine.loadedSpaceId ?? pendingSpaceId;
+
   const engine = new ViewerEngine(stage, {
     onLoadStart: () => {
       window.clearTimeout(hideTimer);
@@ -143,7 +147,6 @@ export function startEmbed(root: HTMLElement): void {
     },
     onLoadProgress: (f, loaded, total) => {
       const clamped = f === null ? null : Math.max(0, Math.min(1, f));
-      // Unknown total (no Content-Length / chunked stream): sweep instead of a frozen bar.
       loader.classList.toggle("is-indeterminate", clamped === null);
       if (clamped !== null) bar.style.transform = `scaleX(${Math.max(0.04, clamped * 0.9)})`;
       postHost({
@@ -166,15 +169,16 @@ export function startEmbed(root: HTMLElement): void {
       postHost({ ks_host: "load", loaded: 1, total: 1, done: true, phase: "end", ok: true });
     },
     onSwayChange: (on) => postHost({ ks_host: "sway", ok: true, on }),
-    onPinPlaced: (position, screenPoint) => bridge.post("PIN_PLACED", { spaceId, position, screenPoint }),
-    onPinSelected: (pin) => bridge.post("PIN_SELECTED", { spaceId, pinId: pin.id, pin }),
+    onPinPlaced: (position, screenPoint) => bridge?.post("PIN_PLACED", { spaceId: activeSpaceId(), position, screenPoint }),
+    onPinSelected: (pin) => bridge?.post("PIN_SELECTED", { spaceId: activeSpaceId(), pinId: pin.id, pin }),
     onError: (code, message, recoverable) => {
       if (code === "ERR_LOAD_FAILED") {
         window.clearTimeout(hideTimer);
         hideTimer = 0;
         loader.classList.remove("is-active", "is-indeterminate");
       }
-      bridge.post("ERROR", { code, message, recoverable });
+      if (bridge) bridge.post("ERROR", { code, message, recoverable });
+      else earlyErrors.push({ code, message, recoverable });
     },
   });
 
@@ -184,7 +188,7 @@ export function startEmbed(root: HTMLElement): void {
     switch (msg.type) {
       case "LOAD_SPACE":
         stream.reset();
-        spaceId = msg.payload.spaceId;
+        pendingSpaceId = msg.payload.spaceId;
         void engine.loadSpace(msg.payload);
         break;
       case "TOGGLE_AUDIO":
@@ -196,23 +200,23 @@ export function startEmbed(root: HTMLElement): void {
       case "CAMERA_SAVE_DEFAULT": {
         const camera = engine.getCameraPose();
         engine.setInitialCamera(camera);
+        const sid = activeSpaceId();
         const payload = msg.payload.requestId !== undefined
-          ? { spaceId, camera, requestId: msg.payload.requestId }
-          : { spaceId, camera };
-        bridge.post("CAMERA_SAVE_DEFAULT", payload);
+          ? { spaceId: sid, camera, requestId: msg.payload.requestId }
+          : { spaceId: sid, camera };
+        bridge?.post("CAMERA_SAVE_DEFAULT", payload);
         break;
       }
     }
   };
 
-  const bridge = new HostBridge(handle, (reason) =>
-    bridge.post("ERROR", { code: "ERR_INVALID_MESSAGE", message: reason, recoverable: true }),
+  bridge = new HostBridge(handle, (reason) =>
+    bridge?.post("ERROR", { code: "ERR_INVALID_MESSAGE", message: reason, recoverable: true }),
   );
 
   window.KeepSpaceViewer = {
     version: VIEWER_VERSION,
     receive: (raw) => window.dispatchEvent(new MessageEvent("message", { data: raw })),
-    // Reads the rig directly (never lands a running intro the way getCameraPose() does).
     inspect: () => ({ hdr: engine.hdrActive, swaying: engine.isSwaying, intro: engine.introActive, exposure: engine.exposure, camera: engine.peekCameraPose() }),
   };
 
@@ -221,10 +225,17 @@ export function startEmbed(root: HTMLElement): void {
     return engine.isSwaying;
   };
 
-  // ---- chunked binary receiver (in addition to the standard LOAD_SPACE path) ----
+  window.__ksDispose = () => {
+    window.clearTimeout(hideTimer);
+    hideTimer = 0;
+    stream.reset();
+    bridge?.dispose();
+    engine.dispose();
+  };
+
   const streamError = (message: string): Error => {
     stream.reset();
-    bridge.post("ERROR", { code: "ERR_INVALID_MESSAGE", message, recoverable: true });
+    bridge?.post("ERROR", { code: "ERR_INVALID_MESSAGE", message, recoverable: true });
     return new Error(message);
   };
   window.__ksStreamStart = (totalBytes) => {
@@ -253,7 +264,6 @@ export function startEmbed(root: HTMLElement): void {
         throw streamError("__ksStreamFinish: loadSpaceMsg is not valid JSON");
       }
     }
-    // Accept a full bridge message or a bare LoadSpacePayload.
     const obj = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
     const envelope = "payload" in obj && "type" in obj ? obj : { protocol: BRIDGE_PROTOCOL, type: "LOAD_SPACE", payload: obj, timestamp: Date.now() };
     const payload = { ...((envelope.payload ?? {}) as Record<string, unknown>) };
@@ -271,14 +281,15 @@ export function startEmbed(root: HTMLElement): void {
       throw streamError(`__ksStreamFinish: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (bytes.byteLength === 0) throw streamError("__ksStreamFinish: no bytes received");
-    spaceId = parsed.message.payload.spaceId;
+    pendingSpaceId = parsed.message.payload.spaceId;
     await engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes }, { rethrow: true });
     return true;
   };
 
   bridge.post("READY", { version: VIEWER_VERSION, embed: true, webgl2: engine.webgl2, formats: SUPPORTED_FORMATS });
+  for (const err of earlyErrors) bridge.post("ERROR", err);
+  earlyErrors.length = 0;
 
-  // Standalone QA: `embed.html?splat=<url>` or `index.html?embed=1&demo=1` when no host is attached.
   void standaloneBoot(engine);
 }
 

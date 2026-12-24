@@ -7,8 +7,8 @@
  * when its serialized value actually changed (pins at rest cause zero style invalidation).
  * 记忆图钉：琥珀金磨砂胶囊点，逐帧投影到屏幕，随距离缩放，远处/遮挡/背面渐隐；仅在值变化时写 DOM 样式。
  */
-import * as THREE from "three";
 import type { MemoryPin, Vec3 } from "../bridge/protocol";
+import { clamp, type PerspectiveCamera } from "./math";
 
 interface PinEntry {
   pin: MemoryPin;
@@ -24,8 +24,7 @@ interface PinEntry {
   flipped: boolean;
 }
 
-const tmp = new THREE.Vector3();
-const viewTmp = new THREE.Vector3();
+const projTmp = { x: 0, y: 0, z: 0, viewZ: 0 };
 const DRAFT_ID = "__draft__";
 /** Labels within this many CSS px of the right edge open towards the left instead. */
 const LABEL_FLIP_PX = 200;
@@ -35,7 +34,7 @@ export class PinOverlay {
   private entries = new Map<string, PinEntry>();
   private draft: PinEntry | null = null;
   private selectedId: string | null = null;
-  private visible = true;
+  private _visible = true;
   sceneRadius = 2;
 
   constructor(
@@ -76,6 +75,10 @@ export class PinOverlay {
     return this.entries.size;
   }
 
+  get visible(): boolean {
+    return this._visible;
+  }
+
   getPin(id: string): MemoryPin | null {
     return this.entries.get(id)?.pin ?? null;
   }
@@ -111,11 +114,11 @@ export class PinOverlay {
   }
 
   setVisible(v: boolean): void {
-    this.visible = v;
+    this._visible = v;
     this.root.classList.toggle("is-hidden", !v);
   }
 
-  /** Returns true when the occlusion flag actually changed (caller schedules a redraw). */
+  /** Returns true when the occlusion flag actually changed. */
   setOccluded(id: string, occluded: boolean): boolean {
     const e = this.entries.get(id);
     if (!e || e.occluded === occluded) return false;
@@ -146,23 +149,20 @@ export class PinOverlay {
   }
 
   /** Projects every pin; called once per rendered frame. */
-  update(camera: THREE.PerspectiveCamera, width: number, height: number): void {
-    if (!this.visible) return;
+  update(camera: PerspectiveCamera, width: number, height: number): void {
+    if (!this._visible) return;
     for (const entry of this.entries.values()) this.project(entry, camera, width, height);
     if (this.draft) this.project(this.draft, camera, width, height);
   }
 
-  private project(entry: PinEntry, camera: THREE.PerspectiveCamera, width: number, height: number): void {
+  private project(entry: PinEntry, camera: PerspectiveCamera, width: number, height: number): void {
     const [x, y, z] = entry.pin.position;
-    tmp.set(x, y, z);
-    const dist = tmp.distanceTo(camera.position);
-    // View-space depth first: projecting a point on/behind the camera plane divides by w≈0.
-    viewTmp.copy(tmp).applyMatrix4(camera.matrixWorldInverse);
-    const ahead = -viewTmp.z > 1e-6;
-    tmp.project(camera);
-    const finite = Number.isFinite(tmp.x) && Number.isFinite(tmp.y) && Number.isFinite(tmp.z);
-    const behind = !ahead || !finite || tmp.z > 1 || tmp.z < -1;
-    const offscreen = !behind && (Math.abs(tmp.x) > 1.15 || Math.abs(tmp.y) > 1.15);
+    const dist = Math.hypot(x - camera.position.x, y - camera.position.y, z - camera.position.z);
+    camera.projectPoint(x, y, z, projTmp);
+    const ahead = -projTmp.viewZ > 1e-6;
+    const finite = Number.isFinite(projTmp.x) && Number.isFinite(projTmp.y) && Number.isFinite(projTmp.z);
+    const behind = !ahead || !finite || projTmp.z > 1 || projTmp.z < -1;
+    const offscreen = !behind && (Math.abs(projTmp.x) > 1.15 || Math.abs(projTmp.y) > 1.15);
     const style = entry.el.style;
     if (behind || offscreen) {
       entry.onscreen = false;
@@ -171,16 +171,14 @@ export class PinOverlay {
       return;
     }
     entry.onscreen = true;
-    const sx = (tmp.x * 0.5 + 0.5) * width;
-    const sy = (-tmp.y * 0.5 + 0.5) * height;
+    const sx = (projTmp.x * 0.5 + 0.5) * width;
+    const sy = (-projTmp.y * 0.5 + 0.5) * height;
     const ref = Math.max(0.6, this.sceneRadius * 2);
-    const scale = THREE.MathUtils.clamp(ref / Math.max(dist, 1e-3), 0.75, 1.3);
-    const farFade = THREE.MathUtils.clamp(1.4 - dist / (this.sceneRadius * 4), 0.35, 1);
+    const scale = clamp(ref / Math.max(dist, 1e-3), 0.75, 1.3);
+    const farFade = clamp(1.4 - dist / (this.sceneRadius * 4), 0.35, 1);
     const isSelected = entry.pin.id === this.selectedId;
     const opacity = (isSelected ? 1 : entry.occluded ? Math.min(farFade, 0.32) : farFade).toFixed(2);
     const transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
-    // Nearer pins stack above farther ones. The value never escapes the viewport: the stage
-    // is its own stacking context (isolation: isolate), so HUD / sheets always stay on top.
     const zIndex = String(Math.max(1, 10000 - Math.round(dist * 100)));
     const flip = sx > width - LABEL_FLIP_PX;
     if (entry.transform !== transform) style.transform = entry.transform = transform;

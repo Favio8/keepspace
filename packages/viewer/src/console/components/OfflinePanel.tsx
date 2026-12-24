@@ -22,15 +22,28 @@ interface Props {
   onChangeBase(url: string): void;
 }
 
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export function OfflinePanel({ conn, error, baseUrl, desktop, desktopState, onRetry, onRestartWorker, onDemo, onToken, onChangeBase }: Props): JSX.Element {
+  const displayUrl = desktop && desktopState?.port && isLoopbackUrl(baseUrl)
+    ? `http://127.0.0.1:${desktopState.port}`
+    : baseUrl;
   const [token, setToken] = useState("");
   const [editBase, setEditBase] = useState(false);
-  const [base, setBase] = useState(baseUrl);
+  const [base, setBase] = useState(displayUrl);
   const normalized = normalizeBaseUrl(base);
   const unauthorized = conn === "unauthorized";
   const desktopStarting = desktop && desktopState?.status === "starting" && conn === "connecting";
   const desktopError = desktop && desktopState?.status === "error";
   const displayError = desktopError ? (desktopState?.message ?? error) : error;
+  const portNote = desktop && desktopState?.port ? `端口 ${desktopState.port}` : "默认端口 8787";
   const heading = unauthorized
     ? "需要配对 Token"
     : desktopStarting
@@ -46,15 +59,15 @@ export function OfflinePanel({ conn, error, baseUrl, desktop, desktopState, onRe
       ? "正在冷启动本机算力节点，首次启动可能需要数秒，就绪后会自动连接。"
       : desktopError
         ? "本机算力节点未能正常就绪，可尝试重启算力节点或查看运行日志。"
-        : "请确认电脑上的 Worker 已启动（默认端口 8787），并与本机处于同一网络。";
+        : `请确认电脑上的 Worker 已启动（${portNote}），并与本机处于同一网络。`;
   return (
     <div class="ks-offline">
       <div class="ks-offline__card">
         <span class="ks-offline__icon"><Icon name={unauthorized ? "qr" : "wifiOff"} size={26} /></span>
         <h2>{heading}</h2>
         <p>{body}</p>
-        <code class="mono ks-offline__url">{baseUrl}</code>
-        <button type="button" class="ks-link ks-offline__base-toggle" aria-expanded={editBase} onClick={() => { setBase(baseUrl); setEditBase(!editBase); }}>
+        <code class="mono ks-offline__url">{displayUrl}</code>
+        <button type="button" class="ks-link ks-offline__base-toggle" aria-expanded={editBase} onClick={() => { setBase(displayUrl); setEditBase(!editBase); }}>
           <Icon name={editBase ? "chevronUp" : "chevronDown"} size={13} />更改节点地址
         </button>
         {editBase && (
