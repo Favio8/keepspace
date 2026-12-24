@@ -10,11 +10,13 @@ import type { CameraPose, MemoryPin } from "../bridge/protocol";
 import { ApiError } from "../api/client";
 import type { JobStatus, ReconstructRequest, SpaceDetail } from "../api/types";
 import type { UploadMeta } from "../api/uploader";
+import { isTauriDesktop, notifyDesktopReady, onDesktopOpenPairing } from "../desktop/tauriBridge";
 import type { SpaceEdit } from "./components/Hud";
 import { Icon } from "./components/Icon";
 import { OfflinePanel } from "./components/OfflinePanel";
 import { PairingModal } from "./components/PairingModal";
 import { Sidebar } from "./components/Sidebar";
+import { Titlebar } from "./components/Titlebar";
 import { Workspace } from "./components/Workspace";
 import { loadDemoSpace, summaryFromDetail } from "./demo";
 import { toast } from "./toast";
@@ -27,8 +29,15 @@ const NARROW_QUERY = "(max-width: 1179.98px)";
 const matches = (q: string): boolean => typeof matchMedia === "function" && matchMedia(q).matches;
 const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer?.types ?? []).includes("Files");
 const errText = (err: unknown): string => (err instanceof ApiError ? `${err.code} · ${err.message}` : err instanceof Error ? err.message : String(err));
+const isEditableTarget = (target: EventTarget | null): boolean => {
+  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  if (!el) return false;
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
+  return el.closest("input, textarea, [contenteditable]:not([contenteditable='false'])") !== null;
+};
 
 export function App(): JSX.Element {
+  const desktop = isTauriDesktop();
   const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(location.search).get("space"));
   const [detail, setDetail] = useState<SpaceDetail | null>(null);
   const [demo, setDemo] = useState<SpaceDetail | null>(null);
@@ -64,6 +73,42 @@ export function App(): JSX.Element {
   const online = conn === "online";
   const uploads = useUploads(api);
   const demoActive = !online && demo !== null;
+
+  // Tauri v2 desktop hardening: reveal window after first paint, suppress browser chrome
+  // gestures (context menu outside text inputs, Ctrl+zoom, F5 reload), and bridge tray events.
+  useEffect(() => {
+    if (!desktop) return;
+    const rafId = window.requestAnimationFrame(() => notifyDesktopReady());
+    const onContextMenu = (e: MouseEvent): void => {
+      if (!isEditableTarget(e.target)) e.preventDefault();
+    };
+    const onWheel = (e: WheelEvent): void => {
+      if (e.ctrlKey) e.preventDefault();
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "F5") {
+        e.preventDefault();
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey)
+        && (e.key === "+" || e.key === "-" || e.key === "=" || e.key === "_" || e.code === "Equal" || e.code === "Minus" || e.code === "NumpadAdd" || e.code === "NumpadSubtract")
+      ) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keydown", onKeyDown);
+    const offPairing = onDesktopOpenPairing(() => setPairingOpen(true));
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKeyDown);
+      offPairing();
+    };
+  }, [desktop]);
 
   // Leave demo once a real Worker shows up.
   useEffect(() => {
@@ -311,7 +356,7 @@ export function App(): JSX.Element {
     />
   ) : null;
 
-  return (
+  const consoleView = (
     <div class={`ks-console${sidebarCollapsed ? " is-collapsed" : ""}`}>
       <Sidebar
         collapsed={sidebarCollapsed}
@@ -379,4 +424,15 @@ export function App(): JSX.Element {
       )}
     </div>
   );
+
+  if (desktop) {
+    return (
+      <div class="ks-desktop-shell">
+        <Titlebar />
+        {consoleView}
+      </div>
+    );
+  }
+
+  return consoleView;
 }

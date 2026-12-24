@@ -13,6 +13,7 @@ tools/
 data/
 apps/worker/data/
 apps/worker/target/
+apps/desktop/src-tauri/target/
 target/
 *.db
 *.sqlite
@@ -36,6 +37,7 @@ build/
 
 # Node / Web / Expo Mobile
 node_modules/
+apps/desktop/node_modules/
 packages/viewer/dist/
 packages/viewer/dist-embed/
 packages/viewer/.verify/

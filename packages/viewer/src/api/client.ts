@@ -8,6 +8,7 @@
  * Worker API 客户端：自动发现地址、本机免 Token 引导配对、统一错误信封解析。
  */
 import type { MemoryPin } from "../bridge/protocol";
+import { getDesktopWorkerUrl, isTauriDesktop } from "../desktop/tauriBridge";
 import type {
   ApiErrorBody,
   AttachmentResponse,
@@ -81,7 +82,8 @@ export function candidateBaseUrls(preferred?: string | null): string[] {
   const fromEnv = import.meta.env.VITE_API_BASE_URL as string | undefined;
   if (fromEnv) out.push(fromEnv);
   const remembered = safeStorage()?.getItem(BASE_KEY);
-  if (!import.meta.env.DEV && /^https?:$/.test(window.location.protocol)) out.push(window.location.origin);
+  const isTauriOrigin = window.location.hostname === "tauri.localhost" || window.location.protocol === "tauri:";
+  if (!import.meta.env.DEV && !isTauriOrigin && /^https?:$/.test(window.location.protocol)) out.push(window.location.origin);
   if (remembered) out.push(remembered);
   out.push(DEFAULT_WORKER_URL);
   return [...new Set(out.map(trimSlash))];
@@ -114,7 +116,12 @@ export class ApiClient {
   /** Probes candidate URLs and locks onto the first healthy Worker. */
   async discover(): Promise<HealthInfo> {
     let lastErr: unknown = null;
-    for (const base of candidateBaseUrls(this.preferred)) {
+    const baseCandidates = candidateBaseUrls(this.preferred);
+    const desktopUrl = isTauriDesktop() ? await getDesktopWorkerUrl() : null;
+    const candidates = desktopUrl
+      ? [...new Set(this.preferred ? [trimSlash(this.preferred), trimSlash(desktopUrl), ...baseCandidates] : [trimSlash(desktopUrl), ...baseCandidates])]
+      : baseCandidates;
+    for (const base of candidates) {
       try {
         this.baseUrl = base;
         const health = await this.request<HealthInfo>("/api/health", { auth: false, timeoutMs: 2500 });

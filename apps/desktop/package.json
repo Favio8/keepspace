@@ -1,0 +1,12 @@
+{
+  "name": "@keepspace/desktop",
+  "private": true,
+  "scripts": {
+    "dev": "tauri dev",
+    "build:exe": "tauri build --no-bundle",
+    "build": "tauri build --bundles nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
