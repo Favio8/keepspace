@@ -280,12 +280,14 @@ async function runTask(id: string): Promise<boolean> {
     if (err.isNetwork || RETRIABLE_HTTP.has(err.status)) {
       await patchTask(id, {
         status: 'paused',
-        error: err.isNetwork ? '网络中断，恢复后自动续传' : `节点暂时不可用（HTTP ${err.status}），稍后自动续传`,
+        error: err.isNetwork ? '网络中断，恢复后自动续传' : '电脑暂时不可用，稍后自动续传',
       });
       void checkNode();
       return false;
     }
-    await patchTask(id, { status: 'failed', error: `${err.code}: ${err.message}` });
+    // Card-facing text stays human; the raw error code goes to the dev log only.
+    console.warn('[upload] failed', err.code, err.status, err.message);
+    await patchTask(id, { status: 'failed', error: err.message || '上传失败，请稍后重试' });
     return true;
   }
 }
@@ -347,7 +349,7 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
     totalChunks: res.total_chunks,
     receivedChunks: res.received_chunks,
     status: 'uploading',
-    error: res.warnings.includes('VIDEO_TOO_SHORT') ? '视频短于 10 秒，重建可能视角不足' : null,
+    error: res.warnings.includes('VIDEO_TOO_SHORT') ? '视频短于 10 秒，生成效果可能受影响' : null,
   });
 }
 

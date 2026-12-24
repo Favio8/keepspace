@@ -1,8 +1,8 @@
 /**
- * Live background job queue: deterministic staged progress (10% 抽帧 / 30% 位姿 / 55% 训练 /
- * 5% 导出), ETA, cancel (DELETE /api/jobs/{id}) and an expandable monospace log tail.
- * Training jobs show a live `STEP x/y · PSNR` chip parsed from the log tail; failed jobs show a
- * plain-language recovery hint for the known `error_code`s next to the raw error.
+ * Live background job queue: deterministic staged progress (10% 整理 / 30% 解析 / 55% 生成 /
+ * 5% 保存), ETA and cancel (DELETE /api/jobs/{id}). The card face stays plain-language (state,
+ * ETA, a recovery hint on failures); engine · preset, the live `STEP x/y · PSNR` chip parsed from
+ * the log tail, the raw error code / message and the log tail live in the 技术详情 drawer.
  * Active uploads are listed on top with their own chunk progress. With nothing running the
  * panel folds into a 38 px summary bar (click to expand) so the space list keeps the height.
  * 后台任务队列：分阶段确定性进度条，拒绝假加载圈。
@@ -10,34 +10,34 @@
 import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ACTIVE_JOB_STATES, type JobStatus } from "../../api/types";
-import { formatBytes, formatEta } from "../format";
+import { engineLabel, formatBytes, formatEta } from "../format";
 import type { UploadItem } from "../useUploads";
 import { Icon } from "./Icon";
 
 const STAGES = [
-  { key: "EXTRACTING", label: "抽帧", from: 0, to: 10 },
-  { key: "SFM", label: "位姿", from: 10, to: 40 },
-  { key: "TRAINING", label: "训练", from: 40, to: 95 },
-  { key: "EXPORTING", label: "导出", from: 95, to: 100 },
+  { key: "EXTRACTING", label: "整理", from: 0, to: 10 },
+  { key: "SFM", label: "解析", from: 10, to: 40 },
+  { key: "TRAINING", label: "生成", from: 40, to: 95 },
+  { key: "EXPORTING", label: "保存", from: 95, to: 100 },
 ] as const;
 
 const STATE_LABEL: Record<JobStatus["status"], string> = {
-  QUEUED: "排队中",
-  EXTRACTING: "抽帧清洗",
-  SFM: "相机位姿解算",
-  TRAINING: "3D 高斯训练",
-  EXPORTING: "模型压缩导出",
+  QUEUED: "排队等待中",
+  EXTRACTING: "整理画面",
+  SFM: "解析空间结构",
+  TRAINING: "生成 3D 场景",
+  EXPORTING: "打包保存",
   COMPLETED: "已完成",
-  FAILED: "失败",
+  FAILED: "生成失败",
   CANCELLED: "已取消",
 };
 
 /** Plain-language recovery hints for the job-state error codes in docs/CONTRACTS.md. */
 export const JOB_ERROR_HINTS: Record<string, string> = {
-  ERR_SFM_LOW_REGISTRATION: "相机位姿解算失败：相邻画面重叠不足。请放慢移动速度，绕主体完整环拍一圈，保持相邻画面约 60% 以上重叠后重新拍摄。",
+  ERR_SFM_LOW_REGISTRATION: "空间结构解析失败：相邻画面重叠不足。请放慢移动速度，绕主体完整环拍一圈，保持相邻画面约 60% 以上重叠后重新拍摄。",
   ERR_TOO_BLURRY: "清晰画面不足 20 帧：光线偏暗或运动模糊。请在光线充足处拍摄，手持更平稳（可开启防抖），然后重新上传。",
-  ERR_RECONSTRUCTION_FAILED: "训练引擎异常退出。可在「引擎与重算」中换用其他引擎或较低预设重试；展开日志可查看具体原因。",
-  ERR_ENGINE_BINARY_MISSING: "节点缺少 ffmpeg / COLMAP / Brush 等依赖程序。请在 Worker 节点安装后重启，或在「引擎与重算」中切换到可用引擎。",
+  ERR_RECONSTRUCTION_FAILED: "生成过程意外中断。可点击底部「重新生成」换一种生成方式或较低画质重试；展开「技术详情」可查看具体原因。",
+  ERR_ENGINE_BINARY_MISSING: "节点缺少 ffmpeg / COLMAP / Brush 等依赖程序。请在电脑端安装后重启，或点击底部「重新生成」换一种可用的生成方式。",
 };
 
 export interface TrainingTelemetry {
@@ -115,13 +115,14 @@ function StagedBar({ progress, status }: { progress: number; status: JobStatus["
 }
 
 function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: string): Promise<void>; onOpen(spaceId: string): void }): JSX.Element {
-  const [logs, setLogs] = useState(false);
+  const [details, setDetails] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const logRef = useRef<HTMLPreElement>(null);
   const active = ACTIVE_JOB_STATES.includes(job.status);
   const telemetry = TELEMETRY_STATES.includes(job.status) ? formatTelemetry(parseTrainingTelemetry(job.log_tail) ?? { step: null, total: null, psnr: null }) : null;
-  const hint = job.status === "FAILED" ? (job.error_code && JOB_ERROR_HINTS[job.error_code]) || "任务未能完成，展开下方日志查看具体原因。" : null;
+  const hint = job.status === "FAILED" ? (job.error_code && JOB_ERROR_HINTS[job.error_code]) || "任务未能完成，可展开「技术详情」查看具体原因。" : null;
+  const rawError = job.status === "FAILED" && (job.error_code || job.error_message);
 
   useEffect(() => {
     if (!confirm) return;
@@ -130,8 +131,8 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
   }, [confirm]);
 
   useEffect(() => {
-    if (logs && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [logs, job.log_tail.length]);
+    if (details && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [details, job.log_tail.length]);
 
   return (
     <article class={`ks-job ks-job--${job.status.toLowerCase()}`}>
@@ -140,25 +141,16 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
         <span class="ks-job__pct num">{Math.round(job.status === "COMPLETED" ? 100 : job.progress)}%</span>
       </header>
       <StagedBar progress={job.progress} status={job.status} />
-      {telemetry && (
-        <div class="ks-job__telemetry">
-          <span class={`ks-job__chip${job.status === "TRAINING" ? " is-live" : ""}`} title="训练步数 · 峰值信噪比 (越高越清晰)">{telemetry}</span>
-        </div>
-      )}
       <div class="ks-job__meta">
-        <span class={`ks-job__state ks-job__state--${job.status.toLowerCase()}`}>{job.stage_label || STATE_LABEL[job.status]}</span>
+        <span class={`ks-job__state ks-job__state--${job.status.toLowerCase()}`} title={job.stage_label || undefined}>{STATE_LABEL[job.status] ?? job.stage_label}</span>
         {active && job.eta_sec !== null && <span class="num">剩余 {formatEta(job.eta_sec)}</span>}
-        <span class="ks-job__engine mono">{job.engine}·{job.preset}</span>
       </div>
       {hint && (
         <p class="ks-job__hint"><Icon name="alert" size={13} /><span>{hint}</span></p>
       )}
-      {job.status === "FAILED" && (job.error_code || job.error_message) && (
-        <p class="ks-job__error"><b class="mono">{job.error_code}</b> {job.error_message}</p>
-      )}
       <div class="ks-job__actions">
-        <button type="button" class="ks-link" onClick={() => setLogs(!logs)} aria-expanded={logs}>
-          <Icon name={logs ? "chevronUp" : "chevronDown"} size={13} />日志
+        <button type="button" class="ks-link ks-job__details-toggle" onClick={() => setDetails(!details)} aria-expanded={details}>
+          <Icon name={details ? "chevronUp" : "chevronDown"} size={13} />技术详情
         </button>
         {job.status === "COMPLETED" && (
           <button type="button" class="ks-link ks-link--accent" onClick={() => onOpen(job.space_id)}>打开空间</button>
@@ -180,8 +172,23 @@ function JobCard({ job, onCancel, onOpen }: { job: JobStatus; onCancel(id: strin
           </button>
         )}
       </div>
-      {logs && (
-        <pre class="ks-job__log mono" ref={logRef}>{job.log_tail.length ? job.log_tail.join("\n") : "（暂无日志）"}</pre>
+      {details && (
+        <div class="ks-job__details">
+          <div class="ks-job__facts">
+            <span title={engineLabel(job.engine)}>{engineLabel(job.engine, "short")}</span>
+            <span class="ks-job__engine mono">{job.engine}·{job.preset}</span>
+            {job.stage_label && <span>{job.stage_label}</span>}
+          </div>
+          {telemetry && (
+            <div class="ks-job__telemetry">
+              <span class={`ks-job__chip${job.status === "TRAINING" ? " is-live" : ""}`} title="训练步数 · 峰值信噪比 (越高越清晰)">{telemetry}</span>
+            </div>
+          )}
+          {rawError && (
+            <p class="ks-job__error"><b class="mono">{job.error_code}</b> {job.error_message}</p>
+          )}
+          <pre class="ks-job__log mono" ref={logRef}>{job.log_tail.length ? job.log_tail.join("\n") : "（暂无日志）"}</pre>
+        </div>
       )}
     </article>
   );
@@ -191,10 +198,10 @@ function UploadCard({ item, onCancel, onDismiss }: { item: UploadItem; onCancel(
   const p = item.progress;
   const pct = p.totalBytes > 0 ? (p.sentBytes / p.totalBytes) * 100 : 0;
   const label: Record<typeof p.phase, string> = {
-    preparing: "准备分片…",
+    preparing: "准备上传…",
     uploading: p.resumed ? "断点续传中" : "上传中",
     paused: "已暂停（等待网络）",
-    finalizing: "校验合并中",
+    finalizing: "正在校验",
     done: "上传完成",
     error: "上传失败",
     cancelled: "已取消",
@@ -209,7 +216,6 @@ function UploadCard({ item, onCancel, onDismiss }: { item: UploadItem; onCancel(
       <div class="ks-job__meta">
         <span class={`ks-job__state ks-job__state--${p.phase}`}>{label[p.phase]}</span>
         <span class="num">{formatBytes(p.sentBytes)} / {formatBytes(p.totalBytes)}</span>
-        <span class="num">{p.chunk}/{p.totalChunks}</span>
       </div>
       {p.phase === "error" && <p class="ks-job__error">{p.message}</p>}
       <div class="ks-job__actions">

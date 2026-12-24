@@ -141,8 +141,41 @@
 
 .ks-hud-mini:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); color: #fff; }
 .ks-hud-mini:disabled { opacity: 0.4; cursor: not-allowed; }
+.ks-hud-mini--info.is-active { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
 .ks-hud-mini--danger:hover:not(:disabled),
 .ks-hud-mini--danger.is-confirm { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+
+.ks-hud-tech {
+  display: grid;
+  gap: 5px;
+  margin: 10px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 11.5px;
+  animation: ks-fade 160ms ease;
+}
+
+.ks-hud-tech > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.ks-hud-tech dt {
+  flex: none;
+  color: var(--glass-text-muted);
+}
+
+.ks-hud-tech dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  color: rgba(245, 245, 244, 0.92);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
 
 .ks-hud-edit {
   display: flex;
@@ -347,26 +380,21 @@
 .ks-toolbar::-webkit-scrollbar { display: none; }
 
 .ks-tool {
-  display: grid;
-  grid-template-columns: auto auto;
-  grid-template-rows: auto auto;
+  display: inline-flex;
   align-items: center;
-  column-gap: 8px;
-  padding: 6px 16px 6px 12px;
+  gap: 7px;
+  padding: 8px 15px;
   border: 0;
   flex: none;
   border-radius: 999px;
   background: transparent;
-  color: rgba(245, 245, 244, 0.8);
+  color: rgba(245, 245, 244, 0.84);
   text-align: left;
   cursor: pointer;
   transition: background 160ms ease, color 160ms ease;
 }
 
-.ks-tool .ks-icon { grid-row: span 2; }
-.ks-tool__label { font-size: 13px; font-weight: 500; line-height: 1.2; }
-.ks-tool__label { white-space: nowrap; }
-.ks-tool__sub { color: rgba(245, 245, 244, 0.62); font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; }
+.ks-tool__label { font-size: 13px; font-weight: 500; line-height: 1.2; white-space: nowrap; }
 
 .ks-tool:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); color: #fff; }
 
@@ -375,8 +403,6 @@
   color: #fff;
   box-shadow: 0 4px 18px var(--accent-glow);
 }
-
-.ks-tool.is-active .ks-tool__sub { color: rgba(255, 255, 255, 0.8); }
 
 /* Above the bottom tool capsule (bottom 32px + ~56px tall), clear of the top-left HUD. */
 .ks-hint {

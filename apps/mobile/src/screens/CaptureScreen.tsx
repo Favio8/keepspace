@@ -64,7 +64,7 @@ const SIDE_DOCK_W = 132;
 
 const RULES: Array<{ icon: keyof typeof Ionicons.glyphMap; title: string; body: string }> = [
   { icon: 'sync-outline', title: '缓慢环绕 · 退后一步留足画面', body: '绕物体或房间慢慢走一圈，相邻画面保持大量重叠' },
-  { icon: 'ban-outline', title: '避开镜面与白墙', body: '镜子、玻璃、纯色墙面缺少纹理，容易重建失败' },
+  { icon: 'ban-outline', title: '避开镜面与白墙', body: '镜子、玻璃、纯色墙面缺少纹理，容易生成失败' },
   { icon: 'sunny-outline', title: '光线稳定充足', body: '避免逆光与闪烁灯光，拍摄中不要开关灯' },
 ];
 
@@ -205,7 +205,7 @@ function PermissionGate({
       </View>
       <Text style={styles.permTitle}>需要相机权限</Text>
       <Text style={styles.permBody}>
-        KeepSpace 用相机录制环绕视频重建 3D 空间；麦克风可选，用于保存现场环境音（拒绝则静音录制）。录像只会上传到你自己的节点。
+        KeepSpace 用相机录制环绕视频生成 3D 空间；麦克风可选，用于保存现场环境音（拒绝则静音录制）。录像只会上传到你自己的电脑。
       </Text>
       <View style={styles.permList}>
         <View style={styles.permItem}>

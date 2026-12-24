@@ -26,22 +26,22 @@ const FAILURES: Record<string, FailureDiagnosis> = {
     action: 'recapture',
   },
   ERR_ENGINE_BINARY_MISSING: {
-    headline: '电脑节点缺少重建引擎',
-    tip: '请在电脑上安装或修复所选引擎，或在拍摄后换用另一个引擎',
+    headline: '电脑缺少生成组件',
+    tip: '请在电脑上修复 KeepSpace 的生成组件，或拍摄后换用另一种生成方式',
     action: 'node',
   },
   ERR_INSUFFICIENT_STORAGE: {
     headline: '电脑磁盘空间不足',
-    tip: '清理节点所在磁盘（建议预留 5 GB 以上）后再试',
+    tip: '清理电脑磁盘（建议预留 5 GB 以上）后再试',
     action: 'node',
   },
   ERR_INSUFFICIENT_DISK: {
     headline: '电脑磁盘空间不足',
-    tip: '清理节点所在磁盘（建议预留 5 GB 以上）后再试',
+    tip: '清理电脑磁盘（建议预留 5 GB 以上）后再试',
     action: 'node',
   },
   ERR_RECONSTRUCTION_FAILED: {
-    headline: '这次重建没能完成',
+    headline: '这次生成没能完成',
     tip: '换个光线均匀、细节丰富的角度，绕主体慢慢拍 30–60 秒后重拍',
     action: 'recapture',
   },
@@ -51,15 +51,15 @@ const FAILURES: Record<string, FailureDiagnosis> = {
     action: 'recapture',
   },
   ERR_NO_RAW_VIDEO: {
-    headline: '节点上找不到原始视频',
+    headline: '电脑上找不到原始视频',
     tip: '原始录像可能已被清理，请重新拍摄这个空间',
     action: 'recapture',
   },
 };
 
 const FALLBACK: FailureDiagnosis = {
-  headline: '重建未完成',
-  tip: '可以重新拍摄，或在电脑节点上查看日志了解原因',
+  headline: '生成未完成',
+  tip: '可以重新拍摄，或展开「查看详情」了解原因',
   action: 'recapture',
 };
 

@@ -1,6 +1,6 @@
 /**
- * Left sidebar (280 px, collapsible): wordmark + [MOCK MODE] pill + pairing QR button,
- * node telemetry, space list, drag-and-drop upload, live job queue.
+ * Left sidebar (280 px, collapsible): wordmark + [演示模式] pill + pairing QR button,
+ * computer status (collapsible 技术详情), space list, drag-and-drop upload, live job queue.
  * 左侧栏：品牌 / 配对 / 遥测 → 空间列表 / 上传 → 后台任务。
  */
 import type { JSX } from "preact";
@@ -64,7 +64,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
             <path d="M 433.15 615.80 A 8.00 8.00 0 0 1 433.22 601.86 L 563.65 529.22 A 8.00 8.00 0 0 1 571.54 529.28 L 774.00 646.17 A 8.00 8.00 0 0 1 778.00 653.10 L 778.00 798.24 A 8.00 8.00 0 0 1 766.04 805.20 Z" fill="#E07A12" />
           </svg>
         </button>
-        <span class={`ks-dot ks-dot--${online ? "online" : "offline"}`} title={online ? "节点在线" : "节点离线"} />
+        <span class={`ks-dot ks-dot--${online ? "online" : "offline"}`} title={online ? "电脑已就绪" : "电脑离线"} />
         <button type="button" class="ks-rail-btn" onClick={p.onOpenPairing} disabled={!p.pairing} aria-label="配对二维码" title="配对二维码">
           <Icon name="qr" />
         </button>
@@ -121,8 +121,8 @@ export function Sidebar(p: SidebarProps): JSX.Element {
         </div>
         <p class="ks-brand__tagline">
           <span>本地优先的 3D 空间相册</span>
-          {p.mockMode && <span class="ks-pill ks-pill--mock" title="Worker 正在使用 MockEngine，场景不是真实重建">MOCK MODE</span>}
-          {p.demo && !online && <span class="ks-pill ks-pill--demo">DEMO</span>}
+          {p.mockMode && <span class="ks-pill ks-pill--mock" title="电脑端正在使用演示引擎 (MockEngine)，生成的场景只是示例，并非真实重建">演示模式</span>}
+          {p.demo && !online && <span class="ks-pill ks-pill--demo" title="电脑未连接，正在浏览内置示例空间">演示</span>}
         </p>
         <Telemetry conn={p.conn} info={p.pairing} demo={p.demo} />
       </header>

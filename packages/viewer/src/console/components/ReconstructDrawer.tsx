@@ -1,19 +1,19 @@
 /**
- * Collapsible Engine Parameters & Reconstruct drawer (POST /api/spaces/{id}/reconstruct).
- * Disabled with "原始素材已清理，无法重算" when the raw video is gone.
- * 引擎参数与重算抽屉。
+ * Collapsible 重新生成空间 drawer: engine + quality parameters (POST /api/spaces/{id}/reconstruct).
+ * Disabled with a plain-language reason when the raw video is gone or the computer is offline.
+ * 重新生成空间抽屉（高级选项）。
  */
 import type { JSX } from "preact";
 import { useState } from "preact/hooks";
 import type { EngineName, PresetName, ReconstructRequest, SpaceDetail } from "../../api/types";
-import { engineLabel, formatCount, formatPsnr } from "../format";
+import { engineLabel, formatCount, formatPsnr, visibleEngines } from "../format";
 import { Icon } from "./Icon";
 
 // Mirrors the Worker's preset table (apps/worker/app/config.py `resolve_preset_params`).
 const PRESETS: Record<Exclude<PresetName, "custom">, { label: string; frames: number; splats: number; iters: number }> = {
   fast: { label: "快速", frames: 45, splats: 250_000, iters: 3500 },
-  balanced: { label: "均衡", frames: 80, splats: 500_000, iters: 7000 },
-  high: { label: "高清", frames: 130, splats: 800_000, iters: 12_000 },
+  balanced: { label: "标准", frames: 80, splats: 500_000, iters: 7000 },
+  high: { label: "超清", frames: 130, splats: 800_000, iters: 12_000 },
 };
 
 interface Props {
@@ -34,7 +34,8 @@ const clampIters = (raw: string, fallback: number): number => {
 
 export function ReconstructDrawer({ space, engines, defaultEngine, disabledReason, onSubmit, onClose }: Props): JSX.Element {
   const startPreset = space.reconstruction.preset === "custom" ? "balanced" : space.reconstruction.preset;
-  const engineList = engines.length ? engines : [space.reconstruction.engine];
+  // The demo `mock` engine is hidden once the node offers a real one.
+  const engineList = visibleEngines(engines.length ? engines : [space.reconstruction.engine]);
   // Re-run with the engine that produced the current model when the node still offers it.
   const startEngine = engineList.includes(space.reconstruction.engine)
     ? space.reconstruction.engine
@@ -58,19 +59,21 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
   const disabled = disabledReason !== null;
 
   return (
-    <div class="ks-glass-panel ks-drawer" role="dialog" aria-label="引擎参数与重算">
+    <div class="ks-glass-panel ks-drawer" role="dialog" aria-label="重新生成空间">
       <header class="ks-glass-panel__head">
-        <span>引擎参数与重算</span>
-        <span class="ks-drawer__current mono" title={engineLabel(space.reconstruction.engine)}>
-          当前 {space.reconstruction.engine} · {formatCount(space.reconstruction.splat_count)} splats
-          {formatPsnr(space.reconstruction.psnr) && ` · ${formatPsnr(space.reconstruction.psnr)}`}
+        <span>重新生成空间</span>
+        <span
+          class="ks-drawer__current"
+          title={[engineLabel(space.reconstruction.engine), `${formatCount(space.reconstruction.splat_count)} splats`, formatPsnr(space.reconstruction.psnr)].filter(Boolean).join(" · ")}
+        >
+          当前由「{engineLabel(space.reconstruction.engine, "short")}」生成
         </span>
         <button type="button" class="ks-iconbtn ks-iconbtn--glass ks-iconbtn--sm" aria-label="收起" onClick={onClose}><Icon name="chevronDown" size={16} /></button>
       </header>
       <div class="ks-drawer__grid">
         <div class="ks-dfield">
-          <span>引擎</span>
-          <div class="ks-segmented ks-segmented--dark" role="radiogroup" aria-label="重建引擎">
+          <span>生成方式</span>
+          <div class="ks-segmented ks-segmented--dark" role="radiogroup" aria-label="生成方式">
             {engineList.map((en) => (
               <button
                 type="button"
@@ -97,15 +100,15 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
           </div>
         </div>
         <label class="ks-dfield">
-          <span>抽帧数 <b class="num">{frames}</b></span>
+          <span>画面帧数 <b class="num">{frames}</b></span>
           <input type="range" min={30} max={200} step={5} value={frames} onInput={(e) => setFrames(Number((e.target as HTMLInputElement).value))} />
         </label>
         <label class="ks-dfield">
-          <span>最大高斯数 <b class="num">{formatCount(splats)}</b></span>
+          <span>细节上限 <b class="num">{formatCount(splats)}</b></span>
           <input type="range" min={100_000} max={1_500_000} step={50_000} value={splats} onInput={(e) => setSplats(Number((e.target as HTMLInputElement).value))} />
         </label>
         <label class="ks-dfield">
-          <span>迭代步数</span>
+          <span>训练轮数</span>
           <input
             class="ks-dinput num"
             type="number"
@@ -132,9 +135,9 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
               }
             }}
           >
-            <Icon name="refresh" size={16} />{busy ? "提交中…" : "重新训练"}
+            <Icon name="refresh" size={16} />{busy ? "提交中…" : "开始重新生成"}
           </button>
-          <small>{disabledReason ?? "旧模型在新版本完成前仍可浏览"}</small>
+          <small>{disabledReason ?? "新版本完成前，当前空间仍可正常浏览"}</small>
         </div>
       </div>
     </div>

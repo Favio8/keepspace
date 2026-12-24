@@ -1,8 +1,9 @@
 /**
  * Screen 4 · 节点与设置 (Node & Settings).
- * QR / manual pairing (3 s test via GET /api/pairing/info), live telemetry, preferences and the
- * offline cache manager (per-space size, clear heavy assets, clear all, delete a space locally or
- * on the node via DELETE /api/spaces/{id}, re-download, push offline edits).
+ * QR / manual pairing (3 s test via GET /api/pairing/info), a consumer "电脑空间" summary (free disk
+ * + ready mode), preferences, the offline cache manager (per-space size, clear heavy assets, clear
+ * all, delete a space locally or on the node via DELETE /api/spaces/{id}, re-download, push offline
+ * edits) and a collapsed "技术详情" drawer (URL, CPU / RAM / disk, engines, GPU, version, Vault).
  *
  * The connection card shows the pairing test spinner and any error right above the fold, so the
  * result of a QR scan is visible without scrolling. Manual connection is tucked behind a toggle
@@ -146,6 +147,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const [testing, setTesting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
+  const [techOpen, setTechOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [cache, setCache] = useState<CachedSpaceInfo[]>([]);
   const [pending, setPending] = useState({ rows: 0, spaces: 0 });
@@ -218,18 +220,20 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       setManualOpen(false);
       showToast(`已连接 ${info.node_name}`, {
         tone: 'success',
-        detail: `${info.engine}${info.mock_mode ? ' [MOCK]' : ''} · ${info.gpu_info}`,
+        detail: '可以开始同步与生成 3D 空间了',
         durationMs: 3600,
       });
       void syncAll();
     } catch (e) {
       const err = toApiError(e);
       if (err.isNetwork) {
-        setFormError('3 秒内未连上节点：请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接。离线空间仍可正常浏览。');
+        setFormError('3 秒内未连上电脑：请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接。离线空间仍可正常浏览。');
       } else if (err.code === 'ERR_UNAUTHORIZED') {
-        setFormError('Token 无效或已过期，请在节点上重新生成配对码');
+        setFormError('配对码无效或已过期，请在电脑上重新生成配对码');
       } else {
-        setFormError(`${err.code}: ${err.message}`);
+        // Raw error codes stay in the dev log; the card shows plain language.
+        console.warn('[pair] connect failed', err.code, err.message);
+        setFormError(err.message || '连接失败，请检查地址与配对码');
       }
     } finally {
       setTesting(false);
@@ -437,6 +441,16 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         : colors.stoneLight;
   const diskUsed = pairing ? Math.max(0, pairing.disk_total_bytes - pairing.disk_free_bytes) : 0;
   const diskPct = pairing && pairing.disk_total_bytes > 0 ? (diskUsed / pairing.disk_total_bytes) * 100 : 0;
+  const nodeName = node.creds?.nodeName ?? pairing?.node_name ?? null;
+  const engineReady = !pairing
+    ? null
+    : mock || pairing.engine === 'mock'
+      ? '演示模式'
+      : pairing.engine === 'gsplat'
+        ? '云端加速就绪'
+        : pairing.engine === 'brush'
+          ? '电脑本地就绪'
+          : '生成服务就绪';
 
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -447,7 +461,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         showsVerticalScrollIndicator={false}
       >
         <Text style={styles.heading}>节点与设置</Text>
-        <Text style={styles.sub}>你的电脑就是私有重建节点 · 数据只在你的设备之间流动</Text>
+        <Text style={styles.sub}>你的电脑负责生成 3D 空间 · 数据只在你的设备之间流动</Text>
 
         {/* Connection */}
         <View style={[styles.card, styles.hero]}>
@@ -459,7 +473,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             )}
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={styles.heroName} numberOfLines={1}>
-                {node.creds?.nodeName ?? pairing?.node_name ?? '尚未配对节点'}
+                {nodeName ? `电脑节点 · ${nodeName}` : paired ? '电脑节点' : '尚未配对电脑'}
               </Text>
               <Text style={[styles.heroStatus, { color: statusColor }]} numberOfLines={1}>
                 {statusLabel}
@@ -470,16 +484,12 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             </View>
             {mock && online ? (
               <View style={styles.mockPill}>
-                <Text style={styles.mockText}>MOCK MODE</Text>
+                <Text style={styles.mockText}>演示模式</Text>
               </View>
             ) : null}
           </View>
-          {node.creds ? (
-            <Text style={styles.heroUrl} numberOfLines={1}>
-              {node.creds.baseUrl}
-            </Text>
-          ) : (
-            <Text style={styles.heroHint}>在电脑上运行 KeepSpace 节点，然后扫描终端或桌面控制台显示的配对二维码。</Text>
+          {node.creds ? null : (
+            <Text style={styles.heroHint}>在电脑上运行 KeepSpace，然后扫描电脑上显示的配对二维码。</Text>
           )}
           {formError ? (
             <View style={styles.heroError} accessibilityLiveRegion="polite">
@@ -488,7 +498,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             </View>
           ) : node.connection === 'offline' && node.lastError ? (
             <Text style={styles.heroErr} numberOfLines={2}>
-              {node.lastError} · 离线空间仍可正常浏览
+              暂时连不上电脑 · 离线空间仍可正常浏览
             </Text>
           ) : null}
           <View style={styles.heroActions}>
@@ -595,35 +605,30 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
           ) : null}
         </View>
 
-        {/* Telemetry */}
+        {/* Consumer summary: free disk space + active mode. Engineering telemetry lives in 技术详情. */}
         <Section
-          title="节点状态"
+          title="电脑空间"
           right={
             mock ? (
               <View style={styles.mockPill}>
-                <Text style={styles.mockText}>[MOCK MODE]</Text>
+                <Text style={styles.mockText}>演示模式</Text>
               </View>
             ) : null
           }
         >
           {pairing ? (
             <>
-              <Meter label="CPU" value={pairing.cpu_percent} detail={`${pairing.cpu_percent.toFixed(1)}%`} />
-              <Meter label="内存" value={pairing.memory_percent} detail={`${pairing.memory_percent.toFixed(1)}%`} />
-              <Meter
-                label="磁盘"
-                value={diskPct}
-                detail={`${formatBytes(pairing.disk_free_bytes)} 可用 / ${formatBytes(pairing.disk_total_bytes)}`}
-              />
-              <View style={styles.divider} />
-              <KV k="重建引擎" v={`${pairing.engine}${pairing.available_engines.length ? `  (${pairing.available_engines.join(' / ')})` : ''}`} />
-              <KV k="GPU" v={pairing.gpu_info || '—'} />
-              <KV k="版本" v={pairing.version} />
-              <KV k="Vault" v={pairing.vault_path} path />
-              {!online ? <Text style={styles.stale}>节点离线 · 以上为最近一次读数</Text> : null}
+              <Meter label="电脑剩余空间" value={diskPct} detail={formatBytes(pairing.disk_free_bytes)} />
+              {engineReady ? (
+                <View style={styles.readyRow}>
+                  <Ionicons name="checkmark-circle-outline" size={15} color={online ? colors.online : colors.stoneLight} />
+                  <Text style={styles.readyText}>{engineReady}</Text>
+                </View>
+              ) : null}
+              {!online ? <Text style={styles.stale}>电脑离线 · 以上为最近一次读数</Text> : null}
             </>
           ) : (
-            <Text style={styles.empty}>{node.creds ? '等待节点响应…' : '配对后显示 CPU / 内存 / 磁盘 / 引擎'}</Text>
+            <Text style={styles.empty}>{node.creds ? '等待电脑响应…' : '配对后显示电脑剩余空间'}</Text>
           )}
         </Section>
 
@@ -688,7 +693,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                       {c.title}
                     </Text>
                     <Text style={styles.cacheSize} numberOfLines={1}>
-                      {formatBytes(c.sizeBytes)} · {c.hasSplat ? '可离线浏览' : '仅元数据'}
+                      {formatBytes(c.sizeBytes)} · {c.hasSplat ? '可离线浏览' : '未下载 3D 模型'}
                     </Text>
                   </View>
                   {busyId === c.id ? (
@@ -728,10 +733,53 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                   一键清除全部缓存{clearable > 0 ? `（${clearable} 个模型）` : ''}
                 </Text>
               </Pressable>
-              <Text style={styles.cacheNote}>清除只删除 3D 模型与环境音，封面、记忆锚点和照片会保留。</Text>
+              <Text style={styles.cacheNote}>清除只会删掉手机上的 3D 模型和环境音，封面、记忆锚点和照片都会保留，随时可以重新下载。</Text>
             </>
           )}
         </Section>
+
+        {/* Technical details: everything an engineer needs, one tap away, collapsed by default. */}
+        {paired ? (
+          <View style={styles.section}>
+            <Pressable
+              onPress={() => setTechOpen((v) => !v)}
+              style={styles.disclosure}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: techOpen }}
+            >
+              <Text style={styles.sectionTitle}>技术详情</Text>
+              <Ionicons name={techOpen ? 'chevron-up' : 'chevron-down'} size={16} color={colors.stone} />
+            </Pressable>
+            {techOpen ? (
+              <View style={styles.card}>
+                {node.creds ? <KV k="节点地址" v={node.creds.baseUrl} /> : null}
+                {pairing ? (
+                  <>
+                    <Meter label="CPU" value={pairing.cpu_percent} detail={`${pairing.cpu_percent.toFixed(1)}%`} />
+                    <Meter label="内存" value={pairing.memory_percent} detail={`${pairing.memory_percent.toFixed(1)}%`} />
+                    <Meter
+                      label="磁盘"
+                      value={diskPct}
+                      detail={`${formatBytes(pairing.disk_free_bytes)} 可用 / ${formatBytes(pairing.disk_total_bytes)}`}
+                    />
+                    <View style={styles.divider} />
+                    <KV k="主机名" v={pairing.node_name || '—'} />
+                    <KV
+                      k="重建引擎"
+                      v={`${pairing.engine}${pairing.mock_mode ? ' [MOCK]' : ''}${pairing.available_engines.length ? `  (${pairing.available_engines.join(' / ')})` : ''}`}
+                    />
+                    <KV k="GPU" v={pairing.gpu_info || '—'} />
+                    <KV k="版本" v={pairing.version} />
+                    <KV k="Vault" v={pairing.vault_path} path />
+                  </>
+                ) : (
+                  <Text style={styles.empty}>等待电脑响应…</Text>
+                )}
+                {node.lastError ? <KV k="最近错误" v={node.lastError} /> : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
       </ScrollView>
 
       <QrScannerModal visible={scanning} onClose={() => setScanning(false)} onResult={onScanned} />
@@ -769,7 +817,6 @@ const styles = StyleSheet.create({
   heroName: { ...type.title },
   heroStatus: { fontSize: 13, fontWeight: '600', marginTop: 2 },
   heroTime: { ...mono, fontSize: 11, fontWeight: '400', color: colors.stoneLight },
-  heroUrl: { ...mono, fontSize: 12, color: colors.stone },
   heroHint: { ...type.caption, fontSize: 13, lineHeight: 19 },
   heroErr: { fontSize: 12, color: colors.stone },
   heroError: {
@@ -793,7 +840,9 @@ const styles = StyleSheet.create({
   },
   scanText: { color: colors.white, fontSize: 15, fontWeight: '700' },
   mockPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.sm, backgroundColor: colors.amberSoft },
-  mockText: { ...mono, fontSize: 10, fontWeight: '700', color: colors.amber, letterSpacing: 0.5 },
+  mockText: { fontSize: 11, fontWeight: '700', color: colors.amber },
+  readyRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  readyText: { fontSize: 13, fontWeight: '600', color: colors.ink },
   label: { ...type.label, marginBottom: -spacing.xs },
   input: {
     height: 46,

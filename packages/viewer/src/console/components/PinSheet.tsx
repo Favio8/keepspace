@@ -1,26 +1,16 @@
 /**
- * Memory Pin side sheet: Pin Creator / Editor (coords, title, note, photo attachments) and the
+ * Memory Pin side sheet: Pin Creator / Editor (title, note, photo attachments) and the
  * Gallery Pin Card (photo carousel, diary note, edit & delete) and a full-screen photo Lightbox.
  * 记忆锚点抽屉：创建/编辑表单 + 画廊卡片（照片轮播、日记、编辑删除）。
  */
 import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { MemoryPin, Vec3 } from "../../bridge/protocol";
-import { formatCoord, formatDateTime, isoWithOffset, randomId } from "../format";
+import { formatDateTime, isoWithOffset, randomId } from "../format";
 import { Icon } from "./Icon";
 
 const MAX_PHOTOS = 5;
 const PHOTO_EXT = /\.(jpe?g|png|webp)$/i;
-
-function Coords({ p }: { p: Vec3 }): JSX.Element {
-  return (
-    <div class="ks-coords num" aria-label="三维坐标">
-      {(["x", "y", "z"] as const).map((axis, i) => (
-        <span key={axis}><i>{axis}</i>{formatCoord(p[i]!)}</span>
-      ))}
-    </div>
-  );
-}
 
 interface EditorProps {
   initial: MemoryPin | null;
@@ -122,10 +112,7 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
   return (
     <div class="ks-sheet" role="dialog" aria-label={initial ? "编辑记忆" : "钉下一段记忆"}>
       <header class="ks-sheet__head">
-        <div>
-          <span class="ks-eyebrow">{initial ? "编辑记忆锚点" : "新的记忆锚点"}</span>
-          <Coords p={initial?.position ?? position} />
-        </div>
+        <span class="ks-eyebrow">{initial ? "编辑记忆锚点" : "新的记忆锚点"}</span>
         <button type="button" class="ks-iconbtn" aria-label="关闭" onClick={onClose}><Icon name="close" /></button>
       </header>
       <form class="ks-form ks-sheet__body" onSubmit={(e) => { e.preventDefault(); void save(); }}>
@@ -241,7 +228,6 @@ export function PinCard({ pin, photoUrl, onEdit, onDelete, onClose, onFocus, onO
         <h3 class="ks-pincard__title">{pin.title}</h3>
         <span class="ks-pincard__date num">{formatDateTime(pin.created_at)}</span>
         {pin.note ? <p class="ks-pincard__note">{pin.note}</p> : <p class="ks-pincard__note is-empty">还没有写下日记</p>}
-        <Coords p={pin.position} />
       </div>
       <footer class="ks-sheet__foot">
         <button type="button" class="ks-btn ks-btn--ghost" onClick={onFocus}><Icon name="orbit" size={16} />聚焦</button>

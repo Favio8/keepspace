@@ -1,7 +1,7 @@
 /**
  * Deterministic progress visuals (PRD §2.3): no indeterminate spinners.
  *  - <ProgressBar>       : single animated fill (uploads, hashing)
- *  - <StagedProgressBar> : 4 weighted segments 抽帧 10% / 位姿 30% / 训练 55% / 压缩 5%
+ *  - <StagedProgressBar> : 4 weighted segments 整理 10% / 解析 30% / 生成 55% / 保存 5%
  *
  * The fill is a full-width bar slid in with `transform: translateX` on the native driver, so
  * progress ticks never trigger a JS layout pass (the track width is measured once via onLayout).
@@ -119,7 +119,7 @@ export function StagedProgressBar({
             const active = i === activeIndex;
             const passed = done || (activeIndex >= 0 && i < activeIndex);
             return (
-              // Equal cells: the 5% / 10% stages were too narrow for "抽帧" / "压缩" on 360 dp phones.
+              // Equal cells: the 5% / 10% stages were too narrow for short labels on 360 dp phones.
               <View key={stage.state} style={styles.labelCell}>
                 <Text numberOfLines={1} style={[styles.label, active && styles.labelActive, passed && styles.labelPassed]}>
                   {stage.label}

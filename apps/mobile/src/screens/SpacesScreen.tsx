@@ -201,17 +201,18 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     setRefreshing(true);
     try {
       if (!nodeStore.get().creds) {
-        showToast('尚未配对节点', { detail: '正在展示手机本地缓存的空间' });
+        showToast('尚未配对电脑', { detail: '正在展示手机本地缓存的空间' });
         return;
       }
       await checkNode();
       if (!isOnline()) {
-        showToast('节点离线 · 已展示本地缓存', { detail: '修改会在连上节点后自动同步' });
+        showToast('电脑离线 · 已展示本地缓存', { detail: '修改会在连上电脑后自动同步' });
         return;
       }
       await Promise.all([syncAll(), pollJobs()]);
       const err = syncStore.get().lastError;
-      if (err) showToast('部分空间未能同步', { tone: 'warn', detail: err.split('\n')[0] });
+      if (err) console.warn('[sync] partial failure', err);
+      if (err) showToast('部分空间未能同步', { tone: 'warn', detail: '稍后会自动重试' });
       else showToast('已同步', { tone: 'success', detail: `${syncStore.get().remote.length} 个空间 · 离线缓存已更新` });
     } finally {
       setRefreshing(false);
@@ -232,7 +233,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     }
     const c = getClient();
     if (!c || !isOnline()) {
-      showToast('该空间尚未缓存到手机', { detail: '连接节点后点击即可下载并离线保存' });
+      showToast('该空间尚未缓存到手机', { detail: '连接电脑后点击即可下载并离线保存' });
       return;
     }
     const cancel = createCancelHandle();
@@ -256,7 +257,10 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
       })
       .catch((e: unknown) => {
         if (isDownloadCancelled(e)) showToast('已取消下载', { detail: item.title });
-        else showToast('下载空间失败', { tone: 'warn', detail: toApiError(e).message });
+        else {
+          console.warn('[gallery] download failed', toApiError(e).code, toApiError(e).message);
+          showToast('下载空间失败', { tone: 'warn', detail: '请检查与电脑的连接后重试' });
+        }
       })
       .finally(() => {
         openingRef.current = null;
@@ -337,7 +341,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
         <Ionicons name="cube-outline" size={30} color={colors.amber} />
       </View>
       <Text style={styles.emptyTitle}>还没有空间记忆</Text>
-      <Text style={styles.emptyBody}>环绕拍摄 30–60 秒，节点会把它重建为可漫游的 3D 空间。</Text>
+      <Text style={styles.emptyBody}>环绕拍摄 30–60 秒，电脑会把它生成可漫游的 3D 空间。</Text>
       <Pressable onPress={onCapture} style={({ pressed }) => [styles.emptyCta, pressed && styles.pressed]} accessibilityRole="button">
         <Ionicons name="videocam" size={16} color={colors.white} />
         <Text style={styles.emptyCtaText}>拍摄第一个空间</Text>

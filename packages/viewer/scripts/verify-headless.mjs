@@ -983,11 +983,12 @@ async function veilLevel(page, back, name) {
 
     await p.drag(720, 450, 750, 455);
     const stopped = await inspect();
-    // OrbitControls damping is per frame: at SwiftShader frame rates the drag inertia takes a few
-    // seconds to fade. Wait (≤ 8 s) for two samples 400 ms apart that agree; sway would never rest.
+    // OrbitControls damping is per frame: at SwiftShader frame rates (~5-6 fps) the drag inertia
+    // takes ~10-12 s to decay below 1e-3. Wait (<= 16 s) for two samples 400 ms apart that agree;
+    // hidden sway would never settle.
     let drift = Infinity;
     let prev = (await inspect()).camera;
-    for (let waited = 0; waited < 8000 && drift >= 1e-3; waited += 400) {
+    for (let waited = 0; waited < 16000 && drift >= 1e-3; waited += 400) {
       await sleep(400);
       const cur = (await inspect()).camera;
       drift = maxDiff(cur.position, prev.position);
@@ -1064,8 +1065,9 @@ async function veilLevel(page, back, name) {
   await p.evaluate("document.querySelectorAll('.ks-tool')[1].click()");
   await new Promise((r) => setTimeout(r, 200));
   await p.click(860, 520);
-  const sheet = await p.waitFor("document.querySelector('.ks-sheet .ks-coords')?.textContent", 5000).catch(() => null);
-  check("console Pin Creator opens with coordinates", !!sheet, sheet ?? "");
+  const sheet = await p.waitFor("document.querySelector('.ks-sheet .ks-eyebrow')?.textContent", 5000).catch(() => null);
+  const hasCoords = await p.evaluate("!!document.querySelector('.ks-sheet .ks-coords')");
+  check("console Pin Creator opens cleanly without raw 3D coordinates", !!sheet && !hasCoords, `${sheet ?? ""} (coords=${hasCoords})`);
   await p.screenshot("console-pin-creator.png");
 
   // ---- layering: pins can never paint over HUD / sheets ----
@@ -1103,8 +1105,8 @@ async function veilLevel(page, back, name) {
   await p.key("m");
   const mResult = await p.waitFor(`document.querySelector(".ks-workspace .ks-toast")?.textContent.includes("环境音") || (!!document.querySelector(".ks-hud-btn.is-active") !== ${audioBefore})`, 3000).catch(() => false);
   check("shortcut M toggles ambient audio (or explains there is none)", !!mResult);
-  const readOnly = await p.evaluate("[...document.querySelectorAll('.ks-hud-mini')].map(b => b.disabled)");
-  check("space edit / delete disabled in demo mode", readOnly.length === 2 && readOnly.every(Boolean), JSON.stringify(readOnly));
+  const readOnly = await p.evaluate("[...document.querySelectorAll('.ks-hud-mini:not(.ks-hud-mini--info)')].map(b => b.disabled)");
+  check("space edit / delete disabled in demo mode (info button stays interactive)", readOnly.length === 2 && readOnly.every(Boolean), JSON.stringify(readOnly));
 
   // ---- narrow desktop / split screen ----
   await p.setViewport(900, 700);
@@ -1205,11 +1207,19 @@ async function veilLevel(page, back, name) {
   await p.close();
 }
 
-// ---------------- 2b. Console against a fake Worker advertising gsplat (engine labels + PSNR) ----------------
+// ---------------- 2b. Console against a fake Worker advertising gsplat (clean HUD + collapsible 技术详情 + engine labels) ----------------
 {
   const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakeworker`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
-  const psnr = await p.waitFor("document.querySelector('.ks-hud-info .ks-badge--psnr')?.textContent", 20000).catch(() => null);
-  check("HUD pill shows the real PSNR badge", psnr === "PSNR 29.4 dB", JSON.stringify(psnr));
+  await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
+  const cleanDefault = await p.evaluate("({ techOpen: !!document.querySelector('.ks-hud-tech'), stats: !!document.querySelector('.ks-stats'), telOpen: !!document.querySelector('.ks-telemetry__details'), summary: document.querySelector('.ks-telemetry__summary')?.textContent?.trim() ?? '' })");
+  check("default console hides raw PSNR / splats / stats / hardware meters (telemetry shows free disk)",
+    !cleanDefault.techOpen && !cleanDefault.stats && !cleanDefault.telOpen && cleanDefault.summary.includes("剩余"), JSON.stringify(cleanDefault));
+  await p.evaluate("document.querySelector('.ks-hud-mini--info').click()");
+  const psnr = await p.waitFor("document.querySelector('.ks-hud-tech [data-k=\"psnr\"] dd')?.textContent", 3000).catch(() => null);
+  check("clicking HUD 技术详情 (i) reveals real PSNR 29.4 dB", psnr === "PSNR 29.4 dB", JSON.stringify(psnr));
+  await p.evaluate("document.querySelector('.ks-telemetry__toggle').click()");
+  const telFacts = await p.waitFor("document.querySelector('.ks-telemetry__details')?.textContent", 3000).catch(() => null);
+  check("clicking sidebar 电脑状态 expands hardware telemetry", !!telFacts && telFacts.includes("CPU") && telFacts.includes("内存"), (telFacts ?? "").slice(0, 80));
   await new Promise((r) => setTimeout(r, 1200));
   await p.evaluate("document.activeElement && document.activeElement.blur(); 0");
   await p.key("5");
@@ -1218,33 +1228,40 @@ async function veilLevel(page, back, name) {
     const f = [...d.querySelectorAll(".ks-drawer__grid > *")].map((e) => e.getBoundingClientRect());
     return { btns, hint: d.querySelector(".ks-dfield__hint")?.textContent, rows: new Set(f.map((r) => Math.round(r.top))).size, n: f.length }; })()`, 5000).catch(() => null);
   const by = (en) => drawer?.btns.find((b) => b.engine === en);
-  check("drawer offers gsplat from /api/health engines_available, labeled 云端 GPU 极速 (gsplat · MCMC+SH3)",
-    !!drawer && by("gsplat")?.title === "云端 GPU 极速 (gsplat · MCMC+SH3)" && by("brush")?.title === "本地核显 (Brush)" && !!by("mock")
-      && drawer.hint === "云端 GPU 极速 (gsplat · MCMC+SH3)" && by("gsplat")?.on === true && drawer.n === 6 && drawer.rows === 2,
+  check("drawer offers gsplat + brush with friendly Chinese labels and hides mock when real engines exist",
+    !!drawer && by("gsplat")?.text === "云端加速" && by("brush")?.text === "电脑本地" && !by("mock")
+      && drawer.hint === "云端 GPU 加速（更快 · 细节更细腻）" && by("gsplat")?.on === true && drawer.n === 6 && drawer.rows === 2,
     JSON.stringify(drawer));
   await p.evaluate(`document.querySelector('.ks-drawer [data-engine="brush"]').click()`);
-  const hint = await p.waitFor(`document.querySelector(".ks-dfield__hint")?.textContent === "本地核显 (Brush)"`, 2000).catch(() => false);
-  check("selecting brush switches the engine hint to 本地核显 (Brush)", !!hint);
+  const hint = await p.waitFor(`document.querySelector(".ks-dfield__hint")?.textContent === "电脑本地重建（完全离线）"`, 2000).catch(() => false);
+  check("selecting brush switches the engine hint to 电脑本地重建（完全离线）", !!hint);
   await p.screenshot("console-gsplat-drawer.png");
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console + fake gsplat Worker)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();
 }
 
-// ---------------- 2c. Round 3: JobQueue live STEP / PSNR telemetry + Chinese recovery hints ----------------
+// ---------------- 2c. Round 3: JobQueue clean face + expandable 技术详情 (STEP/PSNR + error code + log) ----------------
 {
   const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakejobs`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
-  const chip = await p.waitFor("document.querySelector('.ks-job--training .ks-job__telemetry')?.textContent", 20000).catch(() => null);
+  await p.waitFor("document.querySelector('.ks-job--training')", 20000);
+  const defaultClean = await p.evaluate("({ trainingChip: !!document.querySelector('.ks-job--training .ks-job__telemetry'), failedRaw: !!document.querySelector('.ks-job--failed .ks-job__error'), failedHint: document.querySelector('.ks-job--failed .ks-job__hint')?.textContent ?? '' })");
+  check("JobQueue default face hides STEP/PSNR and raw error_code, keeping friendly Chinese hint",
+    !defaultClean.trainingChip && !defaultClean.failedRaw && defaultClean.failedHint.includes("重叠") && defaultClean.failedHint.includes("环拍"),
+    JSON.stringify(defaultClean));
+  await p.evaluate("document.querySelector('.ks-job--training .ks-job__details-toggle').click()");
+  const chip = await p.waitFor("document.querySelector('.ks-job--training .ks-job__telemetry')?.textContent", 3000).catch(() => null);
   const chipFit = await p.evaluate(`(() => { const c = document.querySelector(".ks-job--training .ks-job__chip"), card = c.closest(".ks-job").getBoundingClientRect(), r = c.getBoundingClientRect();
     return { clipped: c.scrollWidth > c.clientWidth + 1, inside: r.left >= card.left && r.right <= card.right, w: Math.round(r.width), card: Math.round(card.width) }; })()`);
-  check("JobQueue: live telemetry chip parsed from STEP x/y … psnr= log lines (fully visible, not clipped)", chip === "4,200 / 10,000 步 · PSNR 31.8 dB" && !chipFit.clipped && chipFit.inside,
+  check("JobQueue 技术详情: live STEP / PSNR chip revealed cleanly (not clipped)", chip === "4,200 / 10,000 步 · PSNR 31.8 dB" && !chipFit.clipped && chipFit.inside,
     `${JSON.stringify(chip)} ${JSON.stringify(chipFit)}`);
-  const evalChip = await p.waitFor("document.querySelector('.ks-job--completed .ks-job__telemetry')?.textContent", 5000).catch(() => null);
-  check("JobQueue: a newer EVAL_PSNR (held-out evaluation) wins over the last step PSNR", evalChip === "7,000 / 7,000 步 · PSNR 27.5 dB", JSON.stringify(evalChip));
+  await p.evaluate("document.querySelector('.ks-job--completed .ks-job__details-toggle').click()");
+  const evalChip = await p.waitFor("document.querySelector('.ks-job--completed .ks-job__telemetry')?.textContent", 3000).catch(() => null);
+  check("JobQueue 技术详情: newer EVAL_PSNR wins over last step PSNR", evalChip === "7,000 / 7,000 步 · PSNR 27.5 dB", JSON.stringify(evalChip));
+  await p.evaluate("document.querySelector('.ks-job--failed .ks-job__details-toggle').click()");
   const failed = await p.waitFor(`(() => { const j = document.querySelector(".ks-job--failed"); if (!j) return null;
-    return { hint: j.querySelector(".ks-job__hint")?.textContent ?? "", raw: j.querySelector(".ks-job__error")?.textContent ?? "", logBtn: [...j.querySelectorAll("button")].some((b) => b.textContent.includes("日志")), chip: !!j.querySelector(".ks-job__telemetry") }; })()`, 5000).catch(() => null);
-  check("JobQueue: FAILED ERR_SFM_LOW_REGISTRATION shows a Chinese recovery hint next to the raw code + expandable log",
-    !!failed && failed.hint.includes("重叠") && failed.hint.includes("环拍") && failed.raw.includes("ERR_SFM_LOW_REGISTRATION") && failed.logBtn && !failed.chip, JSON.stringify(failed));
+    return { raw: j.querySelector(".ks-job__error")?.textContent ?? "", log: j.querySelector(".ks-job__log")?.textContent ?? "" }; })()`, 3000).catch(() => null);
+  check("JobQueue 技术详情: FAILED job expands raw error_code + log", !!failed && failed.raw.includes("ERR_SFM_LOW_REGISTRATION") && failed.log.length > 0, JSON.stringify(failed));
   await p.screenshot("r3-console-jobs.png");
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console + fake jobs Worker)", exceptions.length === 0, exceptions.join(" | "));
@@ -1260,10 +1277,10 @@ if (workerUrl) {
     return res.json();
   };
   const p = await openPage(`${workerUrl}/`);
-  await p.waitFor("document.querySelector('.ks-telemetry__gpu')", 15000);
+  await p.waitFor("document.querySelector('.ks-telemetry__toggle')", 15000);
   const mock = await p.evaluate("!!document.querySelector('.ks-pill--mock')");
-  check("console online via same-origin discovery + localhost token bootstrap", true, mock ? "[MOCK MODE] pill shown" : "no mock pill");
-  await p.waitFor("document.querySelector('.ks-hud-info') && document.querySelector('.ks-stats')", 20000);
+  check("console online via same-origin discovery + localhost token bootstrap", true, mock ? "demo pill shown" : "no mock pill");
+  await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
   const before = (await api("/api/spaces")).spaces;
   const first = before[0];
   check("space list + first space loaded from Worker", before.length > 0, `${before.length} space(s), selected ${first.id}`);
@@ -1313,7 +1330,7 @@ if (workerUrl) {
     await p.evaluate("document.querySelectorAll('.ks-tool')[4].click()");
     await p.waitFor("document.querySelector('.ks-drawer')", 3000);
     await p.screenshot("worker-reconstruct-drawer.png");
-    await p.evaluate("[...document.querySelectorAll('.ks-drawer button')].find(b=>b.textContent.includes('重新训练')).click()");
+    await p.evaluate("[...document.querySelectorAll('.ks-drawer button')].find(b=>b.textContent.includes('重新生成')).click()");
     await new Promise((r) => setTimeout(r, 1500));
     const recJobs = (await api("/api/jobs?limit=5")).jobs.filter((j) => j.space_id === job.space_id);
     check("reconstruct from drawer enqueues a new job", recJobs.length >= 2, `${recJobs.length} jobs for ${job.space_id}`);

@@ -1,9 +1,10 @@
 /**
- * "上传与重建队列": local resumable chunk uploads (pause / resume / retry / remove) and
- * remote Worker jobs (staged deterministic progress, ETA, live `STEP x/y · PSNR` badge while
- * training, log tail, cancel -> DELETE /api/jobs/{id}). Failed jobs get a plain-language headline,
- * one concrete fixing tip and "重新拍摄 / 查看节点 / 忽略" actions; dismissals persist in SQLite.
- * Unpaired phones get a direct "去配对" path instead of a misleading "waiting for network".
+ * "上传与生成队列": local resumable chunk uploads (pause / resume / retry / remove) and
+ * remote Worker jobs (staged deterministic progress, ETA, cancel -> DELETE /api/jobs/{id}).
+ * Card faces only use warm consumer wording; engine / preset / error code / live step & PSNR and
+ * the Worker log tail sit behind a collapsed "查看详情" drawer. Failed jobs get a plain-language
+ * headline, one concrete fixing tip and "重新拍摄 / 查看电脑 / 忽略" actions; dismissals persist
+ * in SQLite. Unpaired phones get a direct "去配对" path instead of a misleading "waiting for network".
  */
 import { Ionicons } from '@expo/vector-icons';
 import { memo, useEffect, useMemo, useState } from 'react';
@@ -23,25 +24,33 @@ import { ProgressBar, StagedProgressBar } from './ProgressBar';
 import { showToast } from './Toast';
 
 const UPLOAD_LABEL: Record<UploadTaskStatus, string> = {
-  hashing: '校验文件',
+  hashing: '准备上传',
   pending: '等待上传',
-  uploading: '分片上传中',
+  uploading: '上传中',
   paused: '已暂停',
-  completing: '合并校验中',
-  completed: '已提交重建',
+  completing: '正在保存',
+  completed: '已提交生成',
   failed: '上传失败',
   cancelled: '已取消',
 };
 
+/** Always the primary status label: the Worker's `stage_label` is engineering wording. */
 const JOB_LABEL: Record<JobState, string> = {
-  QUEUED: '排队中',
-  EXTRACTING: '抽帧清洗',
-  SFM: '相机位姿解算',
-  TRAINING: '3D 高斯训练',
-  EXPORTING: '模型压缩导出',
+  QUEUED: '排队等待中',
+  EXTRACTING: '整理画面',
+  SFM: '解析空间结构',
+  TRAINING: '生成 3D 场景',
+  EXPORTING: '打包保存',
   COMPLETED: '已完成',
-  FAILED: '重建失败',
+  FAILED: '生成失败',
   CANCELLED: '已取消',
+};
+
+/** Quiet consumer subtitle for the job's quality preset (unknown / custom presets show nothing). */
+const PRESET_LABEL: Record<string, string> = {
+  fast: '快速画质',
+  balanced: '标准画质',
+  high: '超清画质',
 };
 
 function uploadColor(s: UploadTaskStatus): string {
@@ -98,7 +107,7 @@ function UploadCard({
   const netPaused = s === 'paused' && !manual;
   const waitingForPair = !paired && s !== 'failed' && s !== 'completed' && !manual;
   const statusText = waitingForPair
-    ? '尚未配对电脑节点 · 录像已安全保存在手机'
+    ? '尚未配对电脑 · 录像已安全保存在手机'
     : s === 'paused'
       ? manual
         ? '已暂停'
@@ -113,7 +122,7 @@ function UploadCard({
   const canRetry = paired && s === 'failed';
 
   const confirmRemove = (): void => {
-    Alert.alert('移除上传任务？', '手机上的这段录像将被删除，已上传到节点的分片不受影响。', [
+    Alert.alert('移除上传任务？', '手机上的这段录像将被删除，已传到电脑的部分不受影响。', [
       { text: '保留', style: 'cancel' },
       { text: '移除', style: 'destructive', onPress: () => void removeTask(task.id) },
     ]);
@@ -123,9 +132,9 @@ function UploadCard({
     void checkNode().then(() => {
       if (isOnline()) {
         void resumeTask(task.id);
-        showToast('已重新连上节点', { tone: 'success', detail: '继续分片上传' });
+        showToast('已重新连上电脑', { tone: 'success', detail: '继续上传' });
       } else {
-        showToast('仍未连上节点', { detail: '请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接' });
+        showToast('仍未连上电脑', { detail: '请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接' });
       }
     });
   };
@@ -151,11 +160,6 @@ function UploadCard({
         <Text style={styles.metaMono}>
           {formatBytes(bytes)} / {formatBytes(task.totalSize)}
         </Text>
-        {task.totalChunks > 0 && s !== 'hashing' ? (
-          <Text style={styles.metaMono}>
-            分片 {task.receivedChunks.length}/{task.totalChunks}
-          </Text>
-        ) : null}
       </View>
       {task.error && !manual && !waitingForPair ? (
         <Text style={[styles.note, s === 'failed' && { color: colors.error }]} numberOfLines={2}>
@@ -206,19 +210,30 @@ function JobCard({
     [job.status, job.log_tail],
   );
   const live = telemetry ? formatTelemetry(telemetry) : null;
-  // Failed cards show the raw Worker message only in the expandable log, never as the headline.
+  const presetLabel = PRESET_LABEL[job.preset] ?? null;
+  // Raw Worker messages and log lines live only in the collapsed "查看详情" drawer.
   const logLines = failed && job.error_message ? [...job.log_tail, job.error_message] : job.log_tail;
+  const techRows: Array<[string, string]> = [
+    ['引擎', job.engine || '—'],
+    ['预设', job.preset || '—'],
+  ];
+  if (job.stage_label) techRows.push(['阶段', job.stage_label]);
+  if (failed && job.error_code) techRows.push(['错误码', job.error_code]);
+  if (live) {
+    techRows.push(['步数', live.steps]);
+    if (live.psnr) techRows.push(['PSNR', live.psnr]);
+  }
 
   const confirmCancel = (): void => {
-    Alert.alert('取消重建？', '节点将停止该任务并释放 CPU/GPU，原始视频仍保留在节点上，可稍后重算。', [
-      { text: '继续重建', style: 'cancel' },
+    Alert.alert('取消生成？', '电脑将停止当前任务，原始视频仍会保留，可稍后重新生成。', [
+      { text: '继续生成', style: 'cancel' },
       {
-        text: '取消重建',
+        text: '取消生成',
         style: 'destructive',
         onPress: () => {
           setBusy(true);
           cancelJob(job.job_id)
-            .then(() => showToast('已取消重建', { tone: 'success', detail: '原始视频仍保留，可稍后重算' }))
+            .then(() => showToast('已取消生成', { tone: 'success', detail: '原始视频仍保留，可稍后重新生成' }))
             .catch((e: unknown) =>
               showToast('取消失败', { tone: 'warn', detail: e instanceof Error ? e.message : String(e) }),
             )
@@ -243,11 +258,13 @@ function JobCard({
             {job.title}
           </Text>
           <Text style={[styles.status, { color: failed ? colors.error : colors.amber }]} numberOfLines={1}>
-            {diagnosis ? diagnosis.headline : job.stage_label || JOB_LABEL[job.status]}
-            <Text style={styles.engine}>
-              {'  '}
-              {job.engine} · {job.preset}
-            </Text>
+            {diagnosis ? diagnosis.headline : JOB_LABEL[job.status]}
+            {presetLabel ? (
+              <Text style={styles.engine}>
+                {'  '}
+                {presetLabel}
+              </Text>
+            ) : null}
           </Text>
         </View>
         {active && job.eta_sec != null && job.eta_sec > 0 ? (
@@ -263,53 +280,37 @@ function JobCard({
           <Ionicons name="bulb-outline" size={15} color={colors.amber} />
           <View style={styles.diagnosisText}>
             <Text style={styles.tip}>{diagnosis.tip}</Text>
-            {job.error_code ? (
-              <Text style={styles.code} numberOfLines={1}>
-                {job.error_code}
-              </Text>
-            ) : null}
           </View>
         </View>
       ) : (
-        <>
-          {live ? (
-            <View style={styles.liveRow} accessibilityLabel={`训练进度 ${live.steps}${live.psnr ? `，画质 ${live.psnr}` : ''}`}>
-              <View style={styles.livePill}>
-                <View style={styles.liveDot} />
-                <Text style={styles.liveText} numberOfLines={1}>
-                  {live.steps}
-                </Text>
-                {live.psnr ? (
-                  <>
-                    <Text style={styles.liveSep}>·</Text>
-                    <Text style={styles.livePsnr} numberOfLines={1}>
-                      {live.psnr}
-                    </Text>
-                  </>
-                ) : null}
-              </View>
-            </View>
-          ) : null}
-          <StagedProgressBar state={job.status} stageProgress={job.stage_progress} progress={job.progress} />
-        </>
+        <StagedProgressBar state={job.status} stageProgress={job.stage_progress} progress={job.progress} />
       )}
 
-      {logLines.length > 0 ? (
-        <Pressable
-          onPress={() => setExpanded((v) => !v)}
-          style={styles.log}
-          accessibilityRole="button"
-          accessibilityLabel={expanded ? '收起节点日志' : '展开节点日志'}
-        >
-          <Ionicons name={expanded ? 'chevron-down' : 'chevron-forward'} size={12} color={colors.stone} />
-          <View style={{ flex: 1 }}>
-            {(expanded ? logLines.slice(-8) : logLines.slice(-1)).map((line, i) => (
-              <Text key={`${i}-${line}`} style={styles.logLine} numberOfLines={expanded ? 3 : 1}>
-                {line}
-              </Text>
-            ))}
-          </View>
-        </Pressable>
+      <Pressable
+        onPress={() => setExpanded((v) => !v)}
+        style={styles.detailToggle}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={expanded ? '收起详情' : '查看详情'}
+      >
+        <Text style={styles.detailToggleText}>{expanded ? '收起详情' : '查看详情'}</Text>
+        <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={12} color={colors.stone} />
+      </Pressable>
+      {expanded ? (
+        <View style={styles.log}>
+          {techRows.map(([k, v]) => (
+            <Text key={k} style={styles.logLine} numberOfLines={1}>
+              {k}: {v}
+            </Text>
+          ))}
+          {logLines.length > 0 ? <View style={styles.logDivider} /> : null}
+          {logLines.slice(-8).map((line, i) => (
+            <Text key={`${i}-${line}`} style={styles.logLine} numberOfLines={3}>
+              {line}
+            </Text>
+          ))}
+        </View>
       ) : null}
 
       {failed ? (
@@ -318,7 +319,7 @@ function JobCard({
             <IconAction icon="videocam-outline" label="重新拍摄" tone="primary" onPress={onRecapture} />
           ) : null}
           {diagnosis?.action === 'node' && onOpenNode ? (
-            <IconAction icon="desktop-outline" label="查看节点" tone="primary" onPress={onOpenNode} />
+            <IconAction icon="desktop-outline" label="查看电脑" tone="primary" onPress={onOpenNode} />
           ) : null}
           <View style={{ flex: 1 }} />
           {onDismiss ? <IconAction icon="close-circle-outline" label="忽略" onPress={onDismiss} /> : null}
@@ -327,11 +328,11 @@ function JobCard({
 
       {active ? (
         <View style={styles.actions}>
-          {!online ? <Text style={styles.note}>节点离线 · 进度暂停刷新</Text> : null}
+          {!online ? <Text style={styles.note}>电脑离线 · 进度暂停刷新</Text> : null}
           <View style={{ flex: 1 }} />
           <IconAction
             icon="close-circle-outline"
-            label={busy ? '取消中…' : '取消重建'}
+            label={busy ? '取消中…' : '取消生成'}
             tone="danger"
             disabled={!online || busy}
             onPress={confirmCancel}
@@ -407,7 +408,7 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, on
   return (
     <View style={styles.section}>
       <View style={styles.sectionHead}>
-        <Text style={styles.sectionTitle}>上传与重建</Text>
+        <Text style={styles.sectionTitle}>上传与生成</Text>
         <Text style={styles.sectionCount}>{visibleTasks.length + visibleJobs.length}</Text>
       </View>
       {visibleTasks.map((t) => (
@@ -478,13 +479,22 @@ const styles = StyleSheet.create({
   },
   actionText: { fontSize: 13, fontWeight: '600' },
   log: {
-    flexDirection: 'row',
-    gap: spacing.xs,
+    gap: 2,
     backgroundColor: colors.paper,
     borderRadius: radius.sm,
     padding: spacing.sm,
+    marginTop: -spacing.xs,
   },
   logLine: { ...mono, fontSize: 11, color: colors.stone },
+  logDivider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.border, marginVertical: 4 },
+  detailToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 3,
+    marginTop: -spacing.xs,
+  },
+  detailToggleText: { fontSize: 12, fontWeight: '600', color: colors.stone },
   diagnosis: {
     flexDirection: 'row',
     gap: spacing.sm,
@@ -494,22 +504,4 @@ const styles = StyleSheet.create({
   },
   diagnosisText: { flex: 1, minWidth: 0, gap: 2 },
   tip: { fontSize: 13, lineHeight: 19, color: colors.ink },
-  code: { ...mono, fontSize: 10, color: colors.stoneLight },
-  liveRow: { flexDirection: 'row', marginTop: -spacing.xs, marginBottom: -spacing.xs },
-  livePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    height: 24,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.pill,
-    backgroundColor: colors.paper,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-    maxWidth: '100%',
-  },
-  liveDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.amber },
-  liveText: { ...mono, fontSize: 12, fontWeight: '600', color: colors.ink, flexShrink: 1 },
-  liveSep: { fontSize: 12, color: colors.stoneLight },
-  livePsnr: { ...mono, fontSize: 12, fontWeight: '700', color: colors.online },
 });

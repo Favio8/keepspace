@@ -4,7 +4,7 @@
  * keepspace-bridge/v1 (READY -> LOAD_SPACE, TOGGLE_AUDIO, SET_MODE, CAMERA_SAVE_DEFAULT;
  * PIN_PLACED, PIN_SELECTED, CAMERA_SAVE_DEFAULT, ERROR). Ambient audio plays natively via
  * expo-av with a 300 ms gain ramp. Everything reads from the phone Vault, so it works offline.
- * The HUD also shows the scene's PSNR / engine pills and a host-only "空间微动展示" (sway) toggle
+ * The HUD shows title, date and place only (no engine / PSNR jargon) plus a host-only "空间微动展示" (sway) toggle
  * that calls `window.__ksSetSway` when the viewer bundle has it (no-op otherwise).
  */
 import { Ionicons } from '@expo/vector-icons';
@@ -677,15 +677,17 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
                   return;
                 }
                 finishLoading();
-                showToast('空间文件载入失败', { tone: 'warn', detail: message });
+                console.warn('[viewer] load failed', message);
+                showToast('空间暂时打不开', { tone: 'warn', detail: '请返回相册后重试，或连上电脑在线加载' });
               })
               .catch((e: unknown) => {
                 if (e instanceof Error && /aborted|remount|unmounted|crashed/.test(e.message)) return;
                 finishLoading();
-                showToast('空间文件载入失败', { tone: 'warn', detail: e instanceof Error ? e.message : message });
+                console.warn('[viewer] load fallback failed', e instanceof Error ? e.message : message);
+                showToast('空间暂时打不开', { tone: 'warn', detail: '请返回相册后重试，或连上电脑在线加载' });
               });
           } else if (code === 'ERR_WEBGL_CONTEXT_LOST') {
-            if (autoRemount()) showToast('3D 画面已重新载入', { detail: 'WebGL 上下文丢失' });
+            if (autoRemount()) showToast('3D 画面已重新载入', { detail: '画面已自动恢复' });
           }
           // ERR_AUDIO_PLAYBACK / ERR_INVALID_MESSAGE: recoverable, nothing for the user to do.
           break;
@@ -796,12 +798,9 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   }
 
   const placeTag = manifest?.location?.name ?? null;
-  const recon = manifest?.reconstruction ?? null;
-  const psnrTag = recon && typeof recon.psnr === 'number' && Number.isFinite(recon.psnr) && recon.psnr > 0 ? `${recon.psnr.toFixed(1)} dB` : null;
-  const engineTag = recon?.engine ? String(recon.engine) : null;
-  /** 360–412 dp phones: the quality pills win over the place name (the gallery card still shows it). */
+  /** 360–412 dp phones: the title pill shrinks instead of capping at the tablet width. */
   const narrow = winW < 420;
-  const showPlace = !!placeTag && !(narrow && (psnrTag || engineTag));
+  const showPlace = !!placeTag;
   const CAPSULE: Array<{ key: 'orbit' | 'pin' | 'list' | 'clean'; label: string; icon: keyof typeof Ionicons.glyphMap }> = [
     { key: 'orbit', label: '漫游', icon: 'planet-outline' },
     { key: 'pin', label: '钉记忆', icon: 'location-outline' },
@@ -868,7 +867,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           <Text style={styles.crashTitle}>模型太大，无法离线回放</Text>
           <Text style={styles.fatal}>
             这个空间的 3D 模型有 {formatBytes(load.bytes)}，超过手机离线回放上限 {formatBytes(STREAM_MAX_BYTES)}。
-            连上电脑节点即可在线加载；或在电脑端用 .spz 压缩格式重新导出后再缓存到手机。记忆锚点与照片不受影响。
+            连上电脑节点即可在线加载；或在电脑端重新生成轻量化版本后再缓存到手机。记忆锚点与照片不受影响。
           </Text>
           <Pressable
             onPress={loadFromNode}
@@ -887,7 +886,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.center, styles.veil, { opacity: veil }]}>
           <ActivityIndicator color={colors.amber} />
           <Text style={styles.veilTitle}>
-            {!viewerReady ? '正在启动 3D 引擎…' : load.phase === 'stream' ? '正在从手机载入空间…' : '正在载入空间…'}
+            {!viewerReady ? '正在打开空间…' : load.phase === 'stream' ? '正在从手机载入空间…' : '正在载入空间…'}
           </Text>
           {load.phase !== 'done' && load.pct !== null ? (
             <>
@@ -924,16 +923,6 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
                   <Text style={styles.place} numberOfLines={1}>
                     · {placeTag}
                   </Text>
-                ) : null}
-                {psnrTag ? (
-                  <View style={styles.psnrPill} accessibilityLabel={`重建画质 PSNR ${psnrTag}`}>
-                    <Text style={styles.psnrText}>{psnrTag}</Text>
-                  </View>
-                ) : null}
-                {engineTag ? (
-                  <View style={styles.enginePill} accessibilityLabel={`重建引擎 ${engineTag}`}>
-                    <Text style={styles.engineText}>{engineTag}</Text>
-                  </View>
                 ) : null}
               </View>
             </View>
@@ -1036,7 +1025,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
               const saved = sheet?.kind === 'edit' ? sheet.pinId : next.pins[next.pins.length - 1]?.id;
               showToast('记忆已保存', {
                 tone: 'success',
-                detail: isOnline() ? '已写入本地 manifest.json · 同步中' : '已写入本地 manifest.json · 稍后同步',
+                detail: isOnline() ? '已保存在手机 · 同步中' : '已保存在手机 · 连上电脑后同步',
               });
               setSheet(saved ? { kind: 'view', pinId: saved } : null);
               if (mode === 'pin') setViewerMode('orbit');
@@ -1100,28 +1089,6 @@ const styles = StyleSheet.create({
   date: { ...mono, fontSize: 11, color: colors.onDarkMuted, flexShrink: 0 },
   place: { fontSize: 11, color: colors.onDarkMuted, flexShrink: 1 },
   titlePillWide: { maxWidth: 560 },
-  psnrPill: {
-    flexShrink: 0,
-    marginLeft: 2,
-    paddingHorizontal: 6,
-    height: 16,
-    borderRadius: radius.pill,
-    justifyContent: 'center',
-    backgroundColor: colors.onlineSoft,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.onlineBand,
-  },
-  psnrText: { ...mono, fontSize: 10, lineHeight: 13, fontWeight: '700', color: colors.online },
-  enginePill: {
-    flexShrink: 0,
-    paddingHorizontal: 6,
-    height: 16,
-    borderRadius: radius.pill,
-    justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.hairlineDark,
-  },
-  engineText: { ...mono, fontSize: 10, lineHeight: 13, color: colors.onDarkMuted },
   rightCol: { gap: spacing.sm },
   glassBtn: {
     width: TOUCH_MIN,

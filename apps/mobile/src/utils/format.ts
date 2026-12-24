@@ -61,12 +61,13 @@ export function formatCoord(v: number): string {
 /**
  * Deterministic weighted progress (PRD §2.3): extract 10% + SfM 30% + train 55% + export 5%.
  * Used when the worker's own `progress` is missing; mirrors the locked state machine.
+ * Labels are consumer-facing (整理 / 解析 / 生成 / 保存), never engine jargon.
  */
 export const STAGE_WEIGHTS: ReadonlyArray<{ state: JobState; label: string; weight: number }> = [
-  { state: 'EXTRACTING', label: '抽帧', weight: 10 },
-  { state: 'SFM', label: '位姿', weight: 30 },
-  { state: 'TRAINING', label: '训练', weight: 55 },
-  { state: 'EXPORTING', label: '压缩', weight: 5 },
+  { state: 'EXTRACTING', label: '整理', weight: 10 },
+  { state: 'SFM', label: '解析', weight: 30 },
+  { state: 'TRAINING', label: '生成', weight: 55 },
+  { state: 'EXPORTING', label: '保存', weight: 5 },
 ];
 
 export function weightedProgress(state: JobState, stageProgress: number): number {

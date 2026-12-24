@@ -6,7 +6,7 @@ import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { EngineName, PresetName } from "../../api/types";
 import { probeVideoDuration, type UploadMeta } from "../../api/uploader";
-import { engineLabel, formatBytes, isoWithOffset } from "../format";
+import { engineLabel, formatBytes, isoWithOffset, visibleEngines } from "../format";
 import { toast } from "../toast";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
@@ -101,7 +101,7 @@ export function UploadZone({ disabled, disabledReason, engines, defaultEngine, o
         <span class="ks-dropzone__icon"><Icon name="upload" size={18} /></span>
         <span class="ks-dropzone__text">
           <b>{disabled ? "上传不可用" : "拖入视频 · 记录新空间"}</b>
-          <small>{disabled ? disabledReason : "MP4 / MOV · ≤180 秒 · 5 MB 分片续传"}</small>
+          <small>{disabled ? disabledReason : "支持 MP4 / MOV · 建议 30–60 秒"}</small>
         </span>
         <input
           ref={input}
@@ -135,6 +135,9 @@ function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: Dia
   const [title, setTitle] = useState(`${captured.getFullYear()}.${String(captured.getMonth() + 1).padStart(2, "0")} ${base}`.slice(0, 60));
   const [location, setLocation] = useState("");
   const [preset, setPreset] = useState<PresetName>("balanced");
+  // The demo `mock` engine is only offered when nothing real exists (or it is the node default,
+  // so the preselected engine never silently changes).
+  const shownEngines = visibleEngines(engines, defaultEngine);
   const [engine, setEngine] = useState<EngineName | null>(defaultEngine);
   const [audio, setAudio] = useState(true);
   const [duration, setDuration] = useState<number | null | undefined>(undefined);
@@ -169,7 +172,7 @@ function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: Dia
   return (
     <Modal
       title="记录新空间"
-      subtitle="确认信息后开始分片上传，完成后自动加入重建队列"
+      subtitle="确认信息后开始上传并自动生成 3D 空间"
       onClose={onCancel}
       width={520}
       footer={
@@ -203,16 +206,16 @@ function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: Dia
           <div class="ks-segmented">
             {(["fast", "balanced", "high"] as const).map((p) => (
               <button type="button" key={p} class={preset === p ? "is-on" : ""} onClick={() => setPreset(p)}>
-                {p === "fast" ? "快速" : p === "balanced" ? "均衡" : "高清"}
+                {p === "fast" ? "快速" : p === "balanced" ? "标准" : "超清"}
               </button>
             ))}
           </div>
         </div>
-        {engines.length > 0 && (
+        {shownEngines.length > 0 && (
           <div class="ks-field">
-            <span>重建引擎</span>
+            <span>生成方式</span>
             <div class="ks-segmented">
-              {engines.map((en) => (
+              {shownEngines.map((en) => (
                 <button type="button" key={en} class={engine === en ? "is-on" : ""} title={engineLabel(en)} data-engine={en} onClick={() => setEngine(en)}>
                   {engineLabel(en, "short")}
                 </button>

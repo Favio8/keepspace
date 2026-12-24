@@ -8,7 +8,6 @@ import type { ComponentChildren, JSX } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { CameraPose, MemoryPin, Vec3, ViewerMode } from "../../bridge/protocol";
 import type { EngineName, ReconstructRequest, SpaceDetail } from "../../api/types";
-import { formatCount } from "../format";
 import { toast } from "../toast";
 import { useViewerEngine } from "../useViewerEngine";
 import { ExposureControl, HudButton, HudInfo, Toolbar, Waveform, type SpaceEdit, type ToolItem } from "./Hud";
@@ -285,15 +284,15 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
 
   const clean = mode === "clean";
   const viewPin = sheet && sheet.kind !== "create" ? pins.find((x) => x.id === sheet.pinId) ?? null : null;
-  const noRawReason = !space?.has_raw_video ? "原始素材已清理，无法重算" : !p.canReconstruct ? "节点离线或演示模式，无法重算" : null;
+  const noRawReason = !space?.has_raw_video ? "原始视频已清理，无法重新生成" : !p.canReconstruct ? "电脑离线或演示模式下无法重新生成" : null;
   const readOnlyReason = p.canWrite ? null : p.demo ? "演示模式下无法修改空间" : "节点离线，无法修改空间";
 
   const tools: ToolItem[] = [
-    { key: "orbit", icon: "orbit", label: "漫游", sub: "Orbit", active: mode === "orbit", title: "漫游 (1)", onClick: () => setMode("orbit") },
-    { key: "pin", icon: "pin", label: "钉记忆", sub: "Pin", active: mode === "pin", title: "钉记忆 (2)", onClick: () => setMode(mode === "pin" ? "orbit" : "pin") },
-    { key: "pins", icon: "list", label: "锚点列表", sub: "Pins", active: panel === "pins", title: "锚点列表 (3)", onClick: () => setPanel(panel === "pins" ? null : "pins") },
-    { key: "clean", icon: "clean", label: "纯净模式", sub: "Clean", active: clean, title: "纯净模式 (4)", onClick: () => setMode("clean") },
-    { key: "rec", icon: "sliders", label: "引擎与重算", sub: "Reconstruct", active: panel === "reconstruct", title: "引擎与重算 (5)", onClick: () => setPanel(panel === "reconstruct" ? null : "reconstruct") },
+    { key: "orbit", icon: "orbit", label: "漫游", active: mode === "orbit", title: "漫游 (1)", onClick: () => setMode("orbit") },
+    { key: "pin", icon: "pin", label: "钉记忆", active: mode === "pin", title: "钉记忆 (2)", onClick: () => setMode(mode === "pin" ? "orbit" : "pin") },
+    { key: "pins", icon: "list", label: "锚点列表", active: panel === "pins", title: "锚点列表 (3)", onClick: () => setPanel(panel === "pins" ? null : "pins") },
+    { key: "clean", icon: "clean", label: "纯净模式", active: clean, title: "纯净模式 (4)", onClick: () => setMode("clean") },
+    { key: "rec", icon: "sliders", label: "重新生成", active: panel === "reconstruct", title: "重新生成空间 (5)", onClick: () => setPanel(panel === "reconstruct" ? null : "reconstruct") },
   ];
 
   const loadingPct = state.progress === null ? null : Math.round(state.progress * 100);
@@ -322,7 +321,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
       {space && state.phase === "loading" && (
         <div class="ks-loading">
           <div class="ks-loading__ring" />
-          <span class="num">{loadingPct === null ? "载入中…" : `载入高斯泼溅 ${loadingPct}%`}</span>
+          <span class="num">{loadingPct === null ? "载入中…" : `正在载入空间 ${loadingPct}%`}</span>
         </div>
       )}
       {space && state.phase === "error" && (
@@ -343,6 +342,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
             <HudInfo
               space={space}
               format={state.info?.format ?? null}
+              renderInfo={state.info}
               readOnlyReason={readOnlyReason}
               onRename={p.onRenameSpace}
               onDelete={p.onDeleteSpace}
@@ -374,7 +374,6 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
               <Icon name="clean" size={14} />退出纯净模式
             </button>
           )}
-          {state.info && <span class="ks-stats mono">{formatCount(state.info.count)} · {state.info.loadMs}ms · {state.info.sortMode}</span>}
 
           {panel === "pins" && !clean && (
             <PinList pins={pins} selectedId={viewPin?.id ?? null} onPick={pickPin} onClose={() => setPanel(null)} onStartPin={() => { setPanel(null); setMode("pin"); }} />

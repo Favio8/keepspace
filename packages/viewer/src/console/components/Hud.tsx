@@ -2,6 +2,7 @@
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { SpaceDetail } from "../../api/types";
+import type { LoadedInfo } from "../../viewer/viewerEngine";
 import { engineLabel, formatCount, formatDate, formatPsnr } from "../format";
 import { Icon, type IconName } from "./Icon";
 
@@ -13,6 +14,8 @@ export interface SpaceEdit {
 interface HudInfoProps {
   space: SpaceDetail;
   format: string | null;
+  /** Render stats of the loaded model (count / load time / sort mode), shown in 技术详情 only. */
+  renderInfo?: Pick<LoadedInfo, "count" | "loadMs" | "sortMode"> | null;
   /** null = editing allowed; otherwise the reason shown on the disabled buttons. */
   readOnlyReason: string | null;
   onRename(edit: SpaceEdit): Promise<void>;
@@ -22,13 +25,15 @@ interface HudInfoProps {
 const TITLE_MAX = 60;
 const LOCATION_MAX = 120;
 
-export function HudInfo({ space, format, readOnlyReason, onRename, onDelete }: HudInfoProps): JSX.Element {
+export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, onDelete }: HudInfoProps): JSX.Element {
   const r = space.reconstruction;
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(space.title);
   const [loc, setLoc] = useState(space.location?.name ?? "");
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  /** 技术详情 row (engine / splats / format / PSNR / load stats): closed by default. */
+  const [tech, setTech] = useState(false);
   const titleInput = useRef<HTMLInputElement>(null);
   const readOnly = readOnlyReason !== null;
 
@@ -37,6 +42,7 @@ export function HudInfo({ space, format, readOnlyReason, onRename, onDelete }: H
     setEditing(false);
     setConfirm(false);
   }, [space.id, readOnly]);
+  useEffect(() => setTech(false), [space.id]);
   useEffect(() => {
     if (!confirm) return;
     const t = window.setTimeout(() => setConfirm(false), 3500);
@@ -110,11 +116,23 @@ export function HudInfo({ space, format, readOnlyReason, onRename, onDelete }: H
     );
   }
 
+  const psnr = formatPsnr(r.psnr);
   return (
-    <div class="ks-hud-info ks-glass">
+    <div class={`ks-hud-info ks-glass${tech ? " has-tech" : ""}`}>
       <div class="ks-hud-info__head">
         <h2 class="ks-hud-info__title" title={space.title}>{space.title}</h2>
         <div class="ks-hud-info__tools">
+          <button
+            type="button"
+            class={`ks-hud-mini ks-hud-mini--info${tech ? " is-active" : ""}`}
+            onClick={() => setTech(!tech)}
+            aria-label="技术详情"
+            aria-expanded={tech}
+            aria-controls="ks-hud-tech"
+            title="查看模型技术详情"
+          >
+            <Icon name="info" size={14} />
+          </button>
           <button
             type="button"
             class="ks-hud-mini"
@@ -144,12 +162,17 @@ export function HudInfo({ space, format, readOnlyReason, onRename, onDelete }: H
           <span class="ks-hud-info__loc"><Icon name="location" size={12} />{space.location.name}</span>
         )}
       </div>
-      <div class="ks-hud-info__badges">
-        <span class="ks-badge num">{formatCount(r.splat_count)} splats</span>
-        <span class={`ks-badge ks-badge--engine${r.engine === "mock" ? " is-mock" : ""}`} title={engineLabel(r.engine)}>{r.engine}</span>
-        {format && <span class="ks-badge mono">.{format}</span>}
-        {formatPsnr(r.psnr) && <span class="ks-badge num ks-badge--psnr" title="训练视角重建质量 (峰值信噪比)">{formatPsnr(r.psnr)}</span>}
-      </div>
+      {tech && (
+        <dl class="ks-hud-tech" id="ks-hud-tech" aria-label="模型技术详情">
+          <div data-k="engine"><dt>生成方式</dt><dd title={r.engine}>{engineLabel(r.engine)}</dd></div>
+          <div data-k="splats"><dt>高斯点数</dt><dd class="num">{formatCount(r.splat_count)} splats</dd></div>
+          {format && <div data-k="format"><dt>文件格式</dt><dd class="mono">.{format}</dd></div>}
+          {psnr && <div data-k="psnr"><dt>重建质量</dt><dd class="num" title="训练视角重建质量 (峰值信噪比)">{psnr}</dd></div>}
+          {renderInfo && (
+            <div data-k="render"><dt>本次载入</dt><dd class="num">{renderInfo.loadMs} ms · {renderInfo.sortMode === "worker" ? "后台排序 (worker)" : "主线程排序"}</dd></div>
+          )}
+        </dl>
+      )}
     </div>
   );
 }
@@ -252,7 +275,6 @@ export interface ToolItem {
   key: string;
   icon: IconName;
   label: string;
-  sub: string;
   active: boolean;
   disabled?: boolean;
   title?: string;
@@ -270,11 +292,10 @@ export function Toolbar({ items }: { items: ToolItem[] }): JSX.Element {
           onClick={t.onClick}
           disabled={t.disabled}
           aria-pressed={t.active}
-          title={t.title ?? `${t.label} (${t.sub})`}
+          title={t.title ?? t.label}
         >
           <Icon name={t.icon} size={17} />
           <span class="ks-tool__label">{t.label}</span>
-          <span class="ks-tool__sub">{t.sub}</span>
         </button>
       ))}
     </nav>

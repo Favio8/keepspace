@@ -1,8 +1,8 @@
 /**
  * Post-capture sheet: title (default "YYYY-MM-DD · 地点"), optional GPS place, ambient-audio
- * toggle, reconstruction engine (first-class gsplat / brush switch when the node offers both,
- * defaulting to the node's active engine) and preset with engine-aware hints, then
- * "加入上传队列" -> uploadQueue.enqueueCapture.
+ * toggle, "生成方式" (consumer-labelled 云端加速 / 电脑本地 switch when the node offers two real
+ * engines; the demo engine is never offered next to a real one) and "画质选择" with
+ * engine-aware hints, then "开始生成 3D 空间" -> uploadQueue.enqueueCapture.
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system';
@@ -49,21 +49,21 @@ export interface PostCaptureModalProps {
 
 const PRESETS: Array<{ key: CapturePreset; label: string }> = [
   { key: 'fast', label: '快速' },
-  { key: 'balanced', label: '均衡' },
-  { key: 'high', label: '高清' },
+  { key: 'balanced', label: '标准' },
+  { key: 'high', label: '超清' },
 ];
 
-/** Preset hints follow the engine that will actually run the job (frames · time · SH degree). */
+/** Consumer preset hints follow the engine that will actually run the job (no frames / SH jargon). */
 const PRESET_HINTS: Record<'gsplat' | 'brush' | 'default', Record<CapturePreset, string>> = {
-  gsplat: { fast: '60 帧 · ~4 分钟 · SH2', balanced: '100 帧 · ~9 分钟 · SH3 推荐', high: '150 帧 · 极致 2K · SH3' },
-  brush: { fast: '45 帧 · ~3 分钟预览', balanced: '80 帧 · 本地均衡 · SH1', high: '120 帧 · 本地高清 · SH3' },
-  default: { fast: '45 帧 · ~2 分钟预览', balanced: '80 帧 · 光影推荐', high: '130 帧 · 极致细腻' },
+  gsplat: { fast: '约 4 分钟', balanced: '推荐 · 约 9 分钟', high: '细节最佳' },
+  brush: { fast: '约 3 分钟预览', balanced: '推荐 · 均衡清晰', high: '细节更丰富' },
+  default: { fast: '快速预览', balanced: '推荐 · 均衡', high: '极致细腻' },
 };
 
 const ENGINE_META: Record<EngineName, { label: string; hint: string; icon: keyof typeof Ionicons.glyphMap }> = {
-  gsplat: { label: '云端 GPU', hint: 'gsplat · MCMC+SH3 极速', icon: 'cloud-outline' },
-  brush: { label: '本地核显', hint: 'brush · 电脑本机重建', icon: 'hardware-chip-outline' },
-  mock: { label: '演示', hint: 'mock · 不做真实重建', icon: 'flask-outline' },
+  gsplat: { label: '云端加速', hint: '更快 · 细节更细腻', icon: 'cloud-outline' },
+  brush: { label: '电脑本地', hint: '完全离线 · 仅用本机', icon: 'hardware-chip-outline' },
+  mock: { label: '演示', hint: '演示模式 · 不生成真实场景', icon: 'flask-outline' },
 };
 
 /** Real engines first, the demo engine always last. */
@@ -121,11 +121,12 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   }));
   const engines = ENGINE_ORDER.filter((e) => availableEngines.includes(e));
   const realEngines = engines.filter((e) => e !== 'mock');
-  /** Two real engines (e.g. gsplat + brush): first-class switcher. One real + mock: tucked away. */
+  /** The demo engine is only ever visible when it is literally the node's only engine. */
+  const visibleEngines = realEngines.length > 0 ? realEngines : engines;
+  /** Two real engines (e.g. gsplat + brush): first-class "生成方式" switcher. */
   const showEngineSwitch = realEngines.length > 1;
-  const showAdvanced = !showEngineSwitch && engines.length > 1;
   const defaultEngine: EngineName | null =
-    isEngineName(nodeDefault) && engines.includes(nodeDefault)
+    isEngineName(nodeDefault) && visibleEngines.includes(nodeDefault)
       ? nodeDefault
       : showEngineSwitch
         ? realEngines[0]
@@ -137,7 +138,6 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   const [placeText, setPlaceText] = useState('');
   const placeTouchedRef = useRef(false);
   const placeInputRef = useRef<TextInput>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -152,7 +152,6 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
     setLocError(null);
     setPlaceText('');
     placeTouchedRef.current = false;
-    setAdvancedOpen(false);
     setExtractAudio(!capture.muted);
     setPreset('balanced');
     setEngine(null);
@@ -243,13 +242,13 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
         location: finalLocation,
         extractAudio: extractAudio && !capture.muted,
         preset,
-        engine: showEngineSwitch ? effectiveEngine : showAdvanced ? engine : null,
+        engine: showEngineSwitch ? effectiveEngine : null,
         durationSec: capture.durationSec,
       });
       await FileSystem.deleteAsync(capture.uri, { idempotent: true }).catch(() => undefined);
-      showToast('已加入上传队列', {
+      showToast('已开始上传', {
         tone: 'success',
-        detail: isOnline() ? '正在校验并分片上传' : '节点离线 · 连接后自动续传',
+        detail: isOnline() ? '正在传到电脑生成 3D 空间' : '录像已保存，连上电脑后自动上传',
       });
       onQueued();
     } catch (e) {
@@ -300,7 +299,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
             {short ? (
               <View style={styles.warn}>
                 <Ionicons name="alert-circle-outline" size={16} color={colors.warn} />
-                <Text style={styles.warnText}>视频短于 10 秒，视角可能不足，重建效果会受影响。仍可加入队列。</Text>
+                <Text style={styles.warnText}>视频短于 10 秒，视角可能不足，生成效果会受影响。仍可继续。</Text>
               </View>
             ) : null}
 
@@ -322,10 +321,14 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
             <Pressable style={styles.row} onPress={() => void fetchLocation()} disabled={locating} accessibilityRole="button">
               <Ionicons name="navigate-outline" size={18} color={location ? colors.amber : colors.stone} />
               <View style={styles.rowText}>
-                <Text style={styles.rowTitle}>{location ? location.name ?? '已记录坐标' : '记录拍摄地点'}</Text>
+                <Text style={styles.rowTitle} numberOfLines={1}>
+                  {location ? location.name ?? '已记录当前位置' : '记录拍摄地点'}
+                </Text>
                 <Text style={styles.rowSub}>
-                  {location && location.lat != null && location.lng != null
-                    ? `${location.lat.toFixed(5)}, ${location.lng.toFixed(5)}`
+                  {location
+                    ? location.name
+                      ? '已自动获取位置'
+                      : '可在下方补充地点名称'
                     : locError ?? '可选 · 使用 GPS 获取当前位置'}
                 </Text>
               </View>
@@ -337,7 +340,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
                   hitSlop={12}
                   style={styles.clearBtn}
                   accessibilityRole="button"
-                  accessibilityLabel="清除 GPS 坐标"
+                  accessibilityLabel="清除位置"
                 >
                   <Ionicons name="close-circle" size={18} color={colors.stoneLight} />
                 </Pressable>
@@ -387,23 +390,16 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
 
             {showEngineSwitch ? (
               <>
-                <View style={styles.labelRow}>
-                  <Text style={[styles.label, styles.labelInline]}>重建引擎</Text>
-                  {isEngineName(nodeDefault) ? (
-                    <Text style={styles.labelMeta} numberOfLines={1}>
-                      节点默认 · {nodeDefault}
-                    </Text>
-                  ) : null}
-                </View>
+                <Text style={styles.label}>生成方式</Text>
                 <View style={styles.segment} accessibilityRole="radiogroup">
-                  {engines.map((key) => {
+                  {visibleEngines.map((key) => {
                     const on = key === effectiveEngine;
                     const meta = ENGINE_META[key];
                     return (
                       <Pressable
                         key={key}
                         onPress={() => setEngine(key)}
-                        style={[styles.segItem, styles.engineItem, on && styles.segItemOn, key === 'mock' && styles.segItemDemo]}
+                        style={[styles.segItem, styles.engineItem, on && styles.segItemOn]}
                         accessibilityRole="radio"
                         accessibilityState={{ selected: on }}
                         accessibilityLabel={`${meta.label}，${meta.hint}`}
@@ -424,7 +420,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               </>
             ) : null}
 
-            <Text style={styles.label}>重建预设</Text>
+            <Text style={styles.label}>画质选择</Text>
             <View style={styles.segment} accessibilityRole="radiogroup">
               {PRESETS.map((p) => {
                 const on = p.key === preset;
@@ -445,49 +441,6 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               })}
             </View>
 
-            {showAdvanced ? (
-              <>
-                <Pressable
-                  onPress={() => setAdvancedOpen((v) => !v)}
-                  style={styles.disclosure}
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: advancedOpen }}
-                >
-                  <Text style={styles.disclosureText}>高级选项</Text>
-                  <Text style={styles.disclosureValue} numberOfLines={1}>
-                    {engine ?? (nodeDefault ? `引擎 · ${nodeDefault}` : '引擎 · 节点默认')}
-                  </Text>
-                  <Ionicons name={advancedOpen ? 'chevron-up' : 'chevron-down'} size={16} color={colors.stone} />
-                </Pressable>
-                {advancedOpen ? (
-                  <>
-                    <Text style={[styles.label, styles.labelTight]}>重建引擎</Text>
-                    <View style={styles.segment}>
-                      {[null, ...engines].map((key) => {
-                        const on = key === engine;
-                        return (
-                          <Pressable
-                            key={key ?? 'default'}
-                            onPress={() => setEngine(key)}
-                            style={[styles.segItem, on && styles.segItemOn]}
-                            accessibilityRole="radio"
-                            accessibilityState={{ selected: on }}
-                          >
-                            <Text style={[styles.segLabel, on && styles.segLabelOn]} numberOfLines={1}>
-                              {key ?? '跟随节点默认'}
-                            </Text>
-                            <Text style={[styles.segHint, on && styles.segHintOn]} numberOfLines={1}>
-                              {key ? ENGINE_META[key].hint : nodeDefault ? `当前 ${nodeDefault}` : '由节点决定'}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-
             {error ? <Text style={styles.error}>{error}</Text> : null}
           </ScrollView>
 
@@ -505,8 +458,8 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
                 <ActivityIndicator color={colors.white} />
               ) : (
                 <>
-                  <Ionicons name="cloud-upload-outline" size={18} color={colors.white} />
-                  <Text style={styles.primaryText}>加入上传队列</Text>
+                  <Ionicons name="cube-outline" size={18} color={colors.white} />
+                  <Text style={styles.primaryText}>开始生成 3D 空间</Text>
                 </>
               )}
             </Pressable>
@@ -577,23 +530,8 @@ const styles = StyleSheet.create({
   rowDisabled: { opacity: 0.6 },
   clearBtn: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
   placeInput: { marginTop: spacing.sm, height: 46, fontSize: 15 },
-  disclosure: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginTop: spacing.xl,
-    minHeight: 44,
-    paddingHorizontal: spacing.lg,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-  },
-  disclosureText: { fontSize: 14, fontWeight: '600', color: colors.ink },
-  disclosureValue: { ...mono, flex: 1, fontSize: 11, color: colors.stone, textAlign: 'right' },
-  labelTight: { marginTop: spacing.md },
   rowTitle: { fontSize: 15, fontWeight: '600', color: colors.ink },
-  rowSub: { ...mono, fontSize: 11, color: colors.stone, marginTop: 2 },
+  rowSub: { fontSize: 12, color: colors.stone, marginTop: 2 },
   segment: {
     flexDirection: 'row',
     padding: 4,
@@ -603,24 +541,12 @@ const styles = StyleSheet.create({
   },
   segItem: { flex: 1, alignItems: 'center', paddingVertical: spacing.sm, paddingHorizontal: 4, borderRadius: radius.sm + 2 },
   segItemOn: { backgroundColor: colors.card },
-  /** The demo engine stays visibly secondary next to the real ones. */
-  segItemDemo: { flex: 0.8 },
   engineItem: { minHeight: 56, justifyContent: 'center' },
   engineHead: { flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' },
   segLabel: { fontSize: 14, fontWeight: '600', color: colors.stone, flexShrink: 1 },
   segLabelOn: { color: colors.ink },
   segHint: { fontSize: 10, lineHeight: 14, color: colors.stoneLight, marginTop: 2, textAlign: 'center' },
   segHintOn: { color: colors.amber },
-  labelRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    marginTop: spacing.xl,
-    marginBottom: spacing.sm,
-  },
-  labelInline: { marginTop: 0, marginBottom: 0 },
-  labelMeta: { ...mono, fontSize: 11, color: colors.stone, flexShrink: 1 },
   error: { color: colors.error, fontSize: 13, marginTop: spacing.md },
   footer: {
     flexDirection: 'row',

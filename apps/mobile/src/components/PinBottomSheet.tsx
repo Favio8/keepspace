@@ -1,6 +1,6 @@
 /**
  * Draggable memory-pin bottom sheet (40%–75% of screen height, PanResponder + Animated).
- *  - create : from PIN_PLACED, (x, y, z) badge + title + note + up to 5 photos
+ *  - create : from PIN_PLACED, title + note + up to 5 photos (no raw coordinates on screen)
  *  - view   : from PIN_SELECTED, photo carousel (tap = fullscreen lightbox) + timestamp + diary
  *  - edit   : same form, pre-filled
  *  - list   : every pin in the space
@@ -39,7 +39,7 @@ import { deletePin, savePin } from '../services/pinService';
 import { spaceFileUri } from '../storage/localVault';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import { MANIFEST_LIMITS, type Manifest, type MemoryPin, type Vec3 } from '../types/contracts';
-import { formatCoord, formatDateTime } from '../utils/format';
+import { formatDateTime } from '../utils/format';
 
 export type PinSheetState =
   | { kind: 'create'; position: Vec3 }
@@ -77,17 +77,6 @@ function photoUri(spaceId: string, p: string): string | null {
     }
   }
   return /^(file|content):\/\//.test(p) ? p : null;
-}
-
-function CoordBadge({ position }: { position: Vec3 }): JSX.Element {
-  return (
-    <View style={styles.coord}>
-      <Ionicons name="locate-outline" size={12} color={colors.amber} />
-      <Text style={styles.coordText}>
-        ({formatCoord(position[0])}, {formatCoord(position[1])}, {formatCoord(position[2])})
-      </Text>
-    </View>
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +222,6 @@ function PinForm({
     <>
       <View style={styles.formHead}>
         <Text style={styles.sheetTitle}>{pin ? '编辑记忆' : '新的记忆锚点'}</Text>
-        <CoordBadge position={position} />
       </View>
       <TextInput
         value={title}
@@ -315,7 +303,7 @@ function PinForm({
           )}
         </Pressable>
       </View>
-      <Text style={styles.footNote}>保存后立即写入手机本地，连上节点后自动同步</Text>
+      <Text style={styles.footNote}>保存后立即存在手机上，连上电脑后自动同步</Text>
     </>
   );
 }
@@ -395,7 +383,6 @@ function PinDetail({
       </View>
       <View style={styles.detailMeta}>
         <Text style={styles.metaMono}>{formatDateTime(pin.created_at)}</Text>
-        <CoordBadge position={pin.position} />
       </View>
       {pin.note ? <Text style={styles.note}>{pin.note}</Text> : <Text style={styles.noteEmpty}>没有写下文字</Text>}
       <View style={styles.formActions}>
@@ -719,16 +706,6 @@ const styles = StyleSheet.create({
   content: { paddingHorizontal: spacing.xl, gap: spacing.md },
   formHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm },
   sheetTitle: { ...type.title },
-  coord: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.sm,
-    backgroundColor: colors.amberSoft,
-  },
-  coordText: { ...mono, fontSize: 11, color: colors.amber },
   input: {
     minHeight: 46,
     borderRadius: radius.md,

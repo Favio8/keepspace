@@ -1,14 +1,15 @@
 /**
- * Live node status: breathing dot (green online / amber checking / stone offline) + optional [MOCK] pill.
+ * Live node status: breathing dot (green online / amber checking / stone offline) + concise label
+ * (已连接 / 连接中 / 离线 / 未配对, never the raw hostname) + optional subtle "演示" pill.
  */
 import { useEffect, useRef } from 'react';
 import { Animated, Easing, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { colors, mono, radius, spacing } from '../theme/tokens';
+import { colors, radius, spacing } from '../theme/tokens';
 import type { NodeConnection } from '../types/local';
 
 const LABEL: Record<NodeConnection, string> = {
-  online: '在线',
+  online: '已连接',
   checking: '连接中',
   offline: '离线',
   unpaired: '未配对',
@@ -69,13 +70,14 @@ export interface NodeStatusBadgeProps {
 }
 
 export function NodeStatusBadge({ connection, mockMode, nodeName, onPress, style }: NodeStatusBadgeProps): JSX.Element {
-  const label = connection === 'online' && nodeName ? nodeName : LABEL[connection];
+  // Concise consumer label: never the raw computer hostname on the badge itself.
+  const label = LABEL[connection];
   return (
     <Pressable
       onPress={onPress}
       hitSlop={8}
       accessibilityRole="button"
-      accessibilityLabel={`节点状态：${LABEL[connection]}`}
+      accessibilityLabel={`电脑状态：${label}${connection === 'online' && nodeName ? `，${nodeName}` : ''}`}
       style={({ pressed }) => [styles.badge, style, pressed && { opacity: 0.7 }]}
     >
       <BreathingDot color={dotColor(connection)} active={connection === 'online' || connection === 'checking'} />
@@ -84,7 +86,7 @@ export function NodeStatusBadge({ connection, mockMode, nodeName, onPress, style
       </Text>
       {mockMode && connection === 'online' ? (
         <View style={styles.mock}>
-          <Text style={styles.mockText}>MOCK</Text>
+          <Text style={styles.mockText}>演示</Text>
         </View>
       ) : null}
     </Pressable>
@@ -114,5 +116,5 @@ const styles = StyleSheet.create({
     borderRadius: radius.sm,
     backgroundColor: colors.amberSoft,
   },
-  mockText: { ...mono, fontSize: 10, fontWeight: '700', color: colors.amber, letterSpacing: 0.5 },
+  mockText: { fontSize: 10, fontWeight: '700', color: colors.amber },
 });
