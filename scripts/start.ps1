@@ -191,3 +191,4 @@ try {
 } finally {
     Pop-Location
 }
+Write-Host "Tip: Run .\scripts\install_desktop_shortcut.ps1 for a console-free KeepSpace desktop shortcut." -ForegroundColor DarkGray

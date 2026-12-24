@@ -4,6 +4,7 @@ pydantic>=2.9.0
 pydantic-settings>=2.6.0
 python-multipart>=0.0.12
 pillow>=11.0.0
+pystray>=0.19.5; sys_platform == "win32"
 numpy>=2.1.0
 qrcode>=8.0
 psutil>=6.1.0
