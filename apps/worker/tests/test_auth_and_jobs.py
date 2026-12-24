@@ -49,7 +49,8 @@ def test_token_authentication_and_pairing_access(tmp_path: Path) -> None:
         assert pair_json["token"] == TEST_TOKEN
         qr = json.loads(pair_json["qr_payload"])
         assert qr["type"] == "keepspace_pair"
-        assert qr["version"] == 1
+        assert qr["version"] == 2
+        assert qr["url"] == pair_json["base_url"]
         assert qr["token"] == TEST_TOKEN
 
     # Remote LAN client MUST supply valid token for /api/pairing/info

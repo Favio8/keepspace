@@ -6,6 +6,7 @@ import { useEffect, useRef } from 'react';
 import { Animated, Easing, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { colors, radius, spacing } from '../theme/tokens';
+import type { EndpointKind } from '../types/contracts';
 import type { NodeConnection } from '../types/local';
 
 const LABEL: Record<NodeConnection, string> = {
@@ -62,6 +63,7 @@ export function BreathingDot({ color, active, size = 8 }: { color: string; activ
 
 export interface NodeStatusBadgeProps {
   connection: NodeConnection;
+  activeKind?: EndpointKind | null;
   mockMode: boolean;
   nodeName?: string | null;
   onPress?: () => void;
@@ -69,9 +71,17 @@ export interface NodeStatusBadgeProps {
   style?: StyleProp<ViewStyle>;
 }
 
-export function NodeStatusBadge({ connection, mockMode, nodeName, onPress, style }: NodeStatusBadgeProps): JSX.Element {
-  // Concise consumer label: never the raw computer hostname on the badge itself.
-  const label = LABEL[connection];
+export function NodeStatusBadge({
+  connection,
+  activeKind,
+  mockMode,
+  nodeName,
+  onPress,
+  style,
+}: NodeStatusBadgeProps): JSX.Element {
+  // Concise consumer label: never the raw computer hostname or backend protocol jargon.
+  const isRemote = activeKind === 'tailscale' || activeKind === 'tunnel' || activeKind === 'custom';
+  const label = connection === 'online' && isRemote ? '远程已连' : LABEL[connection];
   return (
     <Pressable
       onPress={onPress}

@@ -98,7 +98,7 @@ function Shell(): JSX.Element {
     setCapturing(false);
     setTab('node');
     showToast(`正在连接 ${parsed.nodeName ?? '电脑节点'}…`, { detail: parsed.url, durationMs: 3200 });
-    testAndSaveConnection(parsed.url, parsed.token)
+    testAndSaveConnection(parsed.url, parsed.token, parsed.endpoints)
       .then((info) => {
         showToast(`已连接 ${info.node_name}`, {
           tone: 'success',

@@ -19,9 +19,11 @@ TEST_TOKEN = "ks_test_token_a1b2c3d4e5f6"
 
 
 @contextmanager
-def worker_client(app: FastAPI, *, headers: dict[str, str] | None = None) -> Iterator[httpx.Client]:
+def worker_client(
+    app: FastAPI, *, headers: dict[str, str] | None = None, client_host: str = "testclient",
+) -> Iterator[httpx.Client]:
     """Run the real ASGI app and lifespan on one loop using only HTTPX and AnyIO."""
-    transport = httpx.ASGITransport(app=app, client=("testclient", 50000))
+    transport = httpx.ASGITransport(app=app, client=(client_host, 50000))
 
     async def dispatch(request: httpx.Request) -> httpx.Response:
         response = await transport.handle_async_request(request)
@@ -42,6 +44,11 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "viewer_dist_dir": tmp_path / "no_viewer_dist",
         "pairing_token": TEST_TOKEN,
         "require_auth": True,
+        "require_vault_auth": True,
+        "auto_start_tunnel": False,
+        "cloudflare_tunnel_token": None,
+        "remote_public_url": None,
+        "keep_awake": False,
         "seed_demo_scene": False,
         "reconstruction_engine": "mock",
         "mock_stage_delay_sec": 0.02,

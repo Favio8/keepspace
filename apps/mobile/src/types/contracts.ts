@@ -81,6 +81,8 @@ export const MANIFEST_LIMITS = {
 
 export type ApiErrorCode =
   | 'ERR_UNAUTHORIZED'
+  | 'ERR_FORBIDDEN'
+  | 'ERR_RATE_LIMITED'
   | 'ERR_NOT_FOUND'
   | 'ERR_SPACE_BUSY'
   | 'ERR_INSUFFICIENT_DISK'
@@ -110,6 +112,30 @@ export interface HealthResponse {
   mock_mode: boolean;
 }
 
+export type EndpointKind = 'usb' | 'lan' | 'tailscale' | 'tunnel' | 'custom';
+
+export interface NodeEndpoint {
+  kind: EndpointKind;
+  url: string;
+  label?: string;
+}
+
+export type TunnelState = 'stopped' | 'starting' | 'running' | 'error';
+export type TunnelMode = 'quick' | 'named';
+
+export interface RemoteAccessStatus {
+  tailscale_ip: string | null;
+  tailscale_url: string | null;
+  tunnel_state: TunnelState;
+  tunnel_mode: TunnelMode;
+  tunnel_url: string | null;
+  custom_url: string | null;
+  cloudflared_available: boolean;
+  keep_awake: boolean;
+  vault_auth_enforced: boolean;
+  last_error: string | null;
+}
+
 export interface PairingInfo {
   node_name: string;
   lan_ip: string;
@@ -117,6 +143,8 @@ export interface PairingInfo {
   base_url: string;
   token: string;
   qr_payload: string;
+  endpoints?: NodeEndpoint[];
+  remote?: RemoteAccessStatus;
   engine: EngineName | string;
   mock_mode: boolean;
   available_engines: string[];
@@ -129,13 +157,14 @@ export interface PairingInfo {
   version: string;
 }
 
-/** Decoded `qr_payload` JSON. */
+/** Decoded `qr_payload` JSON (v1 or v2 with multi-endpoint routes). */
 export interface PairQrPayload {
   type: 'keepspace_pair';
-  version: 1;
+  version: 1 | 2;
   url: string;
   token: string;
   node_name: string;
+  endpoints?: Array<{ kind: EndpointKind; url: string }>;
 }
 
 export const UPLOAD_LIMITS = {

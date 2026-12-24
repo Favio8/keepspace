@@ -360,7 +360,14 @@ export function App(): JSX.Element {
         onRenameSpace={renameSpace}
         onDeleteSpace={deleteSpace}
       />
-      {pairingOpen && worker.pairing && <PairingModal info={worker.pairing} onClose={() => setPairingOpen(false)} />}
+      {pairingOpen && worker.pairing && (
+        <PairingModal
+          info={worker.pairing}
+          api={api}
+          onRefreshPairing={worker.refreshPairing}
+          onClose={() => setPairingOpen(false)}
+        />
+      )}
       {dragging && online && (
         <div class="ks-dropveil" aria-hidden="true">
           <div class="ks-dropveil__card">

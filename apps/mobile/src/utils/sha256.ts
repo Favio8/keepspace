@@ -54,7 +54,7 @@ export class Sha256 {
     return this;
   }
 
-  digestHex(): string {
+  digestBytes(): Uint8Array {
     if (this.finished) throw new Error('Sha256: digest() called twice');
     this.finished = true;
     const bitLenHi = Math.floor((this.totalLen * 8) / 0x100000000);
@@ -70,8 +70,16 @@ export class Sha256 {
     view.setUint32(56, bitLenHi, false);
     view.setUint32(60, bitLenLo, false);
     this.compress(this.block, 0);
+    const out = new Uint8Array(32);
+    const outView = new DataView(out.buffer);
+    for (let i = 0; i < 8; i += 1) outView.setUint32(i * 4, this.h[i], false);
+    return out;
+  }
+
+  digestHex(): string {
+    const bytes = this.digestBytes();
     let hex = '';
-    for (let i = 0; i < 8; i += 1) hex += this.h[i].toString(16).padStart(8, '0');
+    for (let i = 0; i < bytes.length; i += 1) hex += bytes[i].toString(16).padStart(2, '0');
     return hex;
   }
 
@@ -121,4 +129,55 @@ export class Sha256 {
     this.h[6] = (this.h[6] + g) >>> 0;
     this.h[7] = (this.h[7] + h) >>> 0;
   }
+}
+
+function utf8Bytes(str: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < str.length; i += 1) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const low = str.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (code < 0x80) {
+      out.push(code);
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
+const HMAC_BLOCK_SIZE = 64;
+
+/** RFC 2104 HMAC-SHA256 in pure TypeScript, UTF-8 encoded, lowercase 64-char hex. */
+export function hmacSha256Hex(key: string, message: string): string {
+  let keyBytes = utf8Bytes(key);
+  if (keyBytes.length > HMAC_BLOCK_SIZE) {
+    keyBytes = new Sha256().update(keyBytes).digestBytes();
+  }
+  const blockKey = new Uint8Array(HMAC_BLOCK_SIZE);
+  blockKey.set(keyBytes);
+
+  const ipad = new Uint8Array(HMAC_BLOCK_SIZE);
+  const opad = new Uint8Array(HMAC_BLOCK_SIZE);
+  for (let i = 0; i < HMAC_BLOCK_SIZE; i += 1) {
+    ipad[i] = blockKey[i] ^ 0x36;
+    opad[i] = blockKey[i] ^ 0x5c;
+  }
+
+  const innerHash = new Sha256().update(ipad).update(utf8Bytes(message)).digestBytes();
+  return new Sha256().update(opad).update(innerHash).digestHex();
 }

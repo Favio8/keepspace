@@ -65,7 +65,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           </svg>
         </button>
         <span class={`ks-dot ks-dot--${online ? "online" : "offline"}`} title={online ? "电脑已就绪" : "电脑离线"} />
-        <button type="button" class="ks-rail-btn" onClick={p.onOpenPairing} disabled={!p.pairing} aria-label="配对二维码" title="配对二维码">
+        <button type="button" class="ks-rail-btn" onClick={p.onOpenPairing} disabled={!p.pairing} aria-label="配对二维码" title="手机配对与出门远程">
           <Icon name="qr" />
         </button>
         <button
@@ -111,7 +111,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
             onClick={p.onOpenPairing}
             disabled={!p.pairing}
             aria-label="配对二维码"
-            title={p.pairing ? "配对手机" : "节点在线后可配对"}
+            title={p.pairing ? "手机配对与出门远程" : "节点在线后可配对"}
           >
             <Icon name="qr" />
           </button>

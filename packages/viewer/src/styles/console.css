@@ -1110,12 +1110,18 @@ html.ks-console-root body {
 @keyframes ks-fade { from { opacity: 0; } }
 @keyframes ks-rise { from { opacity: 0; transform: translateY(10px) scale(0.98); } }
 
-/* Pairing */
+/* Pairing & Remote Access */
 .ks-pairing {
   display: grid;
-  grid-template-columns: 232px 1fr;
+  grid-template-columns: 224px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
+}
+
+.ks-pairing__left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .ks-pairing__qr {
@@ -1145,9 +1151,38 @@ html.ks-console-root body {
   text-align: center;
 }
 
-@media (max-width: 559.98px) {
+.ks-pairing__routes {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ks-route-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid #a7f3d0;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #047857;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.ks-route-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--online);
+}
+
+@media (max-width: 639.98px) {
   .ks-pairing { grid-template-columns: 1fr; }
-  .ks-pairing__qr { width: min(232px, 100%); justify-self: center; }
+  .ks-pairing__left { width: min(232px, 100%); justify-self: center; }
 }
 
 .ks-pairing__node {
@@ -1164,11 +1199,18 @@ html.ks-console-root body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
+}
+
+.ks-pairing__copies {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .ks-copyfield__label {
   display: block;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
   color: var(--text-secondary);
   font-size: 12px;
 }
@@ -1191,6 +1233,173 @@ html.ks-console-root body {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: text;
+}
+
+.ks-remote {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.ks-remote__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--stone-50);
+}
+
+.ks-remote__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ks-remote__notice {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ks-remote__block {
+  padding: 11px 14px;
+}
+
+.ks-remote__block + .ks-remote__block {
+  border-top: 1px solid var(--border);
+}
+
+.ks-remote__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ks-remote__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ks-remote__label {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.ks-remote__sub {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ks-remote__hint {
+  margin: 7px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ks-remote__error {
+  margin: 8px 0 0;
+  padding: 6px 9px;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ks-remote__tailscale {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ks-remote__badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ks-remote__badge--online { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.ks-remote__badge--warn { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.ks-remote__badge--error { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+.ks-remote__badge--muted { background: var(--stone-100); color: var(--text-secondary); border: 1px solid var(--border); }
+
+.ks-dot--muted { background: var(--border-strong); }
+
+.ks-switch {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--border-strong);
+  cursor: pointer;
+  transition: background 180ms ease, opacity 160ms ease;
+}
+
+.ks-switch.is-on {
+  background: var(--accent);
+}
+
+.ks-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ks-switch__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(28, 25, 23, 0.25);
+  transition: transform 180ms var(--ease);
+}
+
+.ks-switch.is-on .ks-switch__thumb {
+  transform: translateX(18px);
+}
+
+.ks-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 1.8px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: ks-spin 700ms linear infinite;
+}
+
+@keyframes ks-spin {
+  to { transform: rotate(360deg); }
 }
 
 .ks-pairing__meta {

@@ -65,14 +65,68 @@ const FAKE_JOBS = [
     log_tail: ["STEP 7000/7000 splats=880000 loss=0.010000 psnr=33.100", "EVAL_PSNR=27.512000"] }),
 ];
 
-function fakeWorker(rel, res, { jobs = [] } = {}) {
+const fakeRemoteState = {
+  tailscale_ip: "100.88.12.34",
+  tailscale_url: "http://100.88.12.34:8787",
+  tunnel_state: "stopped",
+  tunnel_mode: "quick",
+  tunnel_url: null,
+  custom_url: null,
+  cloudflared_available: true,
+  keep_awake: true,
+  vault_auth_enforced: true,
+  last_error: null,
+};
+
+function fakeWorker(rel, req, res, { jobs = [] } = {}) {
   const json = (body) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   const demoManifest = JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
   const splat = `/vault/${FAKE_SPACE_ID}/scene.ply`;
   if (rel === "/api/health") return json({ status: "ok", version: "1.0.0", engine: "brush", mock_mode: false, engines_available: ["brush", "gsplat", "mock"] });
   if (rel === "/api/pairing/info") {
-    return json({ node_name: "verify-node", lan_ip: "127.0.0.1", port: 0, base_url: "http://127.0.0.1", token: "verify-token", qr_payload: "keepspace://pair", engine: "brush", mock_mode: false,
-      available_engines: ["mock", "brush"], gpu_info: "Fake GPU", cpu_percent: 3, memory_percent: 40, disk_free_bytes: 1e11, disk_total_bytes: 5e11, vault_path: "/vault", version: "1.0.0" });
+    const endpoints = [
+      { kind: "lan", url: "http://192.168.1.42:8787", label: "家庭局域网" },
+      ...(fakeRemoteState.tailscale_url ? [{ kind: "tailscale", url: fakeRemoteState.tailscale_url, label: "Tailscale 远程" }] : []),
+      ...(fakeRemoteState.tunnel_state === "running" && fakeRemoteState.tunnel_url ? [{ kind: "tunnel", url: fakeRemoteState.tunnel_url, label: "Cloudflare 远程隧道" }] : []),
+    ];
+    const qrPayload = JSON.stringify({
+      type: "keepspace_pair",
+      version: 2,
+      url: "http://192.168.1.42:8787",
+      endpoints: endpoints.map(({ kind, url }) => ({ kind, url })),
+      token: "verify-token",
+      node_name: "verify-node",
+    });
+    return json({
+      node_name: "verify-node", lan_ip: "192.168.1.42", port: 8787, base_url: "http://192.168.1.42:8787", token: "verify-token",
+      qr_payload: qrPayload, endpoints, remote: { ...fakeRemoteState }, engine: "brush", mock_mode: false,
+      available_engines: ["mock", "brush"], gpu_info: "Fake GPU", cpu_percent: 3, memory_percent: 40,
+      disk_free_bytes: 1e11, disk_total_bytes: 5e11, vault_path: "/vault", version: "1.0.0",
+    });
+  }
+  if (rel === "/api/remote/status") return json({ ...fakeRemoteState });
+  if (rel === "/api/remote/tunnel/start" && req.method === "POST") {
+    fakeRemoteState.tunnel_state = "running";
+    fakeRemoteState.tunnel_url = "https://warm-cedar-42.trycloudflare.com";
+    fakeRemoteState.last_error = null;
+    return json({ ...fakeRemoteState });
+  }
+  if (rel === "/api/remote/tunnel/stop" && req.method === "POST") {
+    fakeRemoteState.tunnel_state = "stopped";
+    fakeRemoteState.tunnel_url = null;
+    return json({ ...fakeRemoteState });
+  }
+  if (rel === "/api/remote/settings" && req.method === "PATCH") {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      try {
+        const body = JSON.parse(raw || "{}");
+        if (typeof body.keep_awake === "boolean") fakeRemoteState.keep_awake = body.keep_awake;
+      } catch { /* ignore */ }
+      json({ ...fakeRemoteState });
+    });
+    return;
   }
   if (rel === "/api/spaces") {
     return json({ total: 1, spaces: [{ id: FAKE_SPACE_ID, title: "gsplat 云端重建", captured_at: "2026-12-22T23:00:00+08:00", location: null, cover_url: null, splat_url: splat, ambient_audio_url: null, pin_count: 0, has_raw_video: true, reconstruction: fakeReconstruction }] });
@@ -90,8 +144,8 @@ function fakeWorker(rel, res, { jobs = [] } = {}) {
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://x");
   let rel = decodeURIComponent(url.pathname);
-  if (rel.startsWith("/fakeworker/")) return fakeWorker(rel.slice("/fakeworker".length), res);
-  if (rel.startsWith("/fakejobs/")) return fakeWorker(rel.slice("/fakejobs".length), res, { jobs: FAKE_JOBS });
+  if (rel.startsWith("/fakeworker/")) return fakeWorker(rel.slice("/fakeworker".length), req, res);
+  if (rel.startsWith("/fakejobs/")) return fakeWorker(rel.slice("/fakejobs".length), req, res, { jobs: FAKE_JOBS });
   const base = rel.startsWith("/embed/") ? join(root, "dist-embed") : join(root, "dist");
   rel = rel.replace(/^\/embed\//, "/");
   if (rel.endsWith("/")) rel += "index.html";
@@ -1236,6 +1290,39 @@ async function veilLevel(page, back, name) {
   const hint = await p.waitFor(`document.querySelector(".ks-dfield__hint")?.textContent === "电脑本地重建（完全离线）"`, 2000).catch(() => false);
   check("selecting brush switches the engine hint to 电脑本地重建（完全离线）", !!hint);
   await p.screenshot("console-gsplat-drawer.png");
+
+  // ---- Pairing & Remote Access modal: QR, route pills, Cloudflare tunnel & keep-awake controls ----
+  await p.key("Escape");
+  await p.evaluate("document.querySelector('[aria-label=\"配对二维码\"]').click()");
+  const pairingState = await p.waitFor(`(() => {
+    const svg = document.querySelector(".ks-pairing__qr svg path");
+    const title = document.querySelector(".ks-modal__title")?.textContent ?? "";
+    const pills = [...document.querySelectorAll(".ks-route-pill")].map((e) => e.textContent.trim());
+    const startBtn = [...document.querySelectorAll(".ks-remote button")].find((b) => b.textContent.includes("开启出门远程"));
+    const keepSwitch = document.querySelector(".ks-switch");
+    if (!svg || !startBtn || !keepSwitch) return null;
+    return { title, pills, hasStart: true, keepAwake: keepSwitch.getAttribute("aria-checked") };
+  })()`, 6000).catch(() => null);
+  check("PairingModal renders QR code, route pills (家中高速 + Tailscale 远程), and remote access controls",
+    !!pairingState && pairingState.title === "手机配对与出门远程" && pairingState.pills.includes("家中高速")
+      && pairingState.pills.includes("Tailscale 远程") && pairingState.keepAwake === "true",
+    JSON.stringify(pairingState));
+  await p.evaluate(`[...document.querySelectorAll(".ks-remote button")].find((b) => b.textContent.includes("开启出门远程")).click()`);
+  const afterTunnel = await p.waitFor(`(() => {
+    const pills = [...document.querySelectorAll(".ks-route-pill")].map((e) => e.textContent.trim());
+    const stopBtn = [...document.querySelectorAll(".ks-remote button")].find((b) => b.textContent.includes("关闭远程通道"));
+    const labels = [...document.querySelectorAll(".ks-copyfield__label")].map((e) => e.textContent.trim());
+    if (!pills.includes("出门远程通道") || !stopBtn) return null;
+    return { pills, labels };
+  })()`, 5000).catch(() => null);
+  await p.evaluate(`document.querySelector(".ks-switch").click()`);
+  const keepOff = await p.waitFor(`document.querySelector(".ks-switch")?.getAttribute("aria-checked") === "false"`, 3000).catch(() => false);
+  check("PairingModal remote actions: starting tunnel adds 出门远程通道 pill + 远程地址; keep-awake switch updates",
+    !!afterTunnel && afterTunnel.labels.includes("远程地址") && !!keepOff,
+    JSON.stringify({ ...afterTunnel, keepOff }));
+  await p.screenshot("console-pairing-remote.png");
+  await p.key("Escape");
+
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console + fake gsplat Worker)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();

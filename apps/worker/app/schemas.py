@@ -105,6 +105,32 @@ class HealthResponse(BaseModel):
     mock_mode: bool
 
 
+class NodeEndpoint(BaseModel):
+    kind: Literal["usb", "lan", "tailscale", "tunnel", "custom"]
+    url: str
+    label: str
+
+
+class RemoteAccessStatus(BaseModel):
+    tailscale_ip: str | None
+    tailscale_url: str | None
+    tunnel_state: Literal["stopped", "starting", "running", "error"]
+    tunnel_mode: Literal["quick", "named"]
+    tunnel_url: str | None
+    custom_url: str | None
+    cloudflared_available: bool
+    keep_awake: bool
+    vault_auth_enforced: bool
+    last_error: str | None
+
+
+class RemoteSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    keep_awake: bool = True
+    auto_start_tunnel: bool = False
+
+
 class PairingInfoResponse(BaseModel):
     node_name: str
     lan_ip: str
@@ -112,6 +138,8 @@ class PairingInfoResponse(BaseModel):
     base_url: str
     token: str
     qr_payload: str
+    endpoints: list[NodeEndpoint]
+    remote: RemoteAccessStatus
     engine: str
     mock_mode: bool
     available_engines: list[str]

@@ -12,7 +12,7 @@
  */
 import * as SQLite from 'expo-sqlite';
 
-import type { CapturePreset, EngineName, SpaceLocation } from '../types/contracts';
+import type { CapturePreset, EndpointKind, EngineName, NodeEndpoint, SpaceLocation } from '../types/contracts';
 import type {
   NodeCredentials,
   PendingAttachmentRow,
@@ -136,14 +136,45 @@ export async function deleteSetting(key: string): Promise<void> {
   await db.runAsync('DELETE FROM settings WHERE key = ?', key);
 }
 
+const VALID_ENDPOINT_KINDS: ReadonlySet<string> = new Set<EndpointKind>([
+  'usb',
+  'lan',
+  'tailscale',
+  'tunnel',
+  'custom',
+]);
+
+function parseEndpoints(json: string | null): NodeEndpoint[] | undefined {
+  if (!json) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return undefined;
+    const out: NodeEndpoint[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'object' || item === null) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.url !== 'string' || !rec.url.trim()) continue;
+      if (typeof rec.kind !== 'string' || !VALID_ENDPOINT_KINDS.has(rec.kind)) continue;
+      const ep: NodeEndpoint = { kind: rec.kind as EndpointKind, url: rec.url };
+      if (typeof rec.label === 'string' && rec.label.trim()) ep.label = rec.label;
+      out.push(ep);
+    }
+    return out.length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function loadCredentials(): Promise<NodeCredentials | null> {
-  const [baseUrl, token, nodeName] = await Promise.all([
+  const [baseUrl, token, nodeName, endpointsJson] = await Promise.all([
     getSetting('node_url'),
     getSetting('node_token'),
     getSetting('node_name'),
+    getSetting('node_endpoints'),
   ]);
   if (!baseUrl || !token) return null;
-  return { baseUrl, token, nodeName };
+  const endpoints = parseEndpoints(endpointsJson);
+  return endpoints ? { baseUrl, token, nodeName, endpoints } : { baseUrl, token, nodeName };
 }
 
 export async function saveCredentials(creds: NodeCredentials): Promise<void> {
@@ -151,10 +182,20 @@ export async function saveCredentials(creds: NodeCredentials): Promise<void> {
   await setSetting('node_token', creds.token);
   if (creds.nodeName) await setSetting('node_name', creds.nodeName);
   else await deleteSetting('node_name');
+  if (creds.endpoints && creds.endpoints.length > 0) {
+    await setSetting('node_endpoints', JSON.stringify(creds.endpoints));
+  } else {
+    await deleteSetting('node_endpoints');
+  }
 }
 
 export async function clearCredentials(): Promise<void> {
-  await Promise.all([deleteSetting('node_url'), deleteSetting('node_token'), deleteSetting('node_name')]);
+  await Promise.all([
+    deleteSetting('node_url'),
+    deleteSetting('node_token'),
+    deleteSetting('node_name'),
+    deleteSetting('node_endpoints'),
+  ]);
 }
 
 // ---------------------------------------------------------------------------

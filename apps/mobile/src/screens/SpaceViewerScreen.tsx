@@ -90,10 +90,6 @@ type LoadState =
 
 type FallbackResult = 'streamed' | 'single' | 'tooLarge' | 'unavailable';
 
-function vaultUrlPath(spaceId: string, rel: string): string {
-  return `/vault/${encodeURIComponent(spaceId)}/${rel.split('/').map(encodeURIComponent).join('/')}`;
-}
-
 /**
  * Host-side tap detector (not part of the bridge contract): posts `{ks_host:'tap'}` for a short,
  * single-finger, non-moving tap. Deferred with setTimeout so the viewer's own PIN_SELECTED /
@@ -566,15 +562,15 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     return 'single';
   }, [sendLoad, streamSplat, waitControl]);
 
-  /** Splat above the offline stream cap: load it straight from the node's public /vault route. */
+  /** Splat above the offline stream cap: load it from the node's signed /vault route. */
   const loadFromNode = useCallback(() => {
     const m = manifestRef.current;
     const client = getClient();
     if (!m || !client || !isOnline()) {
-      showToast('需要连接电脑节点', { detail: '连上同一 Wi-Fi 或 Tailscale 后重试' });
+      showToast('需要连接电脑节点', { detail: '连上家中 Wi-Fi 或远程连接后重试' });
       return;
     }
-    splatUrlOverride.current = client.resolve(vaultUrlPath(m.id, m.assets.splat));
+    splatUrlOverride.current = client.signedVaultUrl(m.id, m.assets.splat);
     setLoad({ phase: 'fetch', pct: null });
     armLoadWatch();
     sendLoad(m);

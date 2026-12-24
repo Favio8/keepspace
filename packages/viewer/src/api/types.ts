@@ -20,6 +20,35 @@ export interface HealthInfo {
   engines_available?: EngineName[];
 }
 
+export type EndpointKind = "usb" | "lan" | "tailscale" | "tunnel" | "custom";
+
+export interface NodeEndpoint {
+  kind: EndpointKind;
+  url: string;
+  label?: string;
+}
+
+export type TunnelState = "stopped" | "starting" | "running" | "error";
+export type TunnelMode = "quick" | "named";
+
+export interface RemoteAccessStatus {
+  tailscale_ip: string | null;
+  tailscale_url: string | null;
+  tunnel_state: TunnelState;
+  tunnel_mode: TunnelMode;
+  tunnel_url: string | null;
+  custom_url: string | null;
+  cloudflared_available: boolean;
+  keep_awake: boolean;
+  vault_auth_enforced: boolean;
+  last_error: string | null;
+}
+
+export interface RemoteSettingsPatch {
+  keep_awake?: boolean;
+  auto_start_tunnel?: boolean;
+}
+
 export interface PairingInfo {
   node_name: string;
   lan_ip: string;
@@ -27,6 +56,8 @@ export interface PairingInfo {
   base_url: string;
   token: string;
   qr_payload: string;
+  endpoints?: NodeEndpoint[];
+  remote?: RemoteAccessStatus;
   engine: EngineName;
   mock_mode: boolean;
   available_engines: EngineName[];

@@ -29,6 +29,7 @@ export interface WorkerHook {
   submitToken(token: string): Promise<void>;
   /** Saves a user-typed node address (`keepspace.apiBase`) and reconnects to it. */
   changeBase(url: string): Promise<void>;
+  refreshPairing(): Promise<void>;
   refreshSpaces(): Promise<void>;
   refreshJobs(): Promise<void>;
 }
@@ -63,6 +64,15 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
       setConnError(err.message);
     }
   }, []);
+
+  const refreshPairing = useCallback(async () => {
+    try {
+      const info = await api.pairingInfo();
+      setPairing(info);
+    } catch (err) {
+      handleErr(err);
+    }
+  }, [api, handleErr]);
 
   const refreshSpaces = useCallback(async () => {
     try {
@@ -201,7 +211,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => window.clearInterval(t);
   }, [api, conn, connect]);
 
-  return { api, conn, connError, health, pairing, spaces, spacesLoaded, jobs, engines, connect, submitToken, changeBase, refreshSpaces, refreshJobs };
+  return { api, conn, connError, health, pairing, spaces, spacesLoaded, jobs, engines, connect, submitToken, changeBase, refreshPairing, refreshSpaces, refreshJobs };
 }
 
 /** Union of both engine lists, de-duplicated, pairing order first. */

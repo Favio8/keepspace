@@ -113,6 +113,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   const node = useStore(nodeStore, (s) => ({
     creds: s.creds,
     connection: s.connection,
+    activeKind: s.activeKind,
     mock: s.health?.mock_mode ?? s.pairing?.mock_mode ?? false,
     nodeName: s.creds?.nodeName ?? s.pairing?.node_name ?? null,
   }));
@@ -412,6 +413,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
           {!searchMounted ? (
             <NodeStatusBadge
               connection={node.connection}
+              activeKind={node.activeKind}
               mockMode={node.mock}
               nodeName={node.nodeName}
               onPress={onOpenNode}

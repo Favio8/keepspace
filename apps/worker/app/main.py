@@ -9,17 +9,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api import health, jobs, spaces, uploads
+from app.api import health, jobs, remote, spaces, uploads
 from app.config import Settings
 from app.db import WorkerDB
 from app.errors import KeepSpaceError, register_exception_handlers
-from app.pairing import PairingManager
+from app.pairing import PairingManager, require_vault_access
+from app.remote_access import RemoteAccessManager
 from app.services.job_runner import JobRunner
 from app.services.upload_service import UploadService
 from app.vault import VaultService
@@ -101,11 +102,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.seed_demo_scene:
             application.state.vault.seed_demo_if_empty()
         application.state.job_runner.start()
-        if cfg.print_qr_on_startup:
-            application.state.pairing.print_startup_banner()
         try:
+            application.state.remote_access.startup()
+            if cfg.print_qr_on_startup:
+                application.state.pairing.print_startup_banner()
             yield
         finally:
+            application.state.remote_access.shutdown()
             application.state.job_runner.shutdown()
 
     application = FastAPI(
@@ -131,7 +134,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         samples_dir=cfg.resolved_samples_dir,
         ffmpeg_path=cfg.ffmpeg_path,
     )
-    pairing = PairingManager(cfg)
+    remote_access = RemoteAccessManager(cfg)
+    pairing = PairingManager(cfg, remote_access)
     job_runner = JobRunner(cfg, db, vault)
     upload_service = UploadService(cfg, db, job_runner)
 
@@ -139,17 +143,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.db = db
     application.state.vault = vault
     application.state.pairing = pairing
+    application.state.remote_access = remote_access
     application.state.job_runner = job_runner
     application.state.upload_service = upload_service
 
     register_exception_handlers(application)
 
     application.include_router(health.router)
+    application.include_router(remote.router)
     application.include_router(uploads.router)
     application.include_router(jobs.router)
     application.include_router(spaces.router)
 
-    @application.api_route("/vault/{space_id}/{file_path:path}", methods=["GET", "HEAD"], tags=["vault"])
+    @application.api_route(
+        "/vault/{space_id}/{file_path:path}", methods=["GET", "HEAD"], tags=["vault"],
+        dependencies=[Depends(require_vault_access)],
+    )
     def serve_vault_file(space_id: str, file_path: str, request: Request) -> FileResponse:
         if _has_raw_traversal(request):
             raise KeepSpaceError(

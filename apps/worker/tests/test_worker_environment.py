@@ -45,9 +45,10 @@ def test_lan_ip_skips_vpn_and_virtual_adapters(monkeypatch):
     assert pairing.detect_lan_ip() == "192.168.7.42"
 
     def local(host):
-        return pairing.is_localhost_request(SimpleNamespace(client=SimpleNamespace(host=host)))
+        return pairing.is_localhost_request(SimpleNamespace(client=SimpleNamespace(host=host), headers={}))
 
-    assert local("192.168.7.42") and local("::ffff:192.168.7.42") and local("fe80::abc")
+    assert local("127.0.0.1") and local("::1")
+    assert not local("192.168.7.42") and not local("::ffff:192.168.7.42") and not local("fe80::abc")
     assert not local("192.168.7.43") and not local("192.168.0.5")
 
 
@@ -59,8 +60,8 @@ def test_telemetry_prime_cache_and_ascii_banner(tmp_path, monkeypatch):
     monkeypatch.setattr(pairing.psutil, "cpu_percent", cpu)
     monkeypatch.setattr(pairing, "detect_lan_ip", lan)
     monkeypatch.setattr(pairing, "detect_gpu_info", lambda: "CPU")
-    monkeypatch.setattr(pairing, "detect_tailscale_ip", lambda: "100.64.1.2")
     manager = pairing.PairingManager(make_settings(tmp_path, print_qr_on_startup=True, port=8765))
+    monkeypatch.setattr(manager.remote_access.tailscale, "detect", lambda: "100.64.1.2")
     assert cpu.call_count == 1
     first = manager.build_pairing_info()
     assert first.cpu_percent == 15.0

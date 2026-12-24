@@ -29,6 +29,7 @@ import type {
   UploadStatusResponse,
 } from '../types/contracts';
 import type { NodeCredentials } from '../types/local';
+import { hmacSha256Hex } from '../utils/sha256';
 
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const PAIRING_TIMEOUT_MS = 3000;
@@ -82,6 +83,18 @@ export class ApiClient {
   resolve(path: string): string {
     if (/^https?:\/\//i.test(path)) return path;
     return `${this.baseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
+  }
+
+  /**
+   * Time-limited HMAC-SHA256 signed `/vault/*` URL for WebView online loading without exposing
+   * the master token in query strings (docs/CONTRACTS.md §2).
+   */
+  signedVaultUrl(spaceId: string, relPath: string, ttlSec = 3600): string {
+    const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const exp = Math.floor(Date.now() / 1000) + ttlSec;
+    const sig = hmacSha256Hex(this.token, `${spaceId}/${normalizedRel}:${exp}`);
+    const encodedRel = normalizedRel.split('/').map(encodeURIComponent).join('/');
+    return `${this.baseUrl}/vault/${encodeURIComponent(spaceId)}/${encodedRel}?exp=${exp}&sig=${sig}`;
   }
 
   authHeaders(): Record<string, string> {

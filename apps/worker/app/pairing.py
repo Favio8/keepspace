@@ -7,11 +7,14 @@ import io
 import json
 import logging
 import platform
+import re
 import secrets
 import shutil
 import socket
 import subprocess
 import threading
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address
 from pathlib import Path
@@ -26,12 +29,19 @@ from app.config import Settings
 from app.engines.colab_engine import colab_available
 from app.errors import KeepSpaceError
 from app.media import resolve_binary
-from app.schemas import PairingInfoResponse
+from app.remote_access import RemoteAccessManager, normalize_url
+from app.schemas import NodeEndpoint, PairingInfoResponse
 from app.vault import atomic_write_bytes
 
 logger = logging.getLogger("keepspace.pairing")
 
 LOCALHOST_CLIENTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+PROXY_HEADERS = frozenset({
+    "cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host",
+    "x-forwarded-proto", "x-real-ip", "forwarded",
+})
+LOOPBACK_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?|::1", re.I)
+VAULT_COOKIE = "ks_vault_session"
 VIRTUAL_GPU_KEYWORDS = (
     "idddesk",
     "gameviewer",
@@ -219,11 +229,41 @@ class _Telemetry:
     disk_total_bytes: int
 
 
+class AuthRateLimiter:
+    """Per-worker sliding window, with stale clients evicted in last-failure order."""
+
+    def __init__(self) -> None:
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def record_failure(self, ip: str) -> None:
+        with self._lock:
+            now = monotonic()
+            cutoff = now - 60
+            while self._failures and next(iter(self._failures.values()))[-1] <= cutoff:
+                self._failures.popitem(last=False)
+            attempts = self._failures.setdefault(ip, deque(maxlen=21))
+            self._failures.move_to_end(ip)
+            while attempts and attempts[0] <= cutoff:
+                attempts.popleft()
+            attempts.append(now)
+            if len(attempts) > 20:
+                raise KeepSpaceError(
+                    "ERR_RATE_LIMITED", "Too many failed authentication attempts, please wait", 429,
+                )
+
+    def clear(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
 class PairingManager:
     """Manages pairing token persistence, telemetry info, and auth checks."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, remote_access: RemoteAccessManager | None = None) -> None:
         self.settings = settings
+        self.remote_access = remote_access or RemoteAccessManager(settings)
+        self.rate_limiter = AuthRateLimiter()
         self._token: str | None = None
         self._telemetry_lock = threading.Lock()
         self._telemetry: _Telemetry | None = None
@@ -291,10 +331,23 @@ class PairingManager:
         port = self.settings.port
         base_url = f"http://{lan_ip}:{port}"
         node_name = self.node_name
+        remote = self.remote_access.status()
+        endpoints = [NodeEndpoint(kind="lan", url=base_url, label="家庭局域网")]
+        seen = {normalize_url(base_url)}
+        for kind, url, label in (
+            ("tailscale", remote.tailscale_url, "Tailscale 远程"),
+            ("tunnel", remote.tunnel_url if remote.tunnel_state == "running" else None, "Cloudflare 远程隧道"),
+            ("custom", remote.custom_url, "自定义远程地址"),
+        ):
+            normalized = normalize_url(url)
+            if normalized and normalized not in seen:
+                endpoints.append(NodeEndpoint(kind=kind, url=url, label=label))
+                seen.add(normalized)
         qr_obj = {
             "type": "keepspace_pair",
-            "version": 1,
+            "version": 2,
             "url": base_url,
+            "endpoints": [{"kind": e.kind, "url": e.url} for e in endpoints],
             "token": self.token,
             "node_name": node_name,
         }
@@ -309,6 +362,8 @@ class PairingManager:
             base_url=base_url,
             token=self.token,
             qr_payload=qr_payload,
+            endpoints=endpoints,
+            remote=remote,
             engine=self.settings.reconstruction_engine,
             mock_mode=self.settings.reconstruction_engine == "mock",
             available_engines=self.available_engines(),
@@ -323,7 +378,7 @@ class PairingManager:
 
     def print_startup_banner(self) -> None:
         info = self.build_pairing_info()
-        tailscale_ip = detect_tailscale_ip()
+        tailscale_ip = info.remote.tailscale_ip
         banner = [
             "",
             "=" * 60,
@@ -353,7 +408,24 @@ class PairingManager:
     def verify_token(self, candidate: str | None) -> bool:
         if not candidate:
             return False
-        return hmac.compare_digest(candidate.strip(), self.token)
+        return hmac.compare_digest(candidate.strip().encode(), self.token.encode())
+
+    @property
+    def vault_session(self) -> str:
+        return hmac.new(self.token.encode(), b"keepspace-vault-session-v1", "sha256").hexdigest()
+
+    def verify_vault_signature(self, request: Request, space_id: str, file_path: str) -> bool:
+        exp = request.query_params.get("exp", "")
+        sig = request.query_params.get("sig", "")
+        if not re.fullmatch(r"[0-9]{1,11}", exp) or not re.fullmatch(r"[0-9a-f]{64}", sig):
+            return False
+        now = int(time.time())
+        if not now - 30 <= int(exp) <= now + 7 * 86400:
+            return False
+        relative = file_path.replace("\\", "/").lstrip("/")
+        message = f"{space_id}/{relative}:{int(exp)}".encode("utf-8")
+        expected = hmac.new(self.token.encode("utf-8"), message, "sha256").hexdigest()
+        return hmac.compare_digest(sig, expected)
 
 
 def extract_request_token(request: Request) -> str | None:
@@ -367,12 +439,44 @@ def extract_request_token(request: Request) -> str | None:
     return None
 
 
-def is_localhost_request(request: Request) -> bool:
-    host = request.client.host if request.client else ""
-    if host in LOCALHOST_CLIENTS:
-        return True
-    client_ip = _normalize_ip(host)
-    return client_ip is not None and any(client_ip == ip for _, ip in _active_addresses())
+def is_direct_localhost_request(request: Request) -> bool:
+    headers = request.headers
+    if any(name in headers for name in PROXY_HEADERS):
+        return False
+    client = request.client.host if request.client else ""
+    if client not in LOCALHOST_CLIENTS:
+        return False
+    if client != "testclient" and "host" in headers and not LOOPBACK_HOST.fullmatch(headers["host"]):
+        return False
+    # A third-party page can reach loopback through the browser under wildcard CORS.
+    origin = headers.get("origin")
+    if origin is not None:
+        scheme, _, authority = origin.partition("://")
+        if scheme not in ("http", "https") or not LOOPBACK_HOST.fullmatch(authority):
+            return False
+    return True
+
+
+is_localhost_request = is_direct_localhost_request
+
+
+def require_direct_localhost(request: Request) -> None:
+    if not is_direct_localhost_request(request):
+        raise KeepSpaceError(
+            "ERR_FORBIDDEN", "This control endpoint is restricted to direct localhost access", 403,
+        )
+
+
+def _check_access(request: Request, valid: bool) -> None:
+    pairing: PairingManager = request.app.state.pairing
+    if not is_direct_localhost_request(request):
+        ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
+        if valid:
+            pairing.rate_limiter.clear(ip)
+        else:
+            pairing.rate_limiter.record_failure(ip)
+    if not valid:
+        raise KeepSpaceError("ERR_UNAUTHORIZED", "Missing or invalid X-KeepSpace-Token", 401)
 
 
 def require_auth(request: Request) -> None:
@@ -380,26 +484,24 @@ def require_auth(request: Request) -> None:
     pairing: PairingManager = request.app.state.pairing
     if not pairing.settings.require_auth:
         return
-    token = extract_request_token(request)
-    if not pairing.verify_token(token):
-        raise KeepSpaceError(
-            code="ERR_UNAUTHORIZED",
-            message="Missing or invalid X-KeepSpace-Token",
-            status_code=401,
-        )
+    _check_access(request, pairing.verify_token(extract_request_token(request)))
 
 
 def require_pairing_access(request: Request) -> None:
     """Allow localhost access to /api/pairing/info without token; require token remotely."""
+    if not is_direct_localhost_request(request):
+        require_auth(request)
+
+
+def require_vault_access(request: Request, space_id: str, file_path: str) -> None:
     pairing: PairingManager = request.app.state.pairing
-    if not pairing.settings.require_auth:
+    cfg = pairing.settings
+    if not cfg.require_auth or not cfg.require_vault_auth or is_direct_localhost_request(request):
         return
-    if is_localhost_request(request):
-        return
-    token = extract_request_token(request)
-    if not pairing.verify_token(token):
-        raise KeepSpaceError(
-            code="ERR_UNAUTHORIZED",
-            message="Remote access to /api/pairing/info requires X-KeepSpace-Token",
-            status_code=401,
-        )
+    cookie = request.cookies.get(VAULT_COOKIE, "")
+    valid = (
+        pairing.verify_token(extract_request_token(request))
+        or (cookie.isascii() and hmac.compare_digest(cookie, pairing.vault_session))
+        or pairing.verify_vault_signature(request, space_id, file_path)
+    )
+    _check_access(request, valid)

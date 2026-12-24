@@ -233,9 +233,10 @@ vault/
   - Alias accepted: `Authorization: Bearer <token>`
   - Unauthenticated routes:
     - `GET /api/health` (always public)
-    - `GET /api/pairing/info` (allowed without token **only** from localhost `127.0.0.1` / `::1` / `testclient` so the local Desktop Console can bootstrap and show the pairing QR code; remote LAN clients MUST pass a valid `X-KeepSpace-Token` or receive `401`)
-    - `GET /vault/*` (static asset serving with CORS enabled; path traversal strictly forbidden)
-  - All other `/api/*` routes MUST validate the token when `REQUIRE_AUTH=true` (default `true`). Invalid or missing token returns HTTP `401` with `ERR_UNAUTHORIZED`.
+    - `GET /api/pairing/info` (allowed without token **only** from **direct** localhost `127.0.0.1` / `::1` / `testclient` with NO proxy headers such as `CF-Connecting-IP`, `CF-Ray`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded` and a loopback `Host` header; proxied/remote/LAN clients MUST pass a valid `X-KeepSpace-Token` or receive `401`)
+    - `GET /vault/*` (static asset serving with CORS enabled; path traversal strictly forbidden. Allowed without token from **direct** localhost when `REQUIRE_VAULT_AUTH=true`; all non-localhost or proxied requests MUST authenticate via any of: `X-KeepSpace-Token` / `Authorization: Bearer <token>` header, valid `ks_vault_session` HttpOnly cookie issued by `/api/pairing/info`, or valid time-limited HMAC-SHA256 query signature `?exp=<unix_sec>&sig=<hex>` where `sig = HMAC-SHA256(token, "{space_id}/{normalized_rel_path}:{exp}")` in lowercase hex)
+  - All other `/api/*` routes MUST validate the token when `REQUIRE_AUTH=true` (default `true`). Invalid or missing token returns HTTP `401` with `ERR_UNAUTHORIZED`. Repeated failed auth attempts from the same client IP (>20 per 60s) return HTTP `429` with `ERR_RATE_LIMITED`.
+  - Local-only host control routes (`/api/remote/tunnel/*`, `/api/remote/cloudflared/install`, `PATCH /api/remote/settings`) require **direct** localhost access (no proxy headers); remote or proxied callers receive HTTP `403` with `ERR_FORBIDDEN`.
 
 ### 2.1 Standard Error Envelope
 
@@ -255,6 +256,8 @@ Every 4xx/5xx API error MUST return:
 | Code | HTTP Status | Meaning |
 | :--- | :---: | :--- |
 | `ERR_UNAUTHORIZED` | 401 | Missing or invalid `X-KeepSpace-Token` |
+| `ERR_FORBIDDEN` | 403 | Localhost-only host control endpoint called remotely or through a proxy |
+| `ERR_RATE_LIMITED` | 429 | Too many failed authentication attempts from client IP |
 | `ERR_NOT_FOUND` | 404 | Space, job, upload session, or file not found |
 | `ERR_SPACE_BUSY` | 409 | Space has an active reconstruction job and cannot be deleted or duplicated |
 | `ERR_INSUFFICIENT_DISK` | 507 | Free disk space `< 3 * total_size` |
@@ -283,7 +286,9 @@ Response `200 OK`:
 ```
 
 #### `GET /api/pairing/info`
-Response `200 OK`:
+Also sets `Set-Cookie: ks_vault_session=<hmac>; HttpOnly; SameSite=Lax; Path=/vault` (plus `Secure` when served over HTTPS / `X-Forwarded-Proto: https`) so authenticated browser sessions can load `/vault/*` images, audio, and splats cleanly.
+
+Response `200 OK` (additive backward-compatible fields `endpoints` and `remote`):
 ```json
 {
   "node_name": "DESKTOP-KEEPSPACE",
@@ -291,7 +296,24 @@ Response `200 OK`:
   "port": 8787,
   "base_url": "http://192.168.1.42:8787",
   "token": "ks_xxxxxxxxxxxxxxxx",
-  "qr_payload": "{\"type\":\"keepspace_pair\",\"version\":1,\"url\":\"http://192.168.1.42:8787\",\"token\":\"ks_xxxxxxxxxxxxxxxx\",\"node_name\":\"DESKTOP-KEEPSPACE\"}",
+  "qr_payload": "{\"type\":\"keepspace_pair\",\"version\":2,\"url\":\"http://192.168.1.42:8787\",\"endpoints\":[{\"kind\":\"lan\",\"url\":\"http://192.168.1.42:8787\"},{\"kind\":\"tailscale\",\"url\":\"http://100.88.12.34:8787\"}],\"token\":\"ks_xxxxxxxxxxxxxxxx\",\"node_name\":\"DESKTOP-KEEPSPACE\"}",
+  "endpoints": [
+    { "kind": "lan", "url": "http://192.168.1.42:8787", "label": "家庭局域网" },
+    { "kind": "tailscale", "url": "http://100.88.12.34:8787", "label": "Tailscale 远程" },
+    { "kind": "tunnel", "url": "https://warm-cedar-42.trycloudflare.com", "label": "Cloudflare 远程隧道" }
+  ],
+  "remote": {
+    "tailscale_ip": "100.88.12.34",
+    "tailscale_url": "http://100.88.12.34:8787",
+    "tunnel_state": "stopped",
+    "tunnel_mode": "quick",
+    "tunnel_url": null,
+    "custom_url": null,
+    "cloudflared_available": false,
+    "keep_awake": true,
+    "vault_auth_enforced": true,
+    "last_error": null
+  },
   "engine": "mock",
   "mock_mode": true,
   "available_engines": ["mock", "brush"],
@@ -304,6 +326,16 @@ Response `200 OK`:
   "version": "1.0.0"
 }
 ```
+- `NodeEndpoint.kind`: `"usb" | "lan" | "tailscale" | "tunnel" | "custom"`.
+- `RemoteAccessStatus.tunnel_state`: `"stopped" | "starting" | "running" | "error"`.
+- `RemoteAccessStatus.tunnel_mode`: `"quick" | "named"`.
+
+#### Remote Access & Keep-Awake Control Endpoints (`/api/remote/*`)
+- `GET /api/remote/status` (requires auth or direct localhost) → returns `RemoteAccessStatus`.
+- `POST /api/remote/tunnel/start` (strict **direct localhost** only, else `403 ERR_FORBIDDEN`) → starts Cloudflare Tunnel (`quick` or `named` if `CLOUDFLARE_TUNNEL_TOKEN` + `REMOTE_PUBLIC_URL` configured) and returns updated `RemoteAccessStatus`.
+- `POST /api/remote/tunnel/stop` (strict **direct localhost** only) → stops Cloudflare Tunnel and returns updated `RemoteAccessStatus`.
+- `POST /api/remote/cloudflared/install` (strict **direct localhost** only) → downloads official `cloudflared` binary into `tools/cloudflared/` and returns updated `RemoteAccessStatus`.
+- `PATCH /api/remote/settings` (strict **direct localhost** only) → body `{ "keep_awake"?: boolean, "auto_start_tunnel"?: boolean }` → applies immediately, persists to `data/remote_settings.json`, returns updated `RemoteAccessStatus`.
 
 ### 2.3 Chunked Resumable Upload Endpoints
 

@@ -34,11 +34,13 @@ import { toApiError } from '../services/apiClient';
 import {
   checkNode,
   getClient,
+  isHomeEndpointKind,
   isOnline,
   nodeStore,
   prefsStore,
   setGyroParallax,
   setNodeDetailActive,
+  setWifiOnlyUpload,
   testAndSaveConnection,
   unpair,
 } from '../services/nodeService';
@@ -47,9 +49,18 @@ import { useStore } from '../state/store';
 import { dirtySpaceIds, listPendingSync } from '../storage/database';
 import { deleteSpaceAssets, listCachedSpaces, readManifest } from '../storage/localVault';
 import { colors, mono, radius, shadow, spacing, TOUCH_MIN, type } from '../theme/tokens';
+import type { EndpointKind, NodeEndpoint } from '../types/contracts';
 import type { CachedSpaceInfo } from '../types/local';
 import { formatBytes, formatDateTime } from '../utils/format';
-import { isValidBaseUrl, type ParsedPairing } from '../utils/pairing';
+import { isValidBaseUrl, normalizeBaseUrl, type ParsedPairing } from '../utils/pairing';
+
+const ENDPOINT_LABEL: Record<EndpointKind, string> = {
+  usb: 'USB 直连',
+  lan: '家庭局域网',
+  tailscale: 'Tailscale',
+  tunnel: '远程隧道',
+  custom: '自定义地址',
+};
 
 export interface NodeSettingsScreenProps {
   active: boolean;
@@ -139,6 +150,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const clearance = useTabBarClearance();
   const node = useStore(nodeStore);
   const gyro = useStore(prefsStore, (s) => s.gyroParallax);
+  const wifiOnly = useStore(prefsStore, (s) => s.wifiOnlyUpload);
   const sync = useStore(syncStore, (s) => ({ vaultVersion: s.vaultVersion, syncing: s.syncing, lastSyncAt: s.lastSyncAt }));
 
   const [url, setUrl] = useState('');
@@ -204,7 +216,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     if (active) void reloadCache();
   }, [active, reloadCache, sync.vaultVersion]);
 
-  const connect = useCallback(async (rawUrl: string, rawToken: string) => {
+  const connect = useCallback(async (rawUrl: string, rawToken: string, extraEndpoints?: NodeEndpoint[]) => {
     setFormError(null);
     if (!isValidBaseUrl(rawUrl)) {
       setFormError('请输入有效地址，例如 http://192.168.1.42:8787');
@@ -216,7 +228,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     }
     setTesting(true);
     try {
-      const info = await testAndSaveConnection(rawUrl, rawToken);
+      const info = await testAndSaveConnection(rawUrl, rawToken, extraEndpoints);
       setManualOpen(false);
       showToast(`已连接 ${info.node_name}`, {
         tone: 'success',
@@ -227,7 +239,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     } catch (e) {
       const err = toApiError(e);
       if (err.isNetwork) {
-        setFormError('3 秒内未连上电脑：请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接。离线空间仍可正常浏览。');
+        setFormError('未能连上电脑：请确认手机与电脑在同一 Wi-Fi，或已开启远程连接。离线空间仍可正常浏览。');
       } else if (err.code === 'ERR_UNAUTHORIZED') {
         setFormError('配对码无效或已过期，请在电脑上重新生成配对码');
       } else {
@@ -244,7 +256,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     setScanning(false);
     setUrl(p.url);
     setToken(p.token);
-    void connect(p.url, p.token);
+    void connect(p.url, p.token, p.endpoints);
   };
 
   const confirmUnpair = (): void => {
@@ -424,9 +436,11 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   };
 
   const statusLabel = testing
-    ? '正在测试连接（3 秒）…'
+    ? '正在测试连接…'
     : node.connection === 'online'
-      ? '在线'
+      ? isHomeEndpointKind(node.activeKind) || node.activeKind === null
+        ? '在线 · 家庭高速'
+        : '在线 · 远程连接'
       : node.connection === 'checking'
         ? '连接中…'
         : node.connection === 'offline'
@@ -647,6 +661,20 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               thumbColor={gyro ? colors.amber : colors.card}
             />
           </View>
+          <View style={styles.divider} />
+          <View style={styles.prefRow}>
+            <Ionicons name="wifi-outline" size={18} color={colors.stone} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.prefTitle}>仅在家中 Wi-Fi 自动上传</Text>
+              <Text style={styles.prefSub}>出门拍完先存手机，回家再高速上传；也可随时手动远程上传</Text>
+            </View>
+            <Switch
+              value={wifiOnly}
+              onValueChange={(v) => void setWifiOnlyUpload(v)}
+              trackColor={{ false: colors.border, true: colors.amberMuted }}
+              thumbColor={wifiOnly ? colors.amber : colors.card}
+            />
+          </View>
         </Section>
 
         {/* Offline cache */}
@@ -752,7 +780,31 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             </Pressable>
             {techOpen ? (
               <View style={styles.card}>
-                {node.creds ? <KV k="节点地址" v={node.creds.baseUrl} /> : null}
+                {node.creds ? <KV k="当前地址" v={node.creds.baseUrl} /> : null}
+                {node.creds?.endpoints && node.creds.endpoints.length > 0 ? (
+                  <View style={styles.endpointList}>
+                    <Text style={styles.endpointHeading}>已保存连接线路</Text>
+                    {node.creds.endpoints.map((ep) => {
+                      const isActive =
+                        online && node.creds !== null && normalizeBaseUrl(ep.url) === normalizeBaseUrl(node.creds.baseUrl);
+                      return (
+                        <View key={`${ep.kind}:${ep.url}`} style={styles.endpointRow}>
+                          <Text style={styles.endpointKind} numberOfLines={1}>
+                            {ENDPOINT_LABEL[ep.kind]}
+                          </Text>
+                          <Text style={styles.endpointUrl} numberOfLines={1} ellipsizeMode="middle" selectable>
+                            {ep.url}
+                          </Text>
+                          {isActive ? (
+                            <View style={styles.activePill}>
+                              <Text style={styles.activePillText}>当前</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
                 {pairing ? (
                   <>
                     <Meter label="CPU" value={pairing.cpu_percent} detail={`${pairing.cpu_percent.toFixed(1)}%`} />
@@ -893,6 +945,18 @@ const styles = StyleSheet.create({
   kv: { flexDirection: 'row', gap: spacing.md },
   kvKey: { width: 64, fontSize: 12, color: colors.stone },
   kvVal: { ...mono, flex: 1, minWidth: 0, fontSize: 12, color: colors.ink },
+  endpointList: { gap: spacing.xs },
+  endpointHeading: { fontSize: 12, fontWeight: '600', color: colors.stone },
+  endpointRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  endpointKind: { width: 64, fontSize: 11, color: colors.stone },
+  endpointUrl: { ...mono, flex: 1, minWidth: 0, fontSize: 11, color: colors.ink },
+  activePill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radius.sm,
+    backgroundColor: colors.onlineSoft,
+  },
+  activePillText: { fontSize: 10, fontWeight: '700', color: colors.online },
   stale: { ...type.caption },
   empty: { ...type.caption, fontSize: 13 },
   prefRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },

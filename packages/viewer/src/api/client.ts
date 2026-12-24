@@ -15,6 +15,8 @@ import type {
   JobStatus,
   PairingInfo,
   ReconstructRequest,
+  RemoteAccessStatus,
+  RemoteSettingsPatch,
   SpaceDetail,
   SpacePatch,
   SpaceSummary,
@@ -172,7 +174,13 @@ export class ApiClient {
     opts.signal?.addEventListener("abort", onAbort);
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, { method: opts.method ?? "GET", headers, body, signal: ctrl.signal });
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method: opts.method ?? "GET",
+        headers,
+        body,
+        credentials: "same-origin",
+        signal: ctrl.signal,
+      });
     } catch (err) {
       const aborted = opts.signal?.aborted;
       throw new ApiError(0, aborted ? "ERR_ABORTED" : "ERR_OFFLINE", aborted ? "Request aborted" : `Worker unreachable (${String(err)})`);
@@ -202,6 +210,23 @@ export class ApiClient {
   }
   pairingInfo(): Promise<PairingInfo> {
     return this.request("/api/pairing/info", { timeoutMs: 5000 });
+  }
+
+  // ---- Remote access & keep-awake (CONTRACTS §2.2) ----
+  remoteStatus(): Promise<RemoteAccessStatus> {
+    return this.request("/api/remote/status", { timeoutMs: 5000 });
+  }
+  startTunnel(): Promise<RemoteAccessStatus> {
+    return this.request("/api/remote/tunnel/start", { method: "POST", timeoutMs: 35_000 });
+  }
+  stopTunnel(): Promise<RemoteAccessStatus> {
+    return this.request("/api/remote/tunnel/stop", { method: "POST", timeoutMs: 15_000 });
+  }
+  installCloudflared(): Promise<RemoteAccessStatus> {
+    return this.request("/api/remote/cloudflared/install", { method: "POST", timeoutMs: 180_000 });
+  }
+  updateRemoteSettings(patch: RemoteSettingsPatch): Promise<RemoteAccessStatus> {
+    return this.request("/api/remote/settings", { method: "PATCH", json: patch, timeoutMs: 10_000 });
   }
 
   // ---- Spaces ----

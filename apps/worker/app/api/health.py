@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 
 from app import __version__
-from app.pairing import PairingManager, require_pairing_access
+from app.pairing import VAULT_COOKIE, PairingManager, require_pairing_access
 from app.schemas import HealthResponse, PairingInfoResponse
 
 router = APIRouter(prefix="/api", tags=["health"])
@@ -27,6 +27,11 @@ def get_health(request: Request) -> HealthResponse:
     response_model=PairingInfoResponse,
     dependencies=[Depends(require_pairing_access)],
 )
-def get_pairing_info(request: Request) -> PairingInfoResponse:
+def get_pairing_info(request: Request, response: Response) -> PairingInfoResponse:
     pairing: PairingManager = request.app.state.pairing
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        VAULT_COOKIE, pairing.vault_session, httponly=True, secure=secure, samesite="lax", path="/vault",
+    )
     return pairing.build_pairing_info()

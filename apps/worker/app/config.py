@@ -46,7 +46,15 @@ class Settings(BaseSettings):
 
     # Security & pairing
     require_auth: bool = Field(default=True)
+    require_vault_auth: bool = True
     pairing_token: str | None = Field(default=None)
+
+    # Remote access and Windows power management
+    cloudflared_path: str = "cloudflared"
+    cloudflare_tunnel_token: str | None = Field(default=None, repr=False)
+    remote_public_url: str | None = None
+    auto_start_tunnel: bool = False
+    keep_awake: bool = True
 
     # Demo seeding
     seed_demo_scene: bool = Field(default=True)

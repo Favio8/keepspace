@@ -34,7 +34,7 @@ import { isoWithOffset } from '../utils/format';
 import { uuid } from '../utils/ids';
 import { Sha256 } from '../utils/sha256';
 import { toApiError, type ApiClient } from './apiClient';
-import { checkNode, getClient, isOnline, onNodeOnline } from './nodeService';
+import { checkNode, getClient, isOnHomeNetwork, isOnline, onNodeOnline, prefsStore } from './nodeService';
 
 const CAPTURE_DIR = `${FileSystem.documentDirectory ?? 'file:///'}captures/`;
 /** Read granularity: small enough that one slice (decode + hash) never blocks a frame for long. */
@@ -198,10 +198,13 @@ export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask>
 
 const cancelled = new Set<string>();
 const pauseRequested = new Set<string>();
+const allowRemoteOnce = new Set<string>();
 let running = false;
 
 /** `error` marker for a user-initiated pause: such tasks are NOT auto-resumed when the node comes back. */
 export const MANUAL_PAUSE = '已手动暂停';
+/** `error` marker for tasks held while on a remote route with `仅在家中 Wi-Fi 自动上传` enabled. */
+export const REMOTE_HOLD = '等待回到家中 Wi-Fi 自动上传';
 
 class PausedError extends Error {}
 class HoldError extends Error {}
@@ -211,18 +214,26 @@ class RetryError extends Error {}
 class AlreadyCompletedError extends Error {}
 const missingRetries = new Map<string, number>();
 
+function canUploadTaskNow(task: UploadTask): boolean {
+  if (!isOnline()) return false;
+  if (isOnHomeNetwork()) return true;
+  if (!prefsStore.get().wifiOnlyUpload) return true;
+  return allowRemoteOnce.has(task.id);
+}
+
 function nextRunnable(): UploadTask | undefined {
   const online = isOnline();
-  return uploadStore
-    .get()
-    .tasks.find(
-      (t) =>
-        t.status === 'hashing' ||
-        t.status === 'pending' ||
-        t.status === 'uploading' ||
-        t.status === 'completing' ||
-        (t.status === 'paused' && online && t.error !== MANUAL_PAUSE),
-    );
+  return uploadStore.get().tasks.find((t) => {
+    if (t.status === 'hashing' || t.status === 'pending' || t.status === 'uploading' || t.status === 'completing') {
+      return true;
+    }
+    if (t.status === 'paused' && online) {
+      if (t.error === MANUAL_PAUSE) return false;
+      if (t.error === REMOTE_HOLD) return canUploadTaskNow(t);
+      return true;
+    }
+    return false;
+  });
 }
 
 export async function pump(): Promise<void> {
@@ -254,9 +265,15 @@ async function runTask(id: string): Promise<boolean> {
     }
     const client = getClient();
     if (!client || !isOnline()) throw new PausedError('等待节点连接');
+    if (!canUploadTaskNow(task)) {
+      // Park this task on remote routes without blocking other tasks that opted into remote upload.
+      await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
+      return true;
+    }
     await ensureSession(id, client);
     await uploadMissingChunks(id, client);
     await complete(id, client);
+    allowRemoteOnce.delete(id);
     return true;
   } catch (e) {
     if (e instanceof RetryError) return true;
@@ -461,6 +478,7 @@ async function markCancelled(id: string): Promise<void> {
 export async function pauseTask(id: string): Promise<void> {
   const task = current(id);
   if (!task || task.status === 'completing' || task.status === 'completed') return;
+  allowRemoteOnce.delete(id);
   if (uploadStore.get().activeId === id) {
     pauseRequested.add(id);
   } else if (task.status === 'hashing' || task.status === 'pending' || task.status === 'uploading' || task.status === 'paused') {
@@ -481,9 +499,23 @@ export async function resumeTask(id: string): Promise<void> {
   void pump();
 }
 
+/** One-time per-task override to upload immediately over a remote route (Tailscale / Tunnel). */
+export async function uploadNowRemote(id: string): Promise<void> {
+  const task = current(id);
+  if (!task || task.status === 'cancelled' || task.status === 'completed') return;
+  pauseRequested.delete(id);
+  allowRemoteOnce.add(id);
+  if (task.status === 'paused' || task.status === 'failed') {
+    await patchTask(id, { status: 'pending', error: null });
+  }
+  if (!isOnline()) await checkNode();
+  void pump();
+}
+
 export async function cancelTask(id: string): Promise<void> {
   const task = current(id);
   if (!task) return;
+  allowRemoteOnce.delete(id);
   if (uploadStore.get().activeId === id) {
     cancelled.add(id);
   } else {
@@ -493,6 +525,7 @@ export async function cancelTask(id: string): Promise<void> {
 
 export async function removeTask(id: string): Promise<void> {
   const task = current(id);
+  allowRemoteOnce.delete(id);
   if (uploadStore.get().activeId === id) cancelled.add(id);
   await deleteUploadTask(id);
   if (task) await deleteCapture(task);
@@ -540,6 +573,12 @@ export async function initUploadQueue(): Promise<void> {
   await sweepOrphanCaptures(tasks);
   onNodeOnline(() => {
     void pump();
+  });
+  let lastWifiOnly = prefsStore.get().wifiOnlyUpload;
+  prefsStore.subscribe(() => {
+    const next = prefsStore.get().wifiOnlyUpload;
+    if (lastWifiOnly && !next) void pump();
+    lastWifiOnly = next;
   });
   void pump();
 }

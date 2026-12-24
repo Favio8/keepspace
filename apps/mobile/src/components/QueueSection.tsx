@@ -12,7 +12,16 @@ import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { checkNode, isOnline } from '../services/nodeService';
 import { cancelJob } from '../services/syncService';
-import { MANUAL_PAUSE, pauseTask, removeTask, resumeTask, uploadPercent, uploadedBytes } from '../services/uploadQueue';
+import {
+  MANUAL_PAUSE,
+  REMOTE_HOLD,
+  pauseTask,
+  removeTask,
+  resumeTask,
+  uploadNowRemote,
+  uploadPercent,
+  uploadedBytes,
+} from '../services/uploadQueue';
 import { createStore, useStore } from '../state/store';
 import { getSetting, setSetting } from '../storage/database';
 import { colors, mono, radius, shadow, spacing, TOUCH_MIN } from '../theme/tokens';
@@ -103,22 +112,26 @@ function UploadCard({
   const pct = uploadPercent(task);
   const s = task.status;
   const manual = s === 'paused' && task.error === MANUAL_PAUSE;
-  /** Waiting on the network (not a user pause, not a failure). */
-  const netPaused = s === 'paused' && !manual;
+  const remoteHold = s === 'paused' && task.error === REMOTE_HOLD;
+  /** Waiting on the network (not a user pause, not remote Wi-Fi hold, not a failure). */
+  const netPaused = s === 'paused' && !manual && !remoteHold;
   const waitingForPair = !paired && s !== 'failed' && s !== 'completed' && !manual;
   const statusText = waitingForPair
     ? '尚未配对电脑 · 录像已安全保存在手机'
-    : s === 'paused'
-      ? manual
-        ? '已暂停'
-        : online
-          ? '已暂停 · 即将续传'
-          : '已暂停 · 等待网络'
-      : UPLOAD_LABEL[s];
+    : remoteHold
+      ? '已保存在手机 · 回到家中 Wi-Fi 自动上传'
+      : s === 'paused'
+        ? manual
+          ? '已暂停'
+          : online
+            ? '已暂停 · 即将续传'
+            : '已暂停 · 等待网络'
+        : UPLOAD_LABEL[s];
   const bytes = s === 'hashing' ? task.hashedBytes : uploadedBytes(task);
   const canPause = paired && (s === 'hashing' || s === 'pending' || s === 'uploading');
   const canResume = paired && (manual || (netPaused && online));
   const canReconnect = paired && netPaused && !online;
+  const canRemoteUpload = paired && remoteHold;
   const canRetry = paired && s === 'failed';
 
   const confirmRemove = (): void => {
@@ -149,19 +162,25 @@ function UploadCard({
           <Text style={styles.cardTitle} numberOfLines={1}>
             {task.title}
           </Text>
-          <Text style={[styles.status, { color: waitingForPair ? colors.stone : uploadColor(s) }]} numberOfLines={2}>
+          <Text
+            style={[
+              styles.status,
+              { color: waitingForPair ? colors.stone : remoteHold ? colors.amber : uploadColor(s) },
+            ]}
+            numberOfLines={2}
+          >
             {statusText}
           </Text>
         </View>
         <Text style={styles.pct}>{formatPercent(pct)}</Text>
       </View>
-      <ProgressBar value={pct} color={uploadColor(s)} />
+      <ProgressBar value={pct} color={remoteHold ? colors.amber : uploadColor(s)} />
       <View style={styles.metaRow}>
         <Text style={styles.metaMono}>
           {formatBytes(bytes)} / {formatBytes(task.totalSize)}
         </Text>
       </View>
-      {task.error && !manual && !waitingForPair ? (
+      {task.error && !manual && !remoteHold && !waitingForPair ? (
         <Text style={[styles.note, s === 'failed' && { color: colors.error }]} numberOfLines={2}>
           {task.error}
         </Text>
@@ -172,6 +191,14 @@ function UploadCard({
             <IconAction icon="qr-code-outline" label="去配对" tone="primary" onPress={onPair} />
           ) : null}
           {canPause ? <IconAction icon="pause" label="暂停" onPress={() => void pauseTask(task.id)} /> : null}
+          {canRemoteUpload ? (
+            <IconAction
+              icon="cloud-upload-outline"
+              label="立即远程上传"
+              tone="primary"
+              onPress={() => void uploadNowRemote(task.id)}
+            />
+          ) : null}
           {canReconnect ? <IconAction icon="refresh" label="重试连接" tone="primary" onPress={reconnect} /> : null}
           {canResume ? (
             <IconAction icon="play" label="继续" tone="primary" onPress={() => void resumeTask(task.id)} />

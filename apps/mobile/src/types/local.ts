@@ -1,12 +1,13 @@
 /**
  * Phone-local types (not part of the frozen cross-boundary contract).
  */
-import type { CapturePreset, EngineName, Manifest, SpaceLocation, SpaceSummary } from './contracts';
+import type { CapturePreset, EngineName, Manifest, NodeEndpoint, SpaceLocation, SpaceSummary } from './contracts';
 
 export interface NodeCredentials {
   baseUrl: string;
   token: string;
   nodeName: string | null;
+  endpoints?: NodeEndpoint[];
 }
 
 export type NodeConnection = 'unpaired' | 'checking' | 'online' | 'offline';
