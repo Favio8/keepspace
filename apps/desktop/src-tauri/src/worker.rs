@@ -18,8 +18,11 @@ use std::{
 
 const DEFAULT_PORT: u16 = 8787;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(32);
+const HUNG_GRACE: Duration = Duration::from_secs(3);
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug)]
 struct Runtime {
@@ -157,7 +160,11 @@ impl Runtime {
             ]);
         }
         let process = ManagedWorker::spawn(&self.python, &self.worker, log, &vars)?;
-        Ok(Child { process, secret })
+        Ok(Child {
+            process,
+            secret,
+            ready: false,
+        })
     }
 }
 
@@ -207,15 +214,33 @@ fn connect(port: u16, timeout: Duration) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
 }
 
+fn remaining_timeout(deadline: Instant) -> io::Result<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Worker request timed out",
+        ))
+    } else {
+        Ok(rem)
+    }
+}
+
 fn request(port: u16, text: &str, timeout: Duration) -> io::Result<Vec<u8>> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Worker request timed out",
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let mut stream = connect(port, timeout)?;
-    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+    stream.set_write_timeout(Some(remaining_timeout(deadline)?))?;
     stream.write_all(text.as_bytes())?;
     let mut response = vec![0; 16 * 1024];
     let mut used = 0;
     while used < response.len() {
-        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        stream.set_read_timeout(Some(remaining_timeout(deadline)?))?;
         let n = stream.read(&mut response[used..])?;
         if n == 0 {
             response.truncate(used);
@@ -229,24 +254,44 @@ fn request(port: u16, text: &str, timeout: Duration) -> io::Result<Vec<u8>> {
 fn healthy(port: u16, timeout: Duration) -> bool {
     request(
         port,
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         timeout,
     )
     .is_ok_and(|response| parse_health_response(&response))
 }
 
 fn shutdown_request(port: u16, secret: &str) -> String {
-    format!("POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-KeepSpace-Shutdown-Secret: {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    format!("POST /api/internal/shutdown HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-KeepSpace-Shutdown-Secret: {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    let backup = PathBuf::from(backup);
+    let _ = fs::remove_file(&backup);
+    let _ = fs::rename(path, &backup);
 }
 
 struct Child {
     process: ManagedWorker,
     secret: String,
+    ready: bool,
 }
 
 impl Child {
     // Keep the Job handle alive until both the venv launcher and server are gone.
     fn shutdown(self, port: u16, grace: Duration) -> bool {
+        if !self.ready {
+            // Never passed health check; skip the 32s HTTP graceful shutdown loop.
+            drop(self.process);
+            return true;
+        }
         let deadline = Instant::now() + grace;
         let mut delivered = false;
         loop {
@@ -294,6 +339,7 @@ pub struct WorkerSupervisor {
     current: Mutex<WorkerState>,
     control: Sender<Action>,
     restarting: AtomicBool,
+    restart_requested: AtomicBool,
     quitting: AtomicBool,
     pub finished: AtomicBool,
 }
@@ -338,6 +384,7 @@ impl WorkerSupervisor {
                     port,
                 }),
                 restarting: AtomicBool::new(true),
+                restart_requested: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
             },
@@ -355,7 +402,7 @@ impl WorkerSupervisor {
             // Pairing may run cold hardware probes. Never log its token or cookie.
             let response = request(
                 self.port,
-                "GET /api/pairing/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                "GET /api/pairing/info HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
                 Duration::from_secs(15),
             );
             if let Some(path) = response
@@ -390,12 +437,20 @@ impl WorkerSupervisor {
     }
 
     pub fn restart(&self) -> io::Result<()> {
-        if !self.quitting.load(Ordering::Acquire) && !self.restarting.swap(true, Ordering::AcqRel) {
+        if self.quitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.restart_requested.store(true, Ordering::SeqCst);
+        if !self.restarting.swap(true, Ordering::SeqCst) {
             self.control
                 .send(Action::Restart)
                 .map_err(io::Error::other)?;
         }
         Ok(())
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
     }
 
     pub fn quit(&self) {
@@ -419,12 +474,15 @@ impl WorkerSupervisor {
                 ),
             ));
         }
-        if self.quitting.load(Ordering::Acquire) {
+        if self.quitting.load(Ordering::Acquire) || self.restart_requested.load(Ordering::Acquire) {
             return Ok(());
         }
+        rotate_log_if_needed(&self.log_path, MAX_LOG_BYTES);
         let managed = child.insert(runtime.spawn(self.port, self.open_log()?)?);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.quitting.load(Ordering::Acquire) {
+        while !self.quitting.load(Ordering::Acquire)
+            && !self.restart_requested.load(Ordering::Acquire)
+        {
             if let Some(code) = managed.process.try_wait()? {
                 return Err(io::Error::other(format!(
                     "算力节点启动失败（退出码 {code}），请查看运行日志。"
@@ -438,6 +496,7 @@ impl WorkerSupervisor {
                 ));
             }
             if healthy(self.port, PROBE_TIMEOUT.min(remaining)) {
+                managed.ready = true;
                 return Ok(());
             }
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -446,9 +505,16 @@ impl WorkerSupervisor {
     }
 
     fn stop(&self, child: &mut Option<Child>) {
+        self.stop_with_grace(child, GRACE);
+    }
+
+    fn stop_with_grace(&self, child: &mut Option<Child>, grace: Duration) {
         if let Some(child) = child.take() {
-            if !child.shutdown(self.port, GRACE) {
-                self.report("算力节点未在 15 秒内退出，已关闭进程组。请检查云端 GPU 状态。");
+            if !child.shutdown(self.port, grace) {
+                self.report(format!(
+                    "算力节点未在 {} 秒内退出，已关闭进程组。请检查云端 GPU 状态。",
+                    grace.as_secs()
+                ));
             }
         }
     }
@@ -475,18 +541,35 @@ impl WorkerSupervisor {
             if self.quitting.load(Ordering::Acquire) {
                 break;
             }
+            self.restart_requested.store(false, Ordering::SeqCst);
             let result = self.ensure_running(&mut child);
             if self.quitting.load(Ordering::Acquire) {
                 break;
             }
-            self.restarting.store(false, Ordering::Release);
+            if self.restart_requested.swap(false, Ordering::SeqCst) {
+                self.stop(&mut child);
+                continue 'launch;
+            }
+            if result.is_err() {
+                self.stop(&mut child);
+            }
+            if self.quitting.load(Ordering::Acquire) {
+                break;
+            }
+            self.restarting.store(false, Ordering::SeqCst);
+            if self.restart_requested.load(Ordering::SeqCst)
+                && !self.restarting.swap(true, Ordering::SeqCst)
+            {
+                self.restart_requested.store(false, Ordering::SeqCst);
+                continue 'launch;
+            }
+            let mut is_ready = result.is_ok();
             match result {
                 Ok(()) => publish("ready", None),
-                Err(err) => {
-                    publish("error", Some(err.to_string()));
-                    self.stop(&mut child);
-                }
+                Err(err) => publish("error", Some(err.to_string())),
             }
+            let mut tick: u32 = 0;
+            let mut health_failures: u32 = 0;
             loop {
                 match rx.recv_timeout(Duration::from_secs(8)) {
                     Ok(Action::Quit) | Err(RecvTimeoutError::Disconnected) => break 'launch,
@@ -497,14 +580,46 @@ impl WorkerSupervisor {
                                 Ok(None) => (),
                                 Ok(Some(code)) => {
                                     child.take();
+                                    is_ready = false;
                                     publish(
                                         "error",
                                         Some(format!(
                                             "算力节点意外退出（{code}），请重启算力节点。"
                                         )),
                                     );
+                                    continue;
                                 }
-                                Err(err) => publish("error", Some(err.to_string())),
+                                Err(err) => {
+                                    self.stop(&mut child);
+                                    is_ready = false;
+                                    publish("error", Some(err.to_string()));
+                                    continue;
+                                }
+                            }
+                        }
+                        if !is_ready {
+                            continue;
+                        }
+                        tick = tick.wrapping_add(1);
+                        if tick % 3 == 0 {
+                            if healthy(self.port, LIVENESS_TIMEOUT) {
+                                health_failures = 0;
+                            } else {
+                                health_failures += 1;
+                                if health_failures >= 2 {
+                                    let had_child = child.is_some();
+                                    is_ready = false;
+                                    health_failures = 0;
+                                    let msg = if had_child {
+                                        "算力节点健康检查连续失败，已停止进程，请重启算力节点。"
+                                    } else {
+                                        "外部算力节点已失去响应，请重启算力节点。"
+                                    };
+                                    publish("error", Some(msg.to_owned()));
+                                    if had_child {
+                                        self.stop_with_grace(&mut child, HUNG_GRACE);
+                                    }
+                                }
                             }
                         }
                     }
@@ -680,7 +795,7 @@ mod tests {
             ] {
                 let (mut stream, _) = server.accept().unwrap();
                 let expected =
-                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                 let mut request = vec![0; expected.len()];
                 stream.read_exact(&mut request).unwrap();
                 assert_eq!(request, expected.as_bytes());
@@ -714,7 +829,7 @@ mod tests {
 
     #[test]
     fn shutdown_header_is_private_and_body_is_empty() {
-        assert_eq!(shutdown_request(9123,"deadbeef"),"POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:9123\r\nX-KeepSpace-Shutdown-Secret: deadbeef\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(shutdown_request(9123,"deadbeef"),"POST /api/internal/shutdown HTTP/1.0\r\nHost: 127.0.0.1:9123\r\nX-KeepSpace-Shutdown-Secret: deadbeef\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 
     #[test]
@@ -743,7 +858,7 @@ mod tests {
             for _ in 0..2 {
                 let (mut stream, _) = server.accept().unwrap();
                 let expected =
-                    b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                    b"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
                 let mut request = vec![0; expected.len()];
                 stream.read_exact(&mut request).unwrap();
                 assert_eq!(request, expected);
@@ -810,16 +925,148 @@ raise SystemExit(42)
     fn timeout_keeps_the_job_until_grace_expires() {
         let f = Fixture::new();
         let (s, _rx) = managed_fixture(&f, "import time; time.sleep(60)");
-        let child = s
+        let mut child = s
             .runtime()
             .unwrap()
             .spawn(s.port, s.open_log().unwrap())
             .unwrap();
+        child.ready = true;
         let grace = Duration::from_millis(350);
         let start = Instant::now();
         assert!(!child.shutdown(s.port, grace));
         assert!(start.elapsed() >= grace);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn unready_child_shutdown_skips_grace_wait() {
+        let f = Fixture::new();
+        let (s, _rx) = managed_fixture(&f, "import time; time.sleep(60)");
+        let child = s
+            .runtime()
+            .unwrap()
+            .spawn(s.port, s.open_log().unwrap())
+            .unwrap();
+        assert!(!child.ready);
+        let start = Instant::now();
+        assert!(child.shutdown(s.port, Duration::from_secs(32)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn zero_duration_timeout_returns_timed_out_not_invalid_input() {
+        let err = request(1, "GET /api/health HTTP/1.0\r\n\r\n", Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err = remaining_timeout(expired).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let responder = thread::spawn(move || {
+            let (_stream, _) = server.accept().unwrap();
+            thread::sleep(Duration::from_millis(150));
+        });
+        let err = request(
+            port,
+            "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "unexpected error kind: {err:?}"
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn log_rotation_moves_oversized_log_to_backup() {
+        let f = Fixture::new();
+        let log = f.0.join("launcher.log");
+        let backup = f.0.join("launcher.log.1");
+        fs::write(&log, b"small").unwrap();
+        rotate_log_if_needed(&log, 16);
+        assert!(log.is_file());
+        assert!(!backup.exists());
+
+        fs::write(&log, vec![b'x'; 32]).unwrap();
+        rotate_log_if_needed(&log, 16);
+        assert!(!log.exists());
+        assert_eq!(fs::read(&backup).unwrap().len(), 32);
+
+        fs::write(&log, vec![b'y'; 40]).unwrap();
+        rotate_log_if_needed(&log, 16);
+        assert!(!log.exists());
+        assert_eq!(fs::read(&backup).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn http_1_0_response_parsing_accepts_valid_and_rejects_invalid() {
+        let ok = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\",\"version\":\"1.0\",\"engine\":\"mock\",\"mock_mode\":true}";
+        assert!(parse_health_response(ok));
+        let json = response_json(b"HTTP/1.0 200 OK\r\n\r\n{\"vault_path\":\"C:/Vault\"}").unwrap();
+        assert_eq!(json["vault_path"], "C:/Vault");
+        assert!(response_json(b"HTTP/1.0 503 Service Unavailable\r\n\r\n{}").is_none());
+        assert!(response_json(b"HTTP/2 200 OK\r\n\r\n{}").is_none());
+    }
+
+    #[test]
+    fn restart_interrupts_stalled_startup() {
+        let f = Fixture::new();
+        let marker = f.0.join("started");
+        let script = format!(
+            r#"
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+import os, time
+marker = Path(r"{}")
+if not marker.exists():
+    marker.write_text("1")
+    time.sleep(60)
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{{"status":"ok","engine":"mock","version":"1","mock_mode":true}}')
+    def do_POST(self):
+        self.send_response(202)
+        self.end_headers()
+        self.server.done = True
+with HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler) as server:
+    while not getattr(server, 'done', False):
+        server.handle_request()
+"#,
+            marker.display()
+        );
+        let (s, rx) = managed_fixture(&f, &script);
+        let s = std::sync::Arc::new(s);
+        let trigger = {
+            let s = s.clone();
+            let marker = marker.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                s.restart().unwrap();
+            })
+        };
+        let seen = Mutex::new(Vec::new());
+        let start = Instant::now();
+        s.run(rx, |event| {
+            seen.lock().unwrap().push(event.status);
+            if event.status == "ready" || event.status == "error" {
+                s.quit();
+            }
+        });
+        trigger.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(*seen.lock().unwrap(), ["starting", "starting", "ready"]);
     }
 
     #[test]

@@ -32,14 +32,40 @@ NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 MUTEX_NAME = r"Local\KeepSpaceDesktopTray"
 
 
-def read_configured_port(env_file: Path = ROOT / ".env") -> int:
-    port = 8787
-    if env_file.is_file():
-        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
-            match = re.fullmatch(r"""\s*PORT\s*=\s*(['"]?)([0-9]{1,5})\1\s*(?:#.*)?""", line, re.I)
-            if match and 1 <= int(match[2]) <= 65535:
-                port = int(match[2])
-    return port
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "KeepSpace"
+
+
+def _parse_port(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    value = raw.lstrip("\ufeff").strip()
+    match = re.fullmatch(r"""(['"]?)([0-9]{1,5})\1\s*(?:#.*)?""", value)
+    if not match:
+        return None
+    port = int(match[2])
+    return port if 1 <= port <= 65535 else None
+
+
+def read_configured_port(env_file: Path | None = None) -> int:
+    if env_file is None:
+        env_port = _parse_port(os.environ.get("PORT"))
+        if env_port is not None:
+            return env_port
+        candidates = (WORKER / ".env", ROOT / ".env")
+    else:
+        candidates = (env_file,)
+    for path in candidates:
+        if not path.is_file():
+            continue
+        for line in reversed(path.read_text(encoding="utf-8-sig").splitlines()):
+            key, sep, value = line.partition("=")
+            if not sep or key.strip().upper() != "PORT":
+                continue
+            port = _parse_port(value)
+            if port is not None:
+                return port
+    return 8787
 
 
 def is_worker_healthy(port: int) -> bool:
@@ -108,8 +134,21 @@ def autostart_shortcut_path() -> Path:
     return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/KeepSpace.lnk"
 
 
+def _read_registry_autostart() -> bool:
+    try:
+        import winreg
+    except ImportError:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return isinstance(value, str) and bool(value.strip())
+    except OSError:
+        return False
+
+
 def is_autostart_enabled() -> bool:
-    return autostart_shortcut_path().is_file()
+    return _read_registry_autostart() or autostart_shortcut_path().is_file()
 
 
 def set_autostart_enabled(enabled: bool, browser: bool = False) -> None:

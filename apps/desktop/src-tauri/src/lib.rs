@@ -4,7 +4,7 @@ mod worker;
 use std::{
     env, io,
     os::windows::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
@@ -26,13 +26,29 @@ struct Desktop {
     worker: WorkerSupervisor,
     supervisor: Mutex<Option<thread::JoinHandle<()>>>,
     reveal_pending: AtomicBool,
+    last_maximized: AtomicBool,
+}
+
+fn normalize_explorer_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        PathBuf::from(text)
+    }
 }
 
 impl Desktop {
     fn open_vault(&self) -> io::Result<()> {
         let path = self.worker.vault()?;
         std::fs::create_dir_all(&path)?;
-        Command::new("explorer.exe").arg(path).spawn()?;
+        let explorer_path = normalize_explorer_path(&path);
+        Command::new("explorer.exe").arg(explorer_path).spawn()?;
         Ok(())
     }
 
@@ -68,7 +84,11 @@ fn set_autostart(enabled: bool) -> io::Result<()> {
             &format!("\"{}\" --background", env::current_exe()?.display()),
         )
     } else {
-        key.delete_value("KeepSpace")
+        match key.delete_value("KeepSpace") {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -103,6 +123,12 @@ fn allowed_navigation(url: &Url, dev: Option<&Url>) -> bool {
 }
 
 fn show_main(app: &AppHandle, pairing: bool) -> tauri::Result<()> {
+    if app
+        .try_state::<Desktop>()
+        .is_some_and(|d| d.worker.is_quitting())
+    {
+        return Ok(());
+    }
     if let Some(window) = app.get_webview_window("main") {
         window
             .state::<Desktop>()
@@ -112,10 +138,27 @@ fn show_main(app: &AppHandle, pairing: bool) -> tauri::Result<()> {
         window.show()?;
         window.set_focus()?;
         if pairing {
-            window.eval("window.dispatchEvent(new CustomEvent('ks:open-pairing'))")?;
+            window.eval(
+                "window.__KS_OPEN_PAIRING__ = true; window.dispatchEvent(new CustomEvent('ks:open-pairing'));",
+            )?;
         }
     }
     Ok(())
+}
+
+fn begin_quit(app: &AppHandle, desktop: &Desktop) {
+    desktop.reveal_pending.store(false, Ordering::Release);
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(err) = window.hide() {
+            desktop.worker.report(err);
+        }
+    }
+    if let Some(tray) = app.tray_by_id("keepspace") {
+        if let Err(err) = tray.set_tooltip(Some("KeepSpace · 正在安全关闭…")) {
+            desktop.worker.report(err);
+        }
+    }
+    desktop.worker.quit();
 }
 
 fn reveal_once(window: &WebviewWindow) -> tauri::Result<()> {
@@ -247,9 +290,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                     Ok(())
                 }
-                "logs" => desktop.open_logs(),
+                "logs" => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let desktop = app.state::<Desktop>();
+                        if let Err(err) = desktop.open_logs() {
+                            desktop.worker.report(err);
+                        }
+                    });
+                    Ok(())
+                }
                 "quit" => {
-                    desktop.worker.quit();
+                    begin_quit(app, &desktop);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -280,8 +332,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == "--background") {
-                if let Err(err) = show_main(app, false) {
-                    eprintln!("{err}");
+                if app.get_webview_window("main").is_some() {
+                    if let Err(err) = show_main(app, false) {
+                        if let Some(desktop) = app.try_state::<Desktop>() {
+                            desktop.worker.report(err);
+                        } else {
+                            eprintln!("{err}");
+                        }
+                    }
+                } else if let Some(desktop) = app.try_state::<Desktop>() {
+                    desktop.reveal_pending.store(true, Ordering::Release);
                 }
             }
         }))
@@ -292,6 +352,7 @@ pub fn run() {
                 worker,
                 supervisor: Mutex::default(),
                 reveal_pending: AtomicBool::new(!background),
+                last_maximized: AtomicBool::new(false),
             });
             let dev = if tauri::is_dev() {
                 app.config().build.dev_url.clone()
@@ -309,19 +370,23 @@ pub fn run() {
                 desktop.worker.run(actions, |state| {
                     let app = handle.clone();
                     if let Err(err) = handle.run_on_main_thread(move || {
-                        let label = match state.status {
-                            "ready" => "算力节点已就绪",
-                            "starting" => "算力节点启动中",
-                            _ => "算力节点异常，请查看日志",
-                        };
-                        if let Some(tray) = app.tray_by_id("keepspace") {
-                            if let Err(err) = tray.set_tooltip(Some(format!("KeepSpace · {label}")))
-                            {
-                                app.state::<Desktop>().worker.report(err);
+                        let desktop = app.state::<Desktop>();
+                        if !desktop.worker.is_quitting() {
+                            let label = match state.status {
+                                "ready" => "算力节点已就绪",
+                                "starting" => "算力节点启动中",
+                                _ => "算力节点异常，请查看日志",
+                            };
+                            if let Some(tray) = app.tray_by_id("keepspace") {
+                                if let Err(err) =
+                                    tray.set_tooltip(Some(format!("KeepSpace · {label}")))
+                                {
+                                    desktop.worker.report(err);
+                                }
                             }
                         }
                         if let Err(err) = app.emit("ks:worker-state", state) {
-                            app.state::<Desktop>().worker.report(err);
+                            desktop.worker.report(err);
                         }
                     }) {
                         desktop.worker.report(err);
@@ -344,8 +409,8 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let desktop = window.state::<Desktop>();
                 desktop.reveal_pending.store(false, Ordering::Release);
@@ -353,6 +418,17 @@ pub fn run() {
                     desktop.worker.report(err);
                 }
             }
+            WindowEvent::Resized(_) => {
+                if let Ok(maximized) = window.is_maximized() {
+                    let desktop = window.state::<Desktop>();
+                    if desktop.last_maximized.swap(maximized, Ordering::AcqRel) != maximized {
+                        if let Err(err) = window.emit("ks:window-maximized", maximized) {
+                            desktop.worker.report(err);
+                        }
+                    }
+                }
+            }
+            _ => (),
         })
         .invoke_handler(tauri::generate_handler![
             desktop_window_ready,
@@ -376,7 +452,7 @@ pub fn run() {
                     if !desktop.worker.finished.load(Ordering::Acquire) =>
                 {
                     api.prevent_exit();
-                    desktop.worker.quit();
+                    begin_quit(app, &desktop);
                 }
                 RunEvent::Exit => {
                     desktop.worker.quit();
@@ -413,5 +489,19 @@ mod tests {
         ] {
             assert!(!allowed_navigation(&Url::parse(other).unwrap(), Some(&dev)));
         }
+    }
+
+    #[test]
+    fn explorer_path_normalizes_slashes_and_strips_verbatim_prefix() {
+        let normalized = normalize_explorer_path(Path::new("C:/KeepSpace/vault/sub"));
+        let text = normalized.to_string_lossy();
+        assert!(!text.contains('/'), "unexpected forward slash: {text}");
+        assert!(!text.starts_with(r"\\?\"), "verbatim prefix left on {text}");
+        assert!(text.ends_with(r"KeepSpace\vault\sub"), "got {text}");
+
+        let existing = normalize_explorer_path(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let existing_text = existing.to_string_lossy();
+        assert!(!existing_text.contains('/'));
+        assert!(!existing_text.starts_with(r"\\?\"));
     }
 }
