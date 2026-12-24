@@ -57,7 +57,7 @@ class UploadService:
         self._next_cleanup = 0.0
 
     def _upload_dir(self, upload_id: str) -> Path:
-        root = self.settings.resolved_data_dir / "uploads"
+        root = self.settings.resolved_data_dir.resolve() / "uploads"
         path = root / upload_id
         if not re.fullmatch(r"upl_[a-zA-Z0-9_-]+", upload_id) or path.resolve() != path:
             raise KeepSpaceError("ERR_NOT_FOUND", "Invalid upload session", 404)
@@ -87,17 +87,25 @@ class UploadService:
         return indices, total_bytes
 
     def init_upload(self, req: UploadInitRequest) -> UploadInitResponse:
-        if monotonic() >= self._next_cleanup:
-            with self._cleanup_lock:
-                if monotonic() >= self._next_cleanup:
-                    self.cleanup_expired_uploads()
+        # Serialize the disk check with publication of the new reservation.
+        with self._cleanup_lock:
+            if monotonic() >= self._next_cleanup:
+                self.cleanup_expired_uploads()
+            return self._reserve_upload(req)
 
+    def _reserve_upload(self, req: UploadInitRequest) -> UploadInitResponse:
         vault, data = self.settings.resolved_vault_dir, self.settings.resolved_data_dir
         vault.mkdir(parents=True, exist_ok=True)
         data.mkdir(parents=True, exist_ok=True)
         multiplier = 3 if _same_filesystem(vault, data) else 2
         required_bytes = multiplier * req.total_size
-        free_bytes = min(get_free_disk_bytes(vault), get_free_disk_bytes(data))
+        remaining = 0
+        for active in self.db.list_uploads(status="uploading"):
+            if not self._expired(active):
+                size, chunk = active["total_size"], active["chunk_size"]
+                received = sum(min(chunk, size - i * chunk) for i in active["received_chunks"])
+                remaining += max(0, size - received)
+        free_bytes = max(0, min(get_free_disk_bytes(vault), get_free_disk_bytes(data)) - remaining)
         if free_bytes < required_bytes:
             raise KeepSpaceError(
                 code="ERR_INSUFFICIENT_DISK",
@@ -172,11 +180,14 @@ class UploadService:
             warnings=warnings,
         )
 
-    def get_upload(self, upload_id: str) -> UploadStatusResponse:
-        with storage_lock(self._upload_dir(upload_id)):
-            return self._get_upload(upload_id)
+    @staticmethod
+    def _expired(rec: dict[str, Any]) -> bool:
+        try:
+            return datetime.fromisoformat(rec["expires_at"]).astimezone() <= datetime.now().astimezone()
+        except (OSError, ValueError, TypeError, OverflowError):
+            return True
 
-    def _get_upload(self, upload_id: str) -> UploadStatusResponse:
+    def _require_upload(self, upload_id: str) -> dict[str, Any]:
         rec = self.db.get_upload(upload_id)
         if rec is None:
             raise KeepSpaceError(
@@ -184,6 +195,16 @@ class UploadService:
                 message=f"Upload session '{upload_id}' not found",
                 status_code=404,
             )
+        if rec["status"] == "expired" or self._expired(rec):
+            raise KeepSpaceError("ERR_UPLOAD_EXPIRED", "Upload session expired. Start a new upload.", 410)
+        return rec
+
+    def get_upload(self, upload_id: str) -> UploadStatusResponse:
+        with storage_lock(self._upload_dir(upload_id)):
+            return self._get_upload(upload_id)
+
+    def _get_upload(self, upload_id: str) -> UploadStatusResponse:
+        rec = self._require_upload(upload_id)
 
         if rec["status"] == "uploading":
             received, received_bytes = self._scan_received_chunks(upload_id)
@@ -215,13 +236,7 @@ class UploadService:
     def _put_chunk(
         self, upload_id: str, index: int, data: bytes, chunk_sha256: str | None
     ) -> ChunkUploadResponse:
-        rec = self.db.get_upload(upload_id)
-        if rec is None:
-            raise KeepSpaceError(
-                code="ERR_NOT_FOUND",
-                message=f"Upload session '{upload_id}' not found",
-                status_code=404,
-            )
+        rec = self._require_upload(upload_id)
         if rec["status"] != "uploading":
             raise KeepSpaceError(
                 code="ERR_INVALID_PAYLOAD",
@@ -271,23 +286,18 @@ class UploadService:
         self, upload_id: str, req: UploadCompleteRequest
     ) -> UploadCompleteResponse:
         with storage_lock(self._upload_dir(upload_id)):
-            result = self.db.get_upload_result(upload_id)
-            if result:
-                if req.sha256 and req.sha256.strip().lower() != result["sha256"]:
-                    raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
-                return UploadCompleteResponse(**result, status="QUEUED")
             return self._complete_upload(upload_id, req)
 
     def _complete_upload(
         self, upload_id: str, req: UploadCompleteRequest
     ) -> UploadCompleteResponse:
-        rec = self.db.get_upload(upload_id)
-        if rec is None:
-            raise KeepSpaceError(
-                code="ERR_NOT_FOUND",
-                message=f"Upload session '{upload_id}' not found",
-                status_code=404,
-            )
+        rec = self._require_upload(upload_id)
+        if rec["status"] == "completed":
+            result = self.db.get_upload_result(upload_id)
+            if result:
+                if req.sha256 and req.sha256.strip().lower() != result["sha256"]:
+                    raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
+                return UploadCompleteResponse(**result, status="QUEUED")
         if rec["status"] != "uploading":
             raise KeepSpaceError(
                 code="ERR_INVALID_PAYLOAD",
@@ -378,17 +388,14 @@ class UploadService:
         needs_gps = location is None or (
             location.get("lat") is None and location.get("lng") is None
         )
-        if needs_gps:
-            meta = probe_video_metadata(self.settings.ffmpeg_path, merged_final)
-            if meta.location is not None:
-                if location is None:
-                    location = dict(meta.location)
-                else:
-                    location = {
-                        "name": location.get("name"),
-                        "lat": meta.location["lat"],
-                        "lng": meta.location["lng"],
-                    }
+        meta = probe_video_metadata(self.settings.ffmpeg_path, merged_final)
+        if meta.duration is not None and meta.duration > MAX_VIDEO_DURATION_SEC:
+            raise KeepSpaceError(
+                "ERR_VIDEO_TOO_LONG", "Video exceeds the 180 second limit", 400,
+                {"duration_sec": meta.duration, "max_duration_sec": MAX_VIDEO_DURATION_SEC},
+            )
+        if needs_gps and meta.location is not None:
+            location = dict(meta.location) | ({"name": location.get("name")} if location else {})
 
         space_id = generate_space_id(rec["title"], rec["captured_at"])
         upload_dir = self._upload_dir(upload_id)
@@ -416,22 +423,12 @@ class UploadService:
 
     def cleanup_expired_uploads(self) -> int:
         """Expire stale upload sessions past TTL and delete orphaned chunk directories."""
-        now = datetime.now().astimezone()
         cleaned = 0
         active_ids: set[str] = set()
 
         for rec in self.db.list_uploads(status="uploading"):
             upload_id = rec["upload_id"]
-            is_expired = False
-            try:
-                expires_dt = datetime.fromisoformat(rec["expires_at"])
-                if expires_dt.tzinfo is None:
-                    expires_dt = expires_dt.replace(tzinfo=now.tzinfo)
-                is_expired = expires_dt <= now
-            except (ValueError, TypeError, OverflowError):
-                is_expired = True
-
-            if is_expired:
+            if self._expired(rec):
                 try:
                     folder = self._upload_dir(upload_id)
                 except KeepSpaceError:

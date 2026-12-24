@@ -80,7 +80,8 @@ def test_high_quality_jpeg_extraction(job, monkeypatch):
     ctx.settings.blur_variance_threshold = 0
     monkeypatch.setattr(brush_engine, "probe_video_metadata", lambda *_: VideoMetadata(duration=1))
 
-    def run(cmd):
+    def run(cmd, *, timeout):
+        assert timeout == ctx.settings.ffmpeg_timeout_sec
         assert cmd[cmd.index("-q:v") + 1] == "1"
         Image.new("L", (32, 32)).save(ctx.work_dir / "candidates/cand_00001.jpg")
         return 0
@@ -100,7 +101,8 @@ def test_undistortion_and_graceful_fallback(job, monkeypatch, layout):
     original = ctx.work_dir / "sparse" / "0"
     output = ctx.work_dir / "undistorted"
 
-    def run(cmd):
+    def run(cmd, *, timeout):
+        assert timeout == ctx.settings.colmap_timeout_sec
         if cmd[1] != "image_undistorter":
             assert cmd[next(i for i, v in enumerate(cmd) if v.endswith(".num_threads")) + 1] == "10"
             if cmd[1] == "mapper":
@@ -207,7 +209,7 @@ def test_stalled_ply_writer_retries_only_after_size_change(job, monkeypatch):
     engine._watch_preview(ctx, frames, poses, ctx.work_dir, 1750, 1000, stop)
     assert convert.call_count == 2
     assert stop.wait.call_count == 6
-    assert ctx.is_reconstruct
+    assert ctx.preview_published and not ctx.is_reconstruct
     assert load_manifest(ctx.vault_dir / ctx.space_id).reconstruction.splat_count == 4
 
 
@@ -232,10 +234,11 @@ def test_preview_then_hd_preserves_live_pin_edits_and_coordinates(job, monkeypat
     monkeypatch.setattr(brush_engine, "finalize_space_export", observe)
     with worker_client(create_app(ctx.settings), headers=auth_headers()) as client:
         def train(cmd, **kwargs):
+            assert kwargs["timeout"] == ctx.settings.brush_timeout_sec
             export = ctx.work_dir / "export"
             _write_ply(export / "export_01750.ply", 4)
             assert published.wait(6), ctx.log_tail()
-            assert ctx.is_reconstruct and not ctx.is_cancelled
+            assert ctx.preview_published and not ctx.is_reconstruct and not ctx.is_cancelled
             assert load_manifest(folder).reconstruction.splat_count == 4
             preview_bytes.append((folder / "scene.spz").read_bytes())
             response = client.patch(f"/api/spaces/{ctx.space_id}/pins", json={"pins": [pin]})
@@ -252,7 +255,8 @@ def test_preview_then_hd_preserves_live_pin_edits_and_coordinates(job, monkeypat
         assert poses.alignment is preview_alignment
         assert result.manifest.reconstruction.splat_count == 7
         assert load_manifest(folder).pins[0].title == "Desk"
-        assert (folder / "scene.spz.bak").read_bytes() == preview_bytes[0]
+        assert not (folder / "scene.spz.bak").exists()
+        assert (folder / "scene.spz").read_bytes() != preview_bytes[0]
         assert struct.unpack_from("<I", gzip.decompress((folder / "scene.spz").read_bytes()), 8)[0] == 7
         assert (folder / "raw/capture.mp4").read_bytes() == b"source"
         assert convert.call_count == 2
@@ -302,7 +306,8 @@ def test_global_mapper_preferred_with_incremental_fallback(job, monkeypatch, glo
     monkeypatch.setattr(brush_engine, "compute_colmap_canonical_alignment", lambda _: None)
     seen: list[str] = []
 
-    def run(cmd):
+    def run(cmd, *, timeout):
+        assert timeout == ctx.settings.colmap_timeout_sec
         seen.append(cmd[1])
         if cmd[1] == "sequential_matcher":
             assert "--SequentialMatching.overlap" in cmd

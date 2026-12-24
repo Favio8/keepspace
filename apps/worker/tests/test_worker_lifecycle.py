@@ -218,7 +218,8 @@ def test_title_validation_and_attachment_thread(tmp_path, monkeypatch):
         assert client.patch("/api/spaces/room", json={"title": " Room "}).json()["title"] == "Room"
         uid = client.post("/api/uploads/init", json={**request, "title": " Clip "}).json()["upload_id"]
         assert app.state.db.get_upload(uid)["title"] == "Clip"
-        res = client.post("/api/spaces/room/attachments", files={"file": ("pic.jpg", b"img")})
+        photo = (cfg.resolved_vault_dir / "room/cover.jpg").read_bytes()
+        res = client.post("/api/spaces/room/attachments", files={"file": ("pic.jpg", photo)})
         assert res.status_code == 201 and len(threads) == 1
 
 
@@ -239,7 +240,10 @@ def test_periodic_upload_cleanup_and_data_disk_guard(tmp_path, monkeypatch):
         res = client.post("/api/uploads/init", json=request)
         assert cleanup.call_count == 2 and res.status_code == 507
         assert res.json()["error"]["details"]["required_bytes"] == 300
+        assert res.json()["error"]["details"]["free_bytes"] == 199
         monkeypatch.setattr(upload_service, "_same_filesystem", lambda *_: False)
+        assert client.post("/api/uploads/init", json=request).status_code == 507
+        monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 300)
         assert client.post("/api/uploads/init", json=request).status_code == 201
         monkeypatch.setattr(upload_service, "get_free_disk_bytes",
                             lambda path: 199 if path == cfg.resolved_vault_dir else 10000)

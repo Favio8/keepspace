@@ -7,7 +7,6 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { EngineName, PresetName } from "../../api/types";
 import { probeVideoDuration, type UploadMeta } from "../../api/uploader";
 import { engineLabel, formatBytes, isoWithOffset, visibleEngines } from "../format";
-import { toast } from "../toast";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
 
@@ -18,15 +17,7 @@ const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 interface ZoneProps {
   disabled: boolean;
   disabledReason?: string;
-  engines: EngineName[];
-  defaultEngine: EngineName | null;
-  onSubmit(file: File, meta: UploadMeta): void;
-  /** A file picked elsewhere (window-wide drop veil, "+ 上传视频" button); `seq` makes repeats count. */
-  incoming?: { file: File; seq: number } | null;
-  /** Called once `incoming` has been taken over (so a remount never re-opens it). */
-  onIncomingConsumed?(): void;
-  /** Render only the confirmation dialog (collapsed sidebar rail): no visible drop area. */
-  bare?: boolean;
+  onPick(file: File): void;
 }
 
 /** Returns a user-facing reason when `f` cannot be uploaded, else null. */
@@ -36,9 +27,8 @@ export function rejectVideo(f: File): string | null {
   return null;
 }
 
-export function UploadZone({ disabled, disabledReason, engines, defaultEngine, onSubmit, incoming, onIncomingConsumed, bare }: ZoneProps): JSX.Element {
+export function UploadZone({ disabled, disabledReason, onPick }: ZoneProps): JSX.Element {
   const [over, setOver] = useState(false);
-  const [file, setFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
@@ -47,35 +37,8 @@ export function UploadZone({ disabled, disabledReason, engines, defaultEngine, o
     if (!f) return;
     const reason = rejectVideo(f);
     if (reason) return setError(reason);
-    setFile(f);
+    onPick(f);
   };
-
-  useEffect(() => {
-    if (!incoming) return;
-    onIncomingConsumed?.();
-    if (disabled) {
-      toast(disabledReason ?? "当前无法上传", "warn");
-      return;
-    }
-    const reason = rejectVideo(incoming.file);
-    if (reason) toast(reason, "warn");
-    else accept(incoming.file);
-    // Only a new `seq` (a new pick) should open the dialog.
-  }, [incoming?.seq]);
-
-  const dialog = file && (
-    <UploadDialog
-      file={file}
-      engines={engines}
-      defaultEngine={defaultEngine}
-      onCancel={() => setFile(null)}
-      onConfirm={(meta) => {
-        onSubmit(file, meta);
-        setFile(null);
-      }}
-    />
-  );
-  if (bare) return <>{dialog || null}</>;
 
   return (
     <>
@@ -110,18 +73,18 @@ export function UploadZone({ disabled, disabledReason, engines, defaultEngine, o
           hidden
           onChange={(e) => {
             const el = e.target as HTMLInputElement;
-            accept(el.files?.[0]);
+            const picked = el.files?.[0];
             el.value = "";
+            accept(picked);
           }}
         />
       </div>
       {error && <p class="ks-inline-error">{error}</p>}
-      {dialog}
     </>
   );
 }
 
-interface DialogProps {
+export interface UploadDialogProps {
   file: File;
   engines: EngineName[];
   defaultEngine: EngineName | null;
@@ -129,7 +92,7 @@ interface DialogProps {
   onConfirm(meta: UploadMeta): void;
 }
 
-function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: DialogProps): JSX.Element {
+export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm }: UploadDialogProps): JSX.Element {
   const captured = new Date(file.lastModified || Date.now());
   const base = file.name.replace(/\.[^.]+$/, "");
   const [title, setTitle] = useState(`${captured.getFullYear()}.${String(captured.getMonth() + 1).padStart(2, "0")} ${base}`.slice(0, 60));

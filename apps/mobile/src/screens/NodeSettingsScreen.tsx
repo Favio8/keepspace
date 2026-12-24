@@ -240,8 +240,10 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       const err = toApiError(e);
       if (err.isNetwork) {
         setFormError('未能连上电脑：请确认手机与电脑在同一 Wi-Fi，或已开启远程连接。离线空间仍可正常浏览。');
-      } else if (err.code === 'ERR_UNAUTHORIZED') {
+      } else if (err.code === 'ERR_UNAUTHORIZED' || err.status === 401) {
         setFormError('配对码无效或已过期，请在电脑上重新生成配对码');
+      } else if (err.code === 'ERR_RATE_LIMITED' || err.status === 429) {
+        setFormError('尝试过于频繁，请稍后再试');
       } else {
         // Raw error codes stay in the dev log; the card shows plain language.
         console.warn('[pair] connect failed', err.code, err.message);
@@ -423,6 +425,13 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       if (dirty.has(item.id)) {
         // Push local pin edits first so the fresh manifest from the node already contains them.
         await syncAll();
+        if ((await dirtySpaceIds()).has(item.id)) {
+          showToast('离线修改尚未同步，已取消重新下载', {
+            tone: 'warn',
+            detail: '为避免覆盖本地编辑，请先同步成功后再重下',
+          });
+          return;
+        }
       }
       await downloadSpace(client, item.id, { force: true, splat: 'always' });
       bumpVault();
@@ -511,9 +520,16 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               <Text style={styles.heroErrorText}>{formError}</Text>
             </View>
           ) : node.connection === 'offline' && node.lastError ? (
-            <Text style={styles.heroErr} numberOfLines={2}>
-              暂时连不上电脑 · 离线空间仍可正常浏览
-            </Text>
+            node.lastError.includes('配对码') || node.lastError.includes('频繁') ? (
+              <View style={styles.heroError} accessibilityLiveRegion="polite">
+                <Ionicons name="alert-circle-outline" size={16} color={colors.error} />
+                <Text style={styles.heroErrorText}>{node.lastError}</Text>
+              </View>
+            ) : (
+              <Text style={styles.heroErr} numberOfLines={2}>
+                暂时连不上电脑 · 离线空间仍可正常浏览
+              </Text>
+            )
           ) : null}
           <View style={styles.heroActions}>
             <Pressable

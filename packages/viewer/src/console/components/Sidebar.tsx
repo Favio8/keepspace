@@ -5,8 +5,7 @@
  */
 import type { JSX } from "preact";
 import { useRef } from "preact/hooks";
-import type { EngineName, JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
-import type { UploadMeta } from "../../api/uploader";
+import type { JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
 import type { UploadItem } from "../useUploads";
 import type { ConnState } from "../useWorker";
 import { Icon } from "./Icon";
@@ -22,8 +21,6 @@ export interface SidebarProps {
   demo: boolean;
   mockMode: boolean;
   pairing: PairingInfo | null;
-  /** Engines offered for uploads (pairing list merged with /api/health). */
-  engines: EngineName[];
   spaces: SpaceSummary[];
   spacesLoaded: boolean;
   selectedId: string | null;
@@ -32,28 +29,16 @@ export interface SidebarProps {
   resolveUrl(path: string | null): string | null;
   onSelect(id: string): void;
   onOpenPairing(): void;
-  onUpload(file: File, meta: UploadMeta): void;
   onCancelJob(id: string): Promise<void>;
   onCancelUpload(key: string): void;
   onDismissUpload(key: string): void;
-  /** Video handed over by the window-wide drop veil or the "+ 上传视频" button. */
-  incoming: { file: File; seq: number } | null;
-  onIncomingConsumed(): void;
   onPickVideo(file: File): void;
 }
 
 export function Sidebar(p: SidebarProps): JSX.Element {
   const online = p.conn === "online";
   const railFile = useRef<HTMLInputElement>(null);
-  const uploadProps = {
-    disabled: !online,
-    disabledReason: p.demo ? "演示模式下无法上传" : "节点离线，无法上传",
-    engines: p.engines,
-    defaultEngine: p.pairing?.engine ?? null,
-    onSubmit: p.onUpload,
-    incoming: p.incoming,
-    onIncomingConsumed: p.onIncomingConsumed,
-  };
+  const disabledReason = p.demo ? "演示模式下无法上传" : "节点离线，无法上传";
   if (p.collapsed) {
     return (
       <aside class="ks-sidebar is-collapsed" aria-label="侧边栏（已收起）">
@@ -74,7 +59,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           onClick={() => railFile.current?.click()}
           disabled={!online}
           aria-label="上传视频"
-          title={online ? "上传视频（也可拖入窗口任意位置）" : uploadProps.disabledReason}
+          title={online ? "上传视频（也可拖入窗口任意位置）" : disabledReason}
         >
           <Icon name="upload" />
         </button>
@@ -93,7 +78,6 @@ export function Sidebar(p: SidebarProps): JSX.Element {
         <button type="button" class="ks-rail-btn ks-rail-expand" onClick={p.onToggle} aria-label="展开侧边栏">
           <Icon name="chevronRight" />
         </button>
-        <UploadZone {...uploadProps} bare />
       </aside>
     );
   }
@@ -137,7 +121,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           onSelect={p.onSelect}
           onPickVideo={online ? p.onPickVideo : null}
         />
-        <UploadZone {...uploadProps} />
+        <UploadZone disabled={!online} disabledReason={disabledReason} onPick={p.onPickVideo} />
       </div>
 
       <footer class="ks-sidebar__queue">

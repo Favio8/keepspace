@@ -165,7 +165,7 @@ vault/
           "photos": {
             "type": "array",
             "maxItems": 5,
-            "items": { "type": "string" }
+            "items": { "type": "string", "maxLength": 255, "description": "Relative image path under attachments/" }
           },
           "created_at": { "type": "string", "format": "date-time" }
         }
@@ -235,7 +235,9 @@ vault/
     - `GET /api/health` (always public)
     - `GET /api/pairing/info` (allowed without token **only** from **direct** localhost `127.0.0.1` / `::1` / `testclient` with NO proxy headers such as `CF-Connecting-IP`, `CF-Ray`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded` and a loopback `Host` header; proxied/remote/LAN clients MUST pass a valid `X-KeepSpace-Token` or receive `401`)
     - `GET /vault/*` (static asset serving with CORS enabled; path traversal strictly forbidden. Allowed without token from **direct** localhost when `REQUIRE_VAULT_AUTH=true`; all non-localhost or proxied requests MUST authenticate via any of: `X-KeepSpace-Token` / `Authorization: Bearer <token>` header, valid `ks_vault_session` HttpOnly cookie issued by `/api/pairing/info`, or valid time-limited HMAC-SHA256 query signature `?exp=<unix_sec>&sig=<hex>` where `sig = HMAC-SHA256(token, "{space_id}/{normalized_rel_path}:{exp}")` in lowercase hex)
-  - All other `/api/*` routes MUST validate the token when `REQUIRE_AUTH=true` (default `true`). Invalid or missing token returns HTTP `401` with `ERR_UNAUTHORIZED`. Repeated failed auth attempts from the same client IP (>20 per 60s) return HTTP `429` with `ERR_RATE_LIMITED`.
+  - `POST /api/internal/shutdown` requires its own per-process shutdown secret, independent of the pairing token.
+  - All other `/api/*` routes MUST validate the token when `REQUIRE_AUTH=true` (default `true`). Invalid or missing token returns HTTP `401` with `ERR_UNAUTHORIZED`. After 20 failures in a rolling 60-second window, the Worker rejects further attempts from that IP with `429 ERR_RATE_LIMITED` before checking credentials. Direct localhost is exempt. The Worker trusts `CF-Connecting-IP` only from a loopback peer while the managed tunnel is running, or from a peer listed in `TRUSTED_PROXIES`.
+  - Vault responses carry `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. `Vary` includes `Cookie`, `Authorization` and `X-KeepSpace-Token`.
   - Local-only host control routes (`/api/remote/tunnel/*`, `/api/remote/cloudflared/install`, `PATCH /api/remote/settings`) require **direct** localhost access (no proxy headers); remote or proxied callers receive HTTP `403` with `ERR_FORBIDDEN`.
 
 ### 2.1 Standard Error Envelope
@@ -259,8 +261,9 @@ Every 4xx/5xx API error MUST return:
 | `ERR_FORBIDDEN` | 403 | Localhost-only host control endpoint called remotely or through a proxy |
 | `ERR_RATE_LIMITED` | 429 | Too many failed authentication attempts from client IP |
 | `ERR_NOT_FOUND` | 404 | Space, job, upload session, or file not found |
-| `ERR_SPACE_BUSY` | 409 | Space has an active reconstruction job and cannot be deleted or duplicated |
-| `ERR_INSUFFICIENT_DISK` | 507 | Free disk space `< 3 * total_size` |
+| `ERR_SPACE_BUSY` | 409 | An active reconstruction or filesystem lock prevents the operation |
+| `ERR_INSUFFICIENT_DISK` | 507 | Available space after reservations is below the 3× shared or 2× separate filesystem threshold |
+| `ERR_UPLOAD_EXPIRED` | 410 | Upload session has expired. Start a new upload |
 | `ERR_VIDEO_TOO_LONG` | 400 | `duration_sec > 180` |
 | `ERR_MISSING_CHUNKS` | 400 | Not all chunk indices received before `/complete` |
 | `ERR_CHECKSUM_MISMATCH` | 400 | Merged file SHA-256 does not match expected hash |
@@ -285,8 +288,13 @@ Response `200 OK`:
 }
 ```
 
+#### `POST /api/internal/shutdown`
+Internal desktop control. Only a direct TCP peer at `127.0.0.1` or `::1` may call it. The Worker rejects any request carrying `CF-Connecting-IP`, `X-Forwarded-For` or `Forwarded`. `X-KeepSpace-Shutdown-Secret` must match the nonempty `KEEPSPACE_SHUTDOWN_SECRET` supplied by the launcher. Disabled, proxied, remote or unauthenticated requests receive `403 ERR_FORBIDDEN` even if pairing authentication is disabled.
+
+No request body is needed. A successful request returns `202 Accepted` with `{"status":"shutting_down"}` and starts graceful shutdown. The job runner allows 30 seconds for active gsplat cleanup and 5 seconds otherwise.
+
 #### `GET /api/pairing/info`
-Also sets `Set-Cookie: ks_vault_session=<hmac>; HttpOnly; SameSite=Lax; Path=/vault` (plus `Secure` when served over HTTPS / `X-Forwarded-Proto: https`) so authenticated browser sessions can load `/vault/*` images, audio, and splats cleanly.
+Also sets `Set-Cookie: ks_vault_session=<hmac>; HttpOnly; SameSite=Strict; Path=/vault` (plus `Secure` when served over HTTPS or the first `X-Forwarded-Proto` hop is `https`) so authenticated browser sessions can load `/vault/*` images, audio, and splats cleanly.
 
 Response `200 OK` (additive backward-compatible fields `endpoints` and `remote`):
 ```json
@@ -359,7 +367,8 @@ Request JSON:
 }
 ```
 - Optional fields with defaults: `chunk_size = 5242880`, `sha256 = null`, `captured_at = now ISO-8601`, `location = null`, `extract_audio = true`, `preset = "balanced"`, `engine = null` (uses server default), `duration_sec = null`.
-- Checks `disk_free_bytes >= 3 * total_size` (else `507 ERR_INSUFFICIENT_DISK`).
+- The Worker takes the smaller free-space reading for `DATA_DIR` and `VAULT_DIR`, then subtracts bytes still outstanding across active uploads. It requires at least `3 * total_size` on a shared filesystem or `2 * total_size` on separate filesystems. Insufficient space returns `507 ERR_INSUFFICIENT_DISK`.
+- At `expires_at`, status, chunk and completion requests return `410 ERR_UPLOAD_EXPIRED`. On completion, a measured ffprobe duration over 180 seconds returns `400 ERR_VIDEO_TOO_LONG` even when the client omitted or understated the duration.
 - Checks `duration_sec <= 180` if provided (else `400 ERR_VIDEO_TOO_LONG`). If `duration_sec < 10`, includes `"VIDEO_TOO_SHORT"` in `warnings`.
 
 Response `201 Created`:
@@ -552,15 +561,6 @@ Response `200 OK` (all manifest fields + computed `urls` and `has_raw_video`):
 #### `PATCH /api/spaces/{id}`
 Updates mutable space metadata (`title`, `location`, `initial_camera`) atomically in `manifest.json`.
 
-#### `DELETE /api/spaces/{id}`
-Permanently deletes a space archive directory `vault/{id}/` after confirming no active reconstruction job targets `{id}` (otherwise returns `409 ERR_SPACE_BUSY`). Uses atomic rename-then-remove so concurrent readers never observe partial state.
-Response `200 OK`:
-```json
-{
-  "deleted": true,
-  "space_id": "2026-12_dorm-402_a1b2c3"
-}
-```
 Request JSON (all fields optional):
 ```json
 {
@@ -574,6 +574,16 @@ Request JSON (all fields optional):
 }
 ```
 Response `200 OK`: Updated `SpaceDetail` object.
+
+#### `DELETE /api/spaces/{id}`
+Permanently deletes a space archive directory `vault/{id}/` after confirming no active reconstruction job targets `{id}` (otherwise returns `409 ERR_SPACE_BUSY`). A sharing violation during rename returns `409 ERR_SPACE_BUSY`. Once the rename succeeds the space is gone from the gallery. The next startup retries removal of any locked temporary directories.
+Response `200 OK`:
+```json
+{
+  "deleted": true,
+  "space_id": "2026-12_dorm-402_a1b2c3"
+}
+```
 
 #### `PATCH /api/spaces/{id}/pins`
 Atomically replaces the `pins` array in `vault/{id}/manifest.json` (max 100 pins; >100 returns `400 ERR_PIN_LIMIT_EXCEEDED`).  
@@ -595,7 +605,7 @@ Request JSON:
 Response `200 OK`: Updated `SpaceDetail` object.
 
 #### `POST /api/spaces/{id}/attachments`
-`multipart/form-data` with field `file` (allowed extensions: `.jpg`, `.jpeg`, `.png`, `.webp`, max 20 MiB). Saves under `vault/{id}/attachments/`.  
+`multipart/form-data` with field `file` (allowed extensions: `.jpg`, `.jpeg`, `.png`, `.webp`, max 20 MiB). Pillow verifies the image and checks the format against the extension. Saves under `vault/{id}/attachments/`.
 Response `201 Created`:
 ```json
 {
@@ -607,7 +617,7 @@ Response `201 Created`:
 ```
 
 #### `POST /api/spaces/{id}/reconstruct`
-Re-runs reconstruction from `vault/{id}/raw/capture.mp4`. Keeps old splat readable until new splat completes, then backs up old splat as `<splat>.bak` and replaces atomically while preserving `title`, `captured_at`, `location`, `initial_camera`, `pins`, and `attachments/`.  
+Re-runs reconstruction from `vault/{id}/raw/capture.mp4`. Keeps old splat readable until new splat completes, then backs up old splat as `<splat>.bak` and replaces atomically while preserving `title`, `captured_at`, `location`, `pins`, and `attachments/`. Reconstructing with the same engine preserves `initial_camera`. Changing engines replaces it with the new reconstruction’s camera. Final publication after a progressive preview preserves live edits and creates no `.bak`.
 Request JSON (all fields optional):
 ```json
 {

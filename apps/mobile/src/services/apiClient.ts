@@ -137,7 +137,11 @@ export class ApiClient {
       if (isEnvelope(data)) {
         throw new ApiError(res.status, data.error.code, data.error.message, data.error.details ?? {});
       }
-      throw new ApiError(res.status, res.status === 401 ? 'ERR_UNAUTHORIZED' : 'ERR_BAD_RESPONSE', `HTTP ${res.status}`);
+      throw new ApiError(
+        res.status,
+        res.status === 401 ? 'ERR_UNAUTHORIZED' : res.status === 429 ? 'ERR_RATE_LIMITED' : 'ERR_BAD_RESPONSE',
+        `HTTP ${res.status}`,
+      );
     }
     if (data === null) throw new ApiError(res.status, 'ERR_BAD_RESPONSE', '无法解析节点响应');
     return data as T;

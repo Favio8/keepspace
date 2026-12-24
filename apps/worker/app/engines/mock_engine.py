@@ -111,6 +111,9 @@ class MockEngine(BaseReconstructionEngine):
             ctx.sleep_cancellable(delay)
 
         sample_ply = ctx.samples_dir / "demo_scene" / "scene.ply"
+        demo_dir = ctx.settings.keepspace_demo_dir
+        if demo_dir and (demo_dir / "scene.ply").is_file():
+            sample_ply = demo_dir / "scene.ply"
         if sample_ply.is_file():
             shutil.copy2(sample_ply, splat_dest)
         else:

@@ -28,7 +28,7 @@ declare global {
      */
     __ksStreamStart?: (totalBytes: number) => boolean;
     __ksStreamChunk?: (base64Slice: string) => number;
-    __ksStreamFinish?: (loadSpaceMsg: string | object) => boolean;
+    __ksStreamFinish?: (loadSpaceMsg: string | object) => Promise<boolean>;
     __ksStreamAbort?: () => void;
     /**
      * Volumetric sway toggle for the host (outside keepspace-bridge/v1, like `__ksStream*`):
@@ -73,8 +73,9 @@ export class ChunkedReceiver {
   push(slice: string): number {
     if (!this.buf) throw new Error("__ksStreamChunk called before __ksStreamStart");
     let s = this.carry + (/[\s]/.test(slice) ? slice.replace(/\s+/g, "") : slice);
-    const pad = s.indexOf("=");
-    const usable = pad >= 0 ? s.length : s.length - (s.length % 4);
+    // Only consume complete 4-char base64 quanta so a split `==` padding across chunk
+    // boundaries carries into `this.carry` until the quantum completes or `finish()` runs.
+    const usable = s.length - (s.length % 4);
     this.carry = s.slice(usable);
     s = s.slice(0, usable);
     if (s.length === 0) return this.length;
@@ -84,7 +85,6 @@ export class ChunkedReceiver {
     let o = this.length;
     for (let i = 0; i < bin.length; i++) buf[o++] = bin.charCodeAt(i);
     this.length = o;
-    if (pad >= 0) this.carry = ""; // padding ends this slice's base64 run
     return this.length;
   }
 
@@ -123,34 +123,67 @@ export function startEmbed(root: HTMLElement): void {
   root.append(stage, loader);
   const bar = loader.firstElementChild as HTMLDivElement;
 
+  const postHost = (msg: Record<string, unknown>): void => {
+    try {
+      window.ReactNativeWebView?.postMessage(JSON.stringify(msg));
+    } catch {
+      /* host bridge unavailable */
+    }
+  };
+
   let spaceId = "";
+  let hideTimer = 0;
   const engine = new ViewerEngine(stage, {
     onLoadStart: () => {
+      window.clearTimeout(hideTimer);
+      hideTimer = 0;
       loader.classList.add("is-active");
       loader.classList.remove("is-indeterminate");
       bar.style.transform = "scaleX(0.04)";
     },
-    onLoadProgress: (f) => {
+    onLoadProgress: (f, loaded, total) => {
+      const clamped = f === null ? null : Math.max(0, Math.min(1, f));
       // Unknown total (no Content-Length / chunked stream): sweep instead of a frozen bar.
-      loader.classList.toggle("is-indeterminate", f === null);
-      if (f !== null) bar.style.transform = `scaleX(${Math.max(0.04, f * 0.9)})`;
+      loader.classList.toggle("is-indeterminate", clamped === null);
+      if (clamped !== null) bar.style.transform = `scaleX(${Math.max(0.04, clamped * 0.9)})`;
+      postHost({
+        ks_host: "load",
+        loaded: typeof loaded === "number" ? loaded : (clamped ?? 0),
+        total: total !== undefined ? total : (clamped !== null ? 1 : null),
+        done: false,
+        phase: "progress",
+        ok: true,
+      });
     },
     onLoaded: () => {
       loader.classList.remove("is-indeterminate");
       bar.style.transform = "scaleX(1)";
-      window.setTimeout(() => loader.classList.remove("is-active"), 350);
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => {
+        hideTimer = 0;
+        loader.classList.remove("is-active");
+      }, 350);
+      postHost({ ks_host: "load", loaded: 1, total: 1, done: true, phase: "end", ok: true });
     },
+    onSwayChange: (on) => postHost({ ks_host: "sway", ok: true, on }),
     onPinPlaced: (position, screenPoint) => bridge.post("PIN_PLACED", { spaceId, position, screenPoint }),
     onPinSelected: (pin) => bridge.post("PIN_SELECTED", { spaceId, pinId: pin.id, pin }),
     onError: (code, message, recoverable) => {
-      if (code === "ERR_LOAD_FAILED") loader.classList.remove("is-active", "is-indeterminate");
+      if (code === "ERR_LOAD_FAILED") {
+        window.clearTimeout(hideTimer);
+        hideTimer = 0;
+        loader.classList.remove("is-active", "is-indeterminate");
+      }
       bridge.post("ERROR", { code, message, recoverable });
     },
   });
 
+  const stream = new ChunkedReceiver();
+
   const handle = (msg: HostToViewerMessage): void => {
     switch (msg.type) {
       case "LOAD_SPACE":
+        stream.reset();
         spaceId = msg.payload.spaceId;
         void engine.loadSpace(msg.payload);
         break;
@@ -189,33 +222,35 @@ export function startEmbed(root: HTMLElement): void {
   };
 
   // ---- chunked binary receiver (in addition to the standard LOAD_SPACE path) ----
-  const stream = new ChunkedReceiver();
-  const streamError = (message: string): false => {
+  const streamError = (message: string): Error => {
     stream.reset();
     bridge.post("ERROR", { code: "ERR_INVALID_MESSAGE", message, recoverable: true });
-    return false;
+    return new Error(message);
   };
   window.__ksStreamStart = (totalBytes) => {
-    stream.start(totalBytes);
-    return true;
+    try {
+      stream.start(totalBytes);
+      return true;
+    } catch (err) {
+      throw streamError(`__ksStreamStart: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
   window.__ksStreamChunk = (slice) => {
     try {
       return stream.push(String(slice));
     } catch (err) {
-      streamError(`__ksStreamChunk: ${err instanceof Error ? err.message : String(err)}`);
-      return -1;
+      throw streamError(`__ksStreamChunk: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
   window.__ksStreamAbort = () => stream.reset();
-  window.__ksStreamFinish = (loadSpaceMsg) => {
-    if (!stream.active) return streamError("__ksStreamFinish called before __ksStreamStart");
+  window.__ksStreamFinish = async (loadSpaceMsg) => {
+    if (!stream.active) throw streamError("__ksStreamFinish called before __ksStreamStart");
     let raw: unknown = loadSpaceMsg;
     if (typeof raw === "string") {
       try {
         raw = JSON.parse(raw);
       } catch {
-        return streamError("__ksStreamFinish: loadSpaceMsg is not valid JSON");
+        throw streamError("__ksStreamFinish: loadSpaceMsg is not valid JSON");
       }
     }
     // Accept a full bridge message or a bare LoadSpacePayload.
@@ -227,17 +262,17 @@ export function startEmbed(root: HTMLElement): void {
       payload.splatUrl = `stream://${typeof payload.spaceId === "string" ? payload.spaceId : "space"}`;
     }
     const parsed = parseHostMessage({ ...envelope, payload });
-    if (!parsed.ok) return streamError(`__ksStreamFinish: ${parsed.reason}`);
-    if (parsed.message.type !== "LOAD_SPACE") return streamError("__ksStreamFinish expects a LOAD_SPACE message");
+    if (!parsed.ok) throw streamError(`__ksStreamFinish: ${parsed.reason}`);
+    if (parsed.message.type !== "LOAD_SPACE") throw streamError("__ksStreamFinish expects a LOAD_SPACE message");
     let bytes: Uint8Array;
     try {
       bytes = stream.finish();
     } catch (err) {
-      return streamError(`__ksStreamFinish: ${err instanceof Error ? err.message : String(err)}`);
+      throw streamError(`__ksStreamFinish: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (bytes.byteLength === 0) return streamError("__ksStreamFinish: no bytes received");
+    if (bytes.byteLength === 0) throw streamError("__ksStreamFinish: no bytes received");
     spaceId = parsed.message.payload.spaceId;
-    void engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes });
+    await engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes }, { rethrow: true });
     return true;
   };
 

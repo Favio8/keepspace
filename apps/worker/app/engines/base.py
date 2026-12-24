@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import platform
+import signal
 import subprocess
 import threading
 import time
@@ -96,9 +98,9 @@ class ExportResult:
 
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a subprocess and all of its children cleanly across Windows/POSIX."""
-    if proc.poll() is not None:
-        return
     if platform.system() == "Windows":
+        if proc.poll() is not None:
+            return
         try:
             result = subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -122,6 +124,21 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                         continue
             except psutil.Error:
                 pass
+    else:
+        # Each command owns its session. Kill the entire group even if a
+        # wrapper exits first and a descendant still holds the output pipe.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
     try:
         proc.terminate()
         proc.wait(timeout=2)
@@ -167,6 +184,7 @@ class JobContext:
         self.engine_name = engine_name
         self.extract_audio = extract_audio
         self.is_reconstruct = is_reconstruct
+        self.preview_published = False
         self.raw_video_path = raw_video_path
         self.work_dir = work_dir
         self.vault_dir = vault_dir
@@ -205,7 +223,7 @@ class JobContext:
             self.check_cancelled()
             yield
             if is_preview:
-                self.is_reconstruct = True
+                self.preview_published = True
             else:
                 self._published = True
 
@@ -302,6 +320,8 @@ class JobContext:
             cmd,
             cwd=str(cwd) if cwd else None,
             env=env,
+            stdin=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -312,7 +332,8 @@ class JobContext:
         expired = threading.Event()
 
         def expire() -> None:
-            if proc.poll() is None:
+            # A POSIX wrapper may have exited while its child still owns stdout.
+            if os.name != "nt" or proc.poll() is None:
                 expired.set()
                 kill_process_tree(proc)
 

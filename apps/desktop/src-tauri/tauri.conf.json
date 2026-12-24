@@ -8,9 +8,13 @@
     "devUrl": "http://127.0.0.1:5173"
   },
   "app": {
+    "security": {
+      "csp": "default-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* http://*:* https://*; img-src 'self' data: blob: http://*:* https://*; media-src 'self' blob: http://*:* https://*; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    },
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "KeepSpace",
         "width": 1360,
         "height": 860,
@@ -27,6 +31,7 @@
   },
   "bundle": {
     "active": true,
+    "resources": { "resources/bundle/": "bundle/" },
     "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
@@ -36,6 +41,7 @@
     ],
     "windows": {
       "nsis": {
+        "installerHooks": "./windows/hooks.nsh",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
         "installMode": "currentUser"

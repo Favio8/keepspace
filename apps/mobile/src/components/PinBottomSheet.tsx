@@ -40,6 +40,7 @@ import { spaceFileUri } from '../storage/localVault';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import { MANIFEST_LIMITS, type Manifest, type MemoryPin, type Vec3 } from '../types/contracts';
 import { formatDateTime } from '../utils/format';
+import { resolveAttachmentRemap } from '../utils/spaceLock';
 
 export type PinSheetState =
   | { kind: 'create'; position: Vec3 }
@@ -71,7 +72,7 @@ const SPRING = { stiffness: 280, damping: 30, mass: 1, restDisplacementThreshold
 function photoUri(spaceId: string, p: string): string | null {
   if (p.startsWith('attachments/')) {
     try {
-      return spaceFileUri(spaceId, p);
+      return spaceFileUri(spaceId, resolveAttachmentRemap(spaceId, p));
     } catch {
       return null;
     }
@@ -479,10 +480,13 @@ export function PinBottomSheet({
   const { height: screenH } = useWindowDimensions();
   const [keyboardH, setKeyboardH] = useState(0);
   const lifted = keyboardH > 0;
+  // On Android (`adjustResize`), `useWindowDimensions().height` is already shrunk above the
+  // keyboard, so subtracting `keyboardH` again would crush the sheet to ~90–144 dp.
+  const availH = Platform.OS === 'ios' ? screenH - keyboardH : screenH;
   const minH = Math.round(screenH * MIN_FRAC);
   const maxH = Math.round(screenH * MAX_FRAC);
-  /** Fixed sheet height; only capped while the keyboard takes part of the screen. */
-  const sheetH = lifted ? Math.max(Math.round(minH * 0.6), Math.min(maxH, screenH - keyboardH - KEYBOARD_TOP_GAP)) : maxH;
+  /** Fixed sheet height; capped while the keyboard takes part of the screen. */
+  const sheetH = lifted ? Math.max(Math.round(minH * 0.6), Math.min(maxH, availH - KEYBOARD_TOP_GAP)) : maxH;
   const maxY = 0;
   const minY = Math.max(0, sheetH - minH);
   const closedY = sheetH + CLOSED_EXTRA;

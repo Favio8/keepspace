@@ -14,6 +14,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
+import * as FileSystem from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -230,8 +231,8 @@ function PermissionGate({
 
 export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.Element {
   const insets = useSafeAreaInsets();
-  const [camPerm, requestCam] = useCameraPermissions();
-  const [micPerm, requestMic] = useMicrophonePermissions();
+  const [camPerm, requestCam, getCam] = useCameraPermissions();
+  const [micPerm, requestMic, getMic] = useMicrophonePermissions();
   const cameraRef = useRef<CameraView>(null);
   const { width: winW, height: winH } = useWindowDimensions();
   const [ready, setReady] = useState(false);
@@ -245,6 +246,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   const stopRequested = useRef(false);
   /** Synchronous guard: React state is too slow to block a rapid double tap on the shutter. */
   const recordingRef = useRef(false);
+  const mountedRef = useRef(true);
   const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const micAsked = useRef(false);
   const guideDismissed = useRef(false);
@@ -367,6 +369,12 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     setRecording(true);
     try {
       const video = await cam.recordAsync({ maxDuration: MAX_SEC });
+      if (!mountedRef.current) {
+        if (video?.uri) {
+          void FileSystem.deleteAsync(video.uri, { idempotent: true }).catch(() => undefined);
+        }
+        return;
+      }
       const s = startRef.current;
       const durationSec = s ? Math.min(MAX_SEC, (Date.now() - s.ms) / 1000) : 0;
       if (video?.uri) {
@@ -375,13 +383,15 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
         showToast('未能保存录像，请重试', { tone: 'warn' });
       }
     } catch (e) {
-      showToast('录制失败', { tone: 'error', detail: e instanceof Error ? e.message : String(e) });
+      if (mountedRef.current) {
+        showToast('录制失败', { tone: 'error', detail: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
       if (stopTimer.current) clearTimeout(stopTimer.current);
       stopTimer.current = null;
       recordingRef.current = false;
-      setRecording(false);
       startRef.current = null;
+      if (mountedRef.current) setRecording(false);
     }
   }, [clock, micPerm?.granted, ready, recordAudio, rememberGuideDismissed]);
 
@@ -402,19 +412,35 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   }, []);
 
   // Leaving the app mid-take: finish the file cleanly instead of letting the OS kill the camera.
+  // Returning to 'active' (e.g. from Android Settings): refresh Camera & Microphone permissions.
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => {
-      if (s !== 'active' && recordingRef.current) stop();
+      if (s === 'active') {
+        void getCam();
+        void getMic();
+      } else if (recordingRef.current) {
+        stop();
+      }
     });
     return () => sub.remove();
-  }, [stop]);
+  }, [getCam, getMic, stop]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (stopTimer.current) clearTimeout(stopTimer.current);
-    },
-    [],
-  );
+      stopTimer.current = null;
+      if (recordingRef.current) {
+        stopRequested.current = true;
+        try {
+          cameraRef.current?.stopRecording();
+        } catch {
+          // camera already unmounted
+        }
+      }
+    };
+  }, []);
 
   const camGranted = camPerm?.granted ?? false;
   const micGranted = micPerm?.granted ?? false;
@@ -450,7 +476,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     void (async () => {
       micAsked.current = true;
       const res = await requestMic().catch(() => null);
-      if (recordingRef.current) return;
+      if (!mountedRef.current || recordingRef.current) return;
       if (res?.granted) {
         saveRecordAudio(true);
         showToast('已开启环境声录制', { tone: 'info' });

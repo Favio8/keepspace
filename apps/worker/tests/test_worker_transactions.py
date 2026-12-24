@@ -89,7 +89,9 @@ def test_malformed_expiry_skips_unsafe_directories(tmp_path):
         conn.execute("UPDATE uploads SET expires_at = ?", (b"broken",))
         conn.commit()
     assert service.cleanup_expired_uploads() == 1
-    assert service.get_upload(uid).status == "expired"
+    with pytest.raises(KeepSpaceError) as error:
+        service.get_upload(uid)
+    assert error.value.code == "ERR_UPLOAD_EXPIRED"
     with pytest.raises(KeepSpaceError):
         service.get_upload("../bad")
 
@@ -119,7 +121,7 @@ def test_invalid_manifest_isolation_range_and_cache(tmp_path):
         assert r.status_code == 206 and r.content == b"fgh"
         assert r.headers["content-range"] == "bytes 5-7/8"
         assert r.headers["content-type"] == "audio/mp4"
-        assert "must-revalidate" in r.headers["cache-control"]
+        assert r.headers["cache-control"] == "private, no-cache"
         assert client.get(audio, headers={"range": "bytes=100-"}).status_code == 416
 
 

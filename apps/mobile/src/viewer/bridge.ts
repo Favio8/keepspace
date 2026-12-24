@@ -108,7 +108,14 @@ export function parseHostControl(raw: string): HostControl | null {
     case 'sway':
       return { ks_host: 'sway', ok: v.ok === true, on: v.on === true };
     case 'load': {
-      const phase = v.phase === 'start' || v.phase === 'progress' || v.phase === 'end' ? v.phase : null;
+      const phase =
+        v.phase === 'start' || v.phase === 'progress' || v.phase === 'end'
+          ? v.phase
+          : typeof v.done === 'boolean'
+            ? v.done
+              ? 'end'
+              : 'progress'
+            : null;
       if (!phase) return null;
       return {
         ks_host: 'load',
@@ -134,27 +141,76 @@ export const LOAD_HOOK_SCRIPT = `
   if (window.__ksHostLoadHook) return; window.__ksHostLoadHook = true;
   var RE = /\\.(ply|spz|splat)(\\?|#|$)/i;
   function post(o) { try { if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch (e) {} }
-  var X = window.XMLHttpRequest; if (!X || !X.prototype) return;
-  var open = X.prototype.open, send = X.prototype.send;
-  X.prototype.open = function (m, u) { try { this.__ksSplat = RE.test(String(u)); } catch (e) {} return open.apply(this, arguments); };
-  X.prototype.send = function () {
-    if (this.__ksSplat) {
-      var x = this, last = 0;
+  function postEnd(ok) {
+    if (!ok) { post({ ks_host: 'load', phase: 'end', loaded: 0, total: null, ok: false }); return; }
+    setTimeout(function () {
+      var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
+      raf(function () { raf(function () { post({ ks_host: 'load', phase: 'end', loaded: 0, total: null, ok: true }); }); });
+    }, 0);
+  }
+  var X = window.XMLHttpRequest;
+  if (X && X.prototype) {
+    var open = X.prototype.open, send = X.prototype.send;
+    X.prototype.open = function (m, u) { try { this.__ksSplat = RE.test(String(u)); } catch (e) {} return open.apply(this, arguments); };
+    X.prototype.send = function () {
+      if (this.__ksSplat) {
+        var x = this, last = 0;
+        post({ ks_host: 'load', phase: 'start', loaded: 0, total: null, ok: true });
+        x.addEventListener('progress', function (e) {
+          var now = Date.now(); if (now - last < 150) return; last = now;
+          post({ ks_host: 'load', phase: 'progress', loaded: e.loaded, total: e.lengthComputable ? e.total : null, ok: true });
+        });
+        x.addEventListener('loadend', function () {
+          var ok = (x.status === 0 || (x.status >= 200 && x.status < 300)) && !!x.response;
+          postEnd(ok);
+        });
+      }
+      return send.apply(this, arguments);
+    };
+  }
+  var origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function (input) {
+      var url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+      if (!RE.test(url)) return origFetch.apply(this, arguments);
       post({ ks_host: 'load', phase: 'start', loaded: 0, total: null, ok: true });
-      x.addEventListener('progress', function (e) {
-        var now = Date.now(); if (now - last < 150) return; last = now;
-        post({ ks_host: 'load', phase: 'progress', loaded: e.loaded, total: e.lengthComputable ? e.total : null, ok: true });
-      });
-      x.addEventListener('loadend', function () {
-        var ok = (x.status === 0 || (x.status >= 200 && x.status < 300)) && !!x.response;
-        setTimeout(function () {
-          var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
-          raf(function () { raf(function () { post({ ks_host: 'load', phase: 'end', loaded: 0, total: null, ok: ok }); }); });
-        }, 0);
-      });
-    }
-    return send.apply(this, arguments);
-  };
+      var finished = false;
+      function finish(ok) { if (finished) return; finished = true; postEnd(ok); }
+      return origFetch.apply(this, arguments).then(function (res) {
+        if (!res || !res.ok) { finish(false); return res; }
+        try {
+          if (res.body && typeof res.body.getReader === 'function' && typeof ReadableStream === 'function' && typeof Response === 'function') {
+            var reader = res.body.getReader();
+            var cl = res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : 0;
+            var total = Number.isFinite(cl) && cl > 0 ? cl : null;
+            var loaded = 0, last = 0;
+            var stream = new ReadableStream({
+              pull: function (ctrl) {
+                return reader.read().then(function (chunk) {
+                  if (chunk.done) { ctrl.close(); finish(true); return; }
+                  if (chunk.value) {
+                    loaded += chunk.value.byteLength || chunk.value.length || 0;
+                    var now = Date.now();
+                    if (now - last >= 150) {
+                      last = now;
+                      post({ ks_host: 'load', phase: 'progress', loaded: loaded, total: total, ok: true });
+                    }
+                    ctrl.enqueue(chunk.value);
+                  }
+                }, function (err) { ctrl.error(err); finish(false); throw err; });
+              },
+              cancel: function (reason) { finish(false); return reader.cancel(reason); }
+            });
+            var wrapped = new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers });
+            try { Object.defineProperty(wrapped, 'url', { value: res.url }); } catch (e) {}
+            return wrapped;
+          }
+        } catch (e) {}
+        finish(true);
+        return res;
+      }, function (err) { finish(false); throw err; });
+    };
+  }
 })();
 true;
 `;
@@ -171,11 +227,12 @@ export function streamProbeScript(token: string): string {
 /**
  * Runs one stream step (`expr`, e.g. `window.__ksStreamChunk("...")`) and acks it with `seq`, so
  * the host sends the next ~1 MiB slice only after the WebView has consumed this one. Promise-
- * returning steps are awaited before the ack.
+ * returning steps (such as `__ksStreamFinish`) are awaited before the ack, and `false` / `-1`
+ * results or rejected Promises are reported as `stream_error`.
  */
 export function streamStepScript(token: string, seq: number, expr: string): string {
   const t = JSON.stringify(token);
-  return `(function(){var post=${POST_FN};function fail(e){post({ks_host:'stream_error',token:${t},message:String((e&&e.message)||e)});}function ack(){post({ks_host:'stream_ack',token:${t},seq:${seq}});}try{var r=${expr};if(r&&typeof r.then==='function'){r.then(ack,fail);}else{ack();}}catch(e){fail(e);}})();true;`;
+  return `(function(){var post=${POST_FN};function fail(e){post({ks_host:'stream_error',token:${t},message:String((e&&e.message)||e)});}function done(v){if(v===false||v===-1){fail('stream step returned '+String(v));return;}post({ks_host:'stream_ack',token:${t},seq:${seq}});}try{var r=${expr};if(r&&typeof r.then==='function'){r.then(done,fail);}else{done(r);}}catch(e){fail(e);}})();true;`;
 }
 
 /**

@@ -5,7 +5,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import { useEffect, useRef, useState } from 'react';
-import { Linking, Modal, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { AppState, Linking, Modal, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radius, spacing } from '../theme/tokens';
@@ -24,11 +24,19 @@ export function QrScannerModal({ visible, onClose, onResult }: QrScannerModalPro
   const insets = useSafeAreaInsets();
   const { width: winW, height: winH } = useWindowDimensions();
   const frame = Math.round(Math.min(FRAME_MAX, Math.min(winW, winH) * 0.55));
-  const [perm, requestPerm] = useCameraPermissions();
+  const [perm, requestPerm, getPerm] = useCameraPermissions();
   const [hint, setHint] = useState<string | null>(null);
   const handled = useRef(false);
   const lastBad = useRef<string>('');
   const asked = useRef(false);
+
+  useEffect(() => {
+    if (!visible) return;
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') void getPerm();
+    });
+    return () => sub.remove();
+  }, [visible, getPerm]);
 
   useEffect(() => {
     if (!visible) {

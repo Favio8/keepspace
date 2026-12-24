@@ -22,6 +22,8 @@ export interface GalleryCardProps {
   progress?: number | null;
   /** Auth headers for remote (http) covers served by the Worker. */
   headers?: Record<string, string>;
+  /** Current node online state; reconnecting resets broken remote cover attempts. */
+  online?: boolean;
   /** Must be a stable callback (memo). */
   onPress: (item: GalleryItem) => void;
 }
@@ -36,16 +38,16 @@ function CoverPlaceholder(): JSX.Element {
   );
 }
 
-function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, onPress }: GalleryCardProps): JSX.Element {
+function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, online, onPress }: GalleryCardProps): JSX.Element {
   const [broken, setBroken] = useState(false);
   const scale = useRef(new Animated.Value(1)).current;
   const height = Math.round((width * 4) / 3);
   const showCover = !!item.coverUri && !broken;
 
-  // A new cover (re-download, rebuilt space) deserves a fresh attempt.
+  // A new cover, updated auth headers, or coming back online deserves a fresh attempt.
   useEffect(() => {
     setBroken(false);
-  }, [item.coverUri]);
+  }, [item.coverUri, headers, online]);
 
   const parallax = tilt
     ? { transform: [{ translateX: tilt.x }, { translateY: tilt.y }, { scale: 1.08 }] }

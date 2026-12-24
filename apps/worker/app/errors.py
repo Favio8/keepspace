@@ -47,7 +47,7 @@ def error_envelope(
 def _http_status_to_code(status_code: int) -> str:
     mapping = {
         401: "ERR_UNAUTHORIZED",
-        403: "ERR_UNAUTHORIZED",
+        403: "ERR_FORBIDDEN",
         404: "ERR_NOT_FOUND",
         422: "ERR_INVALID_PAYLOAD",
         507: "ERR_INSUFFICIENT_DISK",

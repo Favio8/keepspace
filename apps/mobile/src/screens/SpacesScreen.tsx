@@ -155,7 +155,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
   const paired = node.creds !== null;
   const headers = useMemo(() => getClient()?.authHeaders(), [node.creds]);
 
-  // Rebuild cards whenever local Vault content, the remote list or deferred sizes change.
+  // Rebuild cards whenever local Vault content, the remote list, deferred sizes, endpoint URL or online state change.
   useEffect(() => {
     let alive = true;
     loadGallery()
@@ -171,7 +171,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     return () => {
       alive = false;
     };
-  }, [sync.vaultVersion, sync.remote, sync.deferred]);
+  }, [sync.vaultVersion, sync.remote, sync.deferred, node.creds?.baseUrl, online]);
 
   const items = useMemo(() => filterGallery(allItems, query), [allItems, query]);
 
@@ -362,11 +362,12 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
           downloading={mine || sync.downloading === item.id}
           progress={mine && dl ? dl.progress : null}
           headers={headers}
+          online={online}
           onPress={openItem}
         />
       );
     },
-    [cardWidth, dl, headers, openItem, sync.downloading, tiltValue],
+    [cardWidth, dl, headers, online, openItem, sync.downloading, tiltValue],
   );
 
   const getItemLayout = useCallback(

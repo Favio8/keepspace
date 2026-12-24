@@ -2,19 +2,10 @@
  * SHA-256 helpers. `crypto.subtle` only exists in secure contexts (https / localhost), so a
  * plain-HTTP LAN page (http://192.168.x.x:8787) falls back to the pure-JS @noble/hashes
  * implementation. Whole-file hashing is always incremental (pure JS) to keep memory flat.
- *
- * @noble/hashes is loaded on demand (first upload), so it is not part of the console's
- * startup bundle. The embed bundle never imports this module.
- * WebCrypto 仅在安全上下文可用；局域网 HTTP 下自动降级为纯 JS 实现（按需加载）。
+ * The embed bundle never imports this module.
+ * WebCrypto 仅在安全上下文可用；局域网 HTTP 下自动降级为纯 JS 实现。
  */
-
-type NobleSha256 = typeof import("@noble/hashes/sha2.js").sha256;
-
-let noble: Promise<NobleSha256> | null = null;
-const loadNoble = (): Promise<NobleSha256> => {
-  noble ??= import("@noble/hashes/sha2.js").then((m) => m.sha256);
-  return noble;
-};
+import { sha256 } from "@noble/hashes/sha2.js";
 
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
@@ -25,7 +16,7 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export const webCryptoAvailable = (): boolean =>
-  typeof crypto !== "undefined" && typeof crypto.subtle?.digest === "function" && window.isSecureContext;
+  typeof crypto !== "undefined" && typeof crypto.subtle?.digest === "function" && typeof window !== "undefined" && window.isSecureContext;
 
 export async function sha256Hex(data: ArrayBuffer): Promise<string> {
   if (webCryptoAvailable()) {
@@ -36,7 +27,6 @@ export async function sha256Hex(data: ArrayBuffer): Promise<string> {
       /* fall through to pure JS */
     }
   }
-  const sha256 = await loadNoble();
   return bytesToHex(sha256(new Uint8Array(data)));
 }
 
@@ -46,12 +36,16 @@ export interface IncrementalHash {
 }
 
 export async function createIncrementalSha256(): Promise<IncrementalHash> {
-  const sha256 = await loadNoble();
   const h = sha256.create();
+  let finalized: string | null = null;
   return {
     update: (data) => {
+      if (finalized !== null) throw new Error("Cannot update finalized IncrementalHash");
       h.update(new Uint8Array(data));
     },
-    hex: () => bytesToHex(h.digest()),
+    hex: () => {
+      if (finalized === null) finalized = bytesToHex(h.digest());
+      return finalized;
+    },
   };
 }

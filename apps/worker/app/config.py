@@ -17,10 +17,14 @@ PresetName = Literal["fast", "balanced", "high", "custom"]
 
 
 def _resolve_worker_path(raw: str | Path) -> Path:
-    path = Path(raw)
-    if path.is_absolute():
-        return path
-    return (WORKER_ROOT / path).resolve()
+    return (WORKER_ROOT / raw).resolve()
+
+
+def _standalone_root() -> Path | None:
+    directory = os.getenv("KEEPSPACE_USER_DATA_DIR")
+    if os.getenv("KEEPSPACE_STANDALONE") == "1" and directory:
+        return Path(directory).expanduser().resolve()
+    return None
 
 
 class Settings(BaseSettings):
@@ -28,12 +32,28 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=(str(REPO_ROOT / ".env"), str(WORKER_ROOT / ".env")),
-        env_file_encoding="utf-8",
+        env_file_encoding="utf-8-sig",
         extra="ignore",
         case_sensitive=False,
     )
 
+    def __init__(self, **values):
+        root = _standalone_root()
+        if root is not None:
+            root.mkdir(parents=True, exist_ok=True)
+            values.setdefault("_env_file", root / ".env")
+        super().__init__(**values)
+        if os.getenv("KEEPSPACE_STANDALONE") != "1":
+            self.keepspace_demo_dir = None
+        if root is not None:
+            # Explicit init arguments, OS variables and .env all take priority.
+            if "data_dir" not in self.model_fields_set:
+                self.data_dir = root / "data"
+            if "vault_dir" not in self.model_fields_set:
+                self.vault_dir = root / "vault"
+
     # Storage & static directories
+    keepspace_demo_dir: Path | None = None
     vault_dir: Path = Field(default=Path("../../vault"))
     data_dir: Path = Field(default=Path("./data"))
     samples_dir: Path = Field(default=Path("../../samples"))
@@ -48,6 +68,9 @@ class Settings(BaseSettings):
     require_auth: bool = Field(default=True)
     require_vault_auth: bool = True
     pairing_token: str | None = Field(default=None)
+
+    # Comma-separated exact TCP peer addresses, empty by default.
+    trusted_proxies: str = ""
 
     # Remote access and Windows power management
     cloudflared_path: str = "cloudflared"
@@ -64,6 +87,10 @@ class Settings(BaseSettings):
     ffmpeg_path: str = Field(default="ffmpeg")
     colmap_path: str = Field(default="colmap")
     brush_path: str = Field(default="brush")
+
+    ffmpeg_timeout_sec: int = Field(default=300, gt=0)
+    colmap_timeout_sec: int = Field(default=1800, gt=0)
+    brush_timeout_sec: int = Field(default=7200, gt=0)
 
     colab_enabled: bool = True
     colab_gpu: Literal["T4", "L4", "G4", "A100", "H100"] = "A100"
@@ -155,7 +182,7 @@ class Settings(BaseSettings):
                 "sh_degree": self.sh_degree,
             },
         }
-        if (engine or self.reconstruction_engine) == "gsplat":
+        if (engine or self.reconstruction_engine) == "gsplat" and chosen != "custom":
             keys = ("target_frames", "max_image_edge", "max_splats", "iterations", "sh_degree")
             budgets = {
                 "fast": (60, 1280, 350_000, 5_000, 2),

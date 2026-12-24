@@ -3,8 +3,9 @@
   "private": true,
   "scripts": {
     "dev": "tauri dev",
-    "build:exe": "tauri build --no-bundle",
-    "build": "tauri build --bundles nsis"
+    "build:exe": "npm run stage && tauri build --no-bundle",
+    "stage": "..\\worker\\.venv\\Scripts\\python.exe ..\\..\\scripts\\stage_desktop_bundle.py",
+    "build": "npm run stage && tauri build --bundles nsis"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

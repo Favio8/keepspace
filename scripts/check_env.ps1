@@ -100,17 +100,35 @@ Write-Host ""
 $results = @()
 
 # Python (>= 3.11)
-$pyPath = Resolve-Tool -Configured $null -Fallbacks @("py", "python", "python3")
-$pyVer = "MISSING"
-$pyOk = $false
-if ($pyPath) {
-    $pyVer = if ($pyPath -like "*py.exe") { Get-ToolVersion $pyPath @("-3", "--version") }
-             else { Get-ToolVersion $pyPath @("--version") }
-    if ($pyVer -match 'Python\s+(\d+)\.(\d+)') {
-        $maj = [int]$Matches[1]; $min = [int]$Matches[2]
-        $pyOk = ($maj -gt 3 -or ($maj -eq 3 -and $min -ge 11))
+function Find-Python311 {
+    $candidates = @(
+        @{ Exe = "py"; Prefix = @("-3.12") },
+        @{ Exe = "py"; Prefix = @("-3.11") },
+        @{ Exe = "py"; Prefix = @("-3") },
+        @{ Exe = "python"; Prefix = @() },
+        @{ Exe = "python3"; Prefix = @() }
+    )
+    foreach ($c in $candidates) {
+        $cmd = Get-Command $c.Exe -ErrorAction SilentlyContinue
+        if (-not $cmd) { continue }
+        try {
+            $verArgs = @($c.Prefix) + @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+            $verStr = (& $cmd.Source @verArgs 2>$null | Select-Object -First 1)
+            if ($verStr -and $verStr -match '^(\d+)\.(\d+)$') {
+                $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+                if ($maj -gt 3 -or ($maj -eq 3 -and $min -ge 11)) {
+                    return @{ Exe = $cmd.Source; Prefix = $c.Prefix; Version = "$maj.$min" }
+                }
+            }
+        } catch {}
     }
+    return $null
 }
+
+$py = Find-Python311
+$pyPath = $py.Exe
+$pyVer = if ($py) { $py.Version } else { "MISSING" }
+$pyOk = [bool]$py
 $results += [PSCustomObject]@{
     Tool = "Python (3.11+)"
     Required = "Core Worker"
@@ -205,6 +223,31 @@ $results += [PSCustomObject]@{
     Version = $brushVer
     Path = if ($brushPath) { $brushPath } else { "-" }
     Hint = "Run scripts/install_engines.ps1 or download Brush Windows zip into tools/brush/"
+}
+
+# Optional desktop runtime and remote tunnel.
+$webView = Get-ItemProperty -Path @(
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*",
+    "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\*",
+    "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\*"
+) -ErrorAction SilentlyContinue | Where-Object {
+    $_.name -like "*WebView2*" -and $_.pv -and $_.pv -ne "0.0.0.0"
+} | Select-Object -First 1
+$results += [PSCustomObject]@{
+    Tool = "WebView2"
+    Required = "Native desktop"
+    Status = if ($webView) { "OK" } else { "NOT DETECTED" }
+    Version = $webView.pv
+}
+$cfTool = if ($env:CLOUDFLARED_PATH) { $env:CLOUDFLARED_PATH } else { $envMap["CLOUDFLARED_PATH"] }
+$cfPath = Resolve-Tool -Configured $cfTool -Fallbacks @(
+    "cloudflared", (Join-Path $RepoRoot "tools\cloudflared\cloudflared.exe")
+)
+$results += [PSCustomObject]@{
+    Tool = "cloudflared"
+    Required = "Remote tunnel"
+    Status = if ($cfPath) { "OK" } else { "NOT DETECTED" }
+    Version = if ($cfPath) { Get-ToolVersion $cfPath @("--version") } else { "-" }
 }
 
 Write-Host "[Toolchain Status]" -ForegroundColor Cyan

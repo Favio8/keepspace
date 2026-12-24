@@ -9,6 +9,7 @@
  */
 import type { MemoryPin } from "../bridge/protocol";
 import { getDesktopWorkerUrl, isTauriDesktop } from "../desktop/tauriBridge";
+import { signVaultRelativePath } from "./hmac";
 import type {
   ApiErrorBody,
   AttachmentResponse,
@@ -83,7 +84,7 @@ export function candidateBaseUrls(preferred?: string | null): string[] {
   if (fromEnv) out.push(fromEnv);
   const remembered = safeStorage()?.getItem(BASE_KEY);
   const isTauriOrigin = window.location.hostname === "tauri.localhost" || window.location.protocol === "tauri:";
-  if (!import.meta.env.DEV && !isTauriOrigin && /^https?:$/.test(window.location.protocol)) out.push(window.location.origin);
+  if (!import.meta.env.DEV && !isTauriOrigin && !isTauriDesktop() && /^https?:$/.test(window.location.protocol)) out.push(window.location.origin);
   if (remembered) out.push(remembered);
   out.push(DEFAULT_WORKER_URL);
   return [...new Set(out.map(trimSlash))];
@@ -97,6 +98,7 @@ interface RequestOptions {
   timeoutMs?: number;
   auth?: boolean;
   signal?: AbortSignal;
+  baseUrl?: string;
 }
 
 export class ApiClient {
@@ -113,30 +115,33 @@ export class ApiClient {
     this.token = queryToken ?? safeStorage()?.getItem(TOKEN_KEY) ?? null;
   }
 
-  /** Probes candidate URLs and locks onto the first healthy Worker. */
+  /** Probes candidate URLs without clobbering `this.baseUrl` until `/api/health` succeeds. */
   async discover(): Promise<HealthInfo> {
     let lastErr: unknown = null;
+    const prevBase = this.baseUrl;
     const baseCandidates = candidateBaseUrls(this.preferred);
     const desktopUrl = isTauriDesktop() ? await getDesktopWorkerUrl() : null;
     const candidates = desktopUrl
       ? [...new Set(this.preferred ? [trimSlash(this.preferred), trimSlash(desktopUrl), ...baseCandidates] : [trimSlash(desktopUrl), ...baseCandidates])]
       : baseCandidates;
-    for (const base of candidates) {
+    for (const candidate of candidates) {
       try {
-        this.baseUrl = base;
-        const health = await this.request<HealthInfo>("/api/health", { auth: false, timeoutMs: 2500 });
-        safeStorage()?.setItem(BASE_KEY, base);
+        const health = await this.request<HealthInfo>("/api/health", { auth: false, timeoutMs: 2500, baseUrl: candidate });
+        this.baseUrl = candidate;
+        safeStorage()?.setItem(BASE_KEY, candidate);
         return health;
       } catch (err) {
         lastErr = err;
       }
     }
+    this.baseUrl = this.preferred ?? prevBase;
     throw lastErr instanceof ApiError ? lastErr : new ApiError(0, "ERR_OFFLINE", "Worker unreachable");
   }
 
   /** Remembers a user-chosen node address (`keepspace.apiBase`) and tries it first next time. */
   preferBase(url: string): void {
     this.preferred = trimSlash(url);
+    this.baseUrl = this.preferred;
     safeStorage()?.setItem(BASE_KEY, this.preferred);
   }
 
@@ -154,17 +159,25 @@ export class ApiClient {
     else s?.removeItem(TOKEN_KEY);
   }
 
-  /** Resolves a Worker-relative path (`/vault/...`) to an absolute URL. */
+  /** Resolves a Worker-relative path (`/vault/...`) to an absolute URL, signing `/vault/*` when authenticated. */
   url(path: string | null | undefined): string | null {
     if (!path) return null;
-    if (/^(https?:|data:|blob:|file:)/i.test(path)) return path;
-    return `${this.baseUrl}${path.startsWith("/") ? "" : "/"}${path}`;
+    if (/^(https?:|data:|blob:|file:)/i.test(path)) {
+      if (this.token && path.startsWith(`${this.baseUrl}/vault/`)) {
+        const rel = path.slice(this.baseUrl.length);
+        return `${this.baseUrl}${signVaultRelativePath(rel, this.token)}`;
+      }
+      return path;
+    }
+    const rel = path.startsWith("/") ? path : `/${path}`;
+    const signed = signVaultRelativePath(rel, this.token);
+    return `${this.baseUrl}${signed}`;
   }
 
   vaultFile(spaceId: string, relPath: string): string {
     if (/^(https?:|data:|blob:|\/)/i.test(relPath)) return this.url(relPath) ?? relPath;
-    const clean = relPath.split("/").map(encodeURIComponent).join("/");
-    return `${this.baseUrl}/vault/${encodeURIComponent(spaceId)}/${clean}`;
+    const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+    return this.url(`/vault/${encodeURIComponent(spaceId)}/${clean}`)!;
   }
 
   async request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -181,7 +194,7 @@ export class ApiClient {
     opts.signal?.addEventListener("abort", onAbort);
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, {
+      res = await fetch(`${opts.baseUrl ?? this.baseUrl}${path}`, {
         method: opts.method ?? "GET",
         headers,
         body,

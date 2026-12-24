@@ -98,10 +98,13 @@ export class SplatSorter {
 
   /** Requests a depth order for `row`. Main-thread mode applies it before returning. */
   request(row: Row): void {
-    if (!this.needsSort(row)) return;
     if (this.worker) {
       if (this.inFlight || !this.back) {
         this.pending = row;
+        return;
+      }
+      if (!this.needsSort(row)) {
+        this.pending = null;
         return;
       }
       this.inFlight = true;
@@ -111,6 +114,10 @@ export class SplatSorter {
       this.back = null;
       const msg: SortRequest = { type: "sort", id: ++this.seq, viewRow: row, out };
       this.worker.postMessage(msg, [out.buffer]);
+      return;
+    }
+    if (!this.needsSort(row)) {
+      this.pending = null;
       return;
     }
     this.lastRow = row;
@@ -136,7 +143,7 @@ export class SplatSorter {
     if (this.pending) {
       const next = this.pending;
       this.pending = null;
-      this.request(next);
+      if (this.needsSort(next)) this.request(next);
     }
   }
 

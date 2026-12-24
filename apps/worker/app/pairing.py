@@ -26,7 +26,6 @@ from fastapi import Request
 
 from app import __version__
 from app.config import Settings
-from app.engines.colab_engine import colab_available
 from app.errors import KeepSpaceError
 from app.media import resolve_binary
 from app.remote_access import RemoteAccessManager, normalize_url
@@ -236,25 +235,39 @@ class AuthRateLimiter:
         self._failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def record_failure(self, ip: str) -> None:
-        with self._lock:
-            now = monotonic()
-            cutoff = now - 60
-            while self._failures and next(iter(self._failures.values()))[-1] <= cutoff:
-                self._failures.popitem(last=False)
-            attempts = self._failures.setdefault(ip, deque(maxlen=21))
-            self._failures.move_to_end(ip)
-            while attempts and attempts[0] <= cutoff:
+    def _attempts(self, ip: str, now: float) -> deque[float] | None:
+        cutoff = now - 60
+        while self._failures and next(iter(self._failures.values()))[-1] <= cutoff:
+            self._failures.popitem(last=False)
+        attempts = self._failures.get(ip)
+        if attempts:
+            while attempts[0] <= cutoff:
                 attempts.popleft()
-            attempts.append(now)
-            if len(attempts) > 20:
+            if len(attempts) >= 20:
                 raise KeepSpaceError(
                     "ERR_RATE_LIMITED", "Too many failed authentication attempts, please wait", 429,
                 )
+        return attempts
+
+    def check_allowed(self, ip: str) -> None:
+        with self._lock:
+            self._attempts(ip[:128].strip().lower(), monotonic())
+
+    def record_failure(self, ip: str) -> None:
+        ip = ip[:128].strip().lower()
+        with self._lock:
+            now = monotonic()
+            attempts = self._attempts(ip, now)
+            if attempts is None:
+                if len(self._failures) >= 4096:
+                    self._failures.popitem(last=False)
+                attempts = self._failures[ip] = deque(maxlen=20)
+            attempts.append(now)
+            self._failures.move_to_end(ip)
 
     def clear(self, ip: str) -> None:
         with self._lock:
-            self._failures.pop(ip, None)
+            self._failures.pop(ip[:128].strip().lower(), None)
 
 
 class PairingManager:
@@ -264,6 +277,7 @@ class PairingManager:
         self.settings = settings
         self.remote_access = remote_access or RemoteAccessManager(settings)
         self.rate_limiter = AuthRateLimiter()
+        self.trusted_proxies = frozenset(ip.strip() for ip in settings.trusted_proxies.split(",") if ip.strip())
         self._token: str | None = None
         self._telemetry_lock = threading.Lock()
         self._telemetry: _Telemetry | None = None
@@ -303,8 +317,11 @@ class PairingManager:
         if resolve_binary(cfg.ffmpeg_path) and resolve_binary(cfg.colmap_path):
             if resolve_binary(cfg.brush_path):
                 engines.append("brush")
-            if cfg.colab_enabled and colab_available(cfg.colab_wsl_distro):
-                engines.append("gsplat")
+            if cfg.colab_enabled:
+                from app.engines.colab_engine import colab_available
+
+                if colab_available(cfg.colab_wsl_distro):
+                    engines.append("gsplat")
         return engines
 
     def _sample_telemetry(self) -> _Telemetry:
@@ -474,10 +491,23 @@ def require_direct_localhost(request: Request) -> None:
         )
 
 
-def _check_access(request: Request, valid: bool) -> None:
-    pairing: PairingManager = request.app.state.pairing
-    if not is_direct_localhost_request(request):
-        ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
+def _check_client(request: Request, pairing: PairingManager) -> str | None:
+    if is_direct_localhost_request(request):
+        return None
+    peer = request.client.host if request.client else "unknown"
+    if peer in pairing.trusted_proxies or (
+        peer in {"127.0.0.1", "::1"} and pairing.remote_access.tunnel.tunnel_state == "running"
+    ):
+        forwarded = request.headers.get("cf-connecting-ip", "")
+        ip = _normalize_ip(forwarded) if len(forwarded) <= 128 else None
+        if ip:
+            peer = str(ip)
+    pairing.rate_limiter.check_allowed(peer)
+    return peer
+
+
+def _check_access(pairing: PairingManager, ip: str | None, valid: bool) -> None:
+    if ip is not None:
         if valid:
             pairing.rate_limiter.clear(ip)
         else:
@@ -491,7 +521,8 @@ def require_auth(request: Request) -> None:
     pairing: PairingManager = request.app.state.pairing
     if not pairing.settings.require_auth:
         return
-    _check_access(request, pairing.verify_token(extract_request_token(request)))
+    ip = _check_client(request, pairing)
+    _check_access(pairing, ip, pairing.verify_token(extract_request_token(request)))
 
 
 def require_pairing_access(request: Request) -> None:
@@ -505,10 +536,11 @@ def require_vault_access(request: Request, space_id: str, file_path: str) -> Non
     cfg = pairing.settings
     if not cfg.require_auth or not cfg.require_vault_auth or is_direct_localhost_request(request):
         return
+    ip = _check_client(request, pairing)
     cookie = request.cookies.get(VAULT_COOKIE, "")
     valid = (
         pairing.verify_token(extract_request_token(request))
         or (cookie.isascii() and hmac.compare_digest(cookie, pairing.vault_session))
         or pairing.verify_vault_signature(request, space_id, file_path)
     )
-    _check_access(request, valid)
+    _check_access(pairing, ip, valid)

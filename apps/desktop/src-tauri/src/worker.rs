@@ -1,82 +1,172 @@
+use crate::job::ManagedWorker;
+use serde::Serialize;
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use crate::job::ManagedWorker;
-
 const DEFAULT_PORT: u16 = 8787;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const POLL: Duration = Duration::from_millis(200);
+const GRACE: Duration = Duration::from_secs(32);
 
-pub fn resolve_workspace_root() -> Option<PathBuf> {
-    let saved =
-        env::var_os("APPDATA").map(|base| PathBuf::from(base).join("KeepSpace/workspace.txt"));
-    resolve_workspace_root_from(
-        env::var_os("KEEPSPACE_ROOT").as_deref().map(Path::new),
-        env::current_exe().ok().as_deref().and_then(Path::parent),
-        env::current_dir().ok().as_deref(),
-        saved.as_deref(),
-    )
+#[derive(Debug)]
+struct Runtime {
+    root: PathBuf,
+    worker: PathBuf,
+    python: PathBuf,
+    user_data: Option<PathBuf>,
 }
 
-fn resolve_workspace_root_from(
-    explicit: Option<&Path>,
-    exe_dir: Option<&Path>,
-    cwd: Option<&Path>,
-    saved: Option<&Path>,
-) -> Option<PathBuf> {
-    let valid = |root: &Path| root.join("apps/worker/run.py").is_file();
-    let found = explicit
-        .into_iter()
-        .chain(exe_dir.into_iter().chain(cwd).flat_map(Path::ancestors))
-        .find(|root| valid(root));
-    if let Some(root) = found {
+impl Runtime {
+    fn repo(root: &Path) -> Option<Self> {
         let root = std::path::absolute(root).ok()?;
-        if let Some(path) = saved {
-            if let Some(parent) = path.parent() {
+        let worker = root.join("apps/worker");
+        let python = worker.join(".venv/Scripts/python.exe");
+        (worker.join("run.py").is_file() && python.is_file()).then_some(Self {
+            root,
+            worker,
+            python,
+            user_data: None,
+        })
+    }
+
+    fn discover(
+        explicit: Option<&Path>,
+        exe: Option<&Path>,
+        cwd: Option<&Path>,
+        resources: Option<&Path>,
+        local: Option<&Path>,
+        saved: &Path,
+    ) -> Option<Self> {
+        if let Some(runtime) = explicit
+            .into_iter()
+            .chain(exe.into_iter().chain(cwd).flat_map(Path::ancestors))
+            .find_map(Self::repo)
+        {
+            if let Some(parent) = saved.parent() {
                 if let Err(err) = fs::create_dir_all(parent)
-                    .and_then(|_| fs::write(path, root.to_string_lossy().as_bytes()))
+                    .and_then(|_| fs::write(saved, runtime.root.to_string_lossy().as_bytes()))
                 {
                     eprintln!("Could not save KeepSpace workspace: {err}");
                 }
             }
+            return Some(runtime);
         }
-        return Some(root);
+        if let (Some(resources), Some(local)) = (resources, local) {
+            let root = resources.join("bundle");
+            let python = root.join("python/python.exe");
+            let worker = root.join("worker");
+            if python.is_file() && worker.join("run.py").is_file() {
+                return Some(Self {
+                    root,
+                    worker,
+                    python,
+                    user_data: Some(local.join("KeepSpace")),
+                });
+            }
+        }
+        let contents = fs::read_to_string(saved).ok()?;
+        let root = Path::new(contents.trim_start_matches('\u{feff}').trim());
+        if !root.is_absolute() {
+            return None;
+        }
+        Self::repo(root)
     }
-    let contents = fs::read_to_string(saved?).ok()?;
-    let root = PathBuf::from(contents.trim_start_matches('\u{feff}').trim());
-    (root.is_absolute() && valid(&root)).then_some(root)
-}
 
-fn read_configured_port(root: &Path) -> u16 {
-    let contents = fs::read_to_string(root.join(".env")).unwrap_or_default();
-    contents
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .rev()
-        .find_map(|line| {
-            let (key, value) = line.split('#').next()?.split_once('=')?;
-            if !key.trim().eq_ignore_ascii_case("PORT") {
+    fn setting<T>(
+        &self,
+        key: &str,
+        os: Option<&str>,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        os.and_then(unquote).and_then(&parse).or_else(|| {
+            [self.user_data.as_ref().unwrap_or(&self.worker), &self.root]
+                .into_iter()
+                .find_map(|dir| {
+                    let contents = fs::read_to_string(dir.join(".env")).ok()?;
+                    contents
+                        .trim_start_matches('\u{feff}')
+                        .lines()
+                        .rev()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once('=')?;
+                            if !name.trim().eq_ignore_ascii_case(key) {
+                                return None;
+                            }
+                            parse(unquote(value)?)
+                        })
+                })
+        })
+    }
+
+    fn port(&self, os: Option<&str>) -> u16 {
+        self.setting("PORT", os, |s| {
+            if s.len() > 5 || !s.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
-            let value = value.trim();
-            let value = match value.as_bytes().first()? {
-                b'\'' => value.strip_prefix('\'')?.strip_suffix('\'')?,
-                b'"' => value.strip_prefix('"')?.strip_suffix('"')?,
-                _ => value,
-            };
-            if value.len() > 5 || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            value.parse::<u16>().ok().filter(|p| *p > 0)
+            s.parse::<u16>().ok().filter(|p| *p != 0)
         })
         .unwrap_or(DEFAULT_PORT)
+    }
+
+    fn vault(&self, os: Option<&str>) -> PathBuf {
+        self.setting("VAULT_DIR", os, |value| Some(self.worker.join(value)))
+            .unwrap_or_else(|| self.user_data.as_ref().unwrap_or(&self.root).join("vault"))
+    }
+
+    fn spawn(&self, port: u16, log: File) -> io::Result<Child> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
+        let secret = format!("{:032x}", u128::from_le_bytes(bytes));
+        let mut vars: Vec<(&str, OsString)> = vec![
+            ("PYTHONUNBUFFERED", "1".into()),
+            ("PYTHONIOENCODING", "utf-8".into()),
+            ("PYTHONNOUSERSITE", "1".into()),
+            ("PYTHONDONTWRITEBYTECODE", "1".into()),
+            ("PORT", port.to_string().into()),
+            ("KEEPSPACE_SHUTDOWN_SECRET", secret.clone().into()),
+        ];
+        if let Some(data) = &self.user_data {
+            vars.extend([
+                ("KEEPSPACE_STANDALONE", "1".into()),
+                ("KEEPSPACE_USER_DATA_DIR", data.into()),
+                (
+                    "KEEPSPACE_DEMO_DIR",
+                    self.root.join("samples/demo_scene").into(),
+                ),
+                ("PYTHONPATH", self.worker.clone().into()),
+            ]);
+        }
+        let process = ManagedWorker::spawn(&self.python, &self.worker, log, &vars)?;
+        Ok(Child { process, secret })
+    }
+}
+
+fn unquote(value: &str) -> Option<&str> {
+    let value = value.trim_start_matches('\u{feff}').trim();
+    let inner = match value.chars().next()? {
+        quote @ ('\'' | '"') => {
+            let (inner, tail) = value[1..].split_once(quote)?;
+            if !tail.trim().is_empty() && !tail.trim().starts_with('#') {
+                return None;
+            }
+            inner
+        }
+        _ => value.split('#').next()?.trim(),
+    };
+    (!inner.is_empty()).then_some(inner)
 }
 
 fn parse_health_response(response: &[u8]) -> bool {
@@ -93,147 +183,317 @@ fn parse_health_response(response: &[u8]) -> bool {
         .split_ascii_whitespace();
     matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1"))
         && status.next() == Some("200")
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|data| data["status"] == "ok")
+        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|data| {
+            data["status"] == "ok"
+                && data["version"].is_string()
+                && data["engine"].is_string()
+                && data["mock_mode"].is_boolean()
+        })
 }
 
-fn is_worker_healthy(port: u16, timeout: Duration) -> bool {
-    fn probe(port: u16, timeout: Duration) -> io::Result<bool> {
-        let deadline = Instant::now() + timeout;
-        let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
-        stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-        stream.write_all(
-            b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        )?;
-        let mut response = [0u8; 16 * 1024];
-        let mut used = 0;
-        while used < response.len() {
-            stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-            let n = stream.read(&mut response[used..])?;
-            if n == 0 {
-                return Ok(parse_health_response(&response[..used]));
-            }
-            used += n;
+fn connect(port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
+}
+
+fn request(port: u16, text: &str, timeout: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect(port, timeout)?;
+    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+    stream.write_all(text.as_bytes())?;
+    let mut response = vec![0; 16 * 1024];
+    let mut used = 0;
+    while used < response.len() {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let n = stream.read(&mut response[used..])?;
+        if n == 0 {
+            response.truncate(used);
+            return Ok(response);
         }
-        Ok(false)
+        used += n;
     }
-    probe(port, timeout).unwrap_or(false)
+    Err(io::Error::other("Worker response too large"))
+}
+
+fn healthy(port: u16, timeout: Duration) -> bool {
+    request(
+        port,
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        timeout,
+    )
+    .is_ok_and(|response| parse_health_response(&response))
+}
+
+fn shutdown_request(port: u16, secret: &str) -> String {
+    format!("POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-KeepSpace-Shutdown-Secret: {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+struct Child {
+    process: ManagedWorker,
+    secret: String,
+}
+
+impl Child {
+    // Keep the Job handle alive until both the venv launcher and server are gone.
+    fn shutdown(self, port: u16, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        let mut delivered = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if matches!(self.process.try_wait(), Ok(Some(_))) {
+                if connect(port, POLL.min(remaining)).is_err() {
+                    return true;
+                }
+            } else if !delivered {
+                // Quit may arrive while Python is still importing modules.
+                delivered = request(
+                    port,
+                    &shutdown_request(port, &self.secret),
+                    Duration::from_secs(2).min(remaining),
+                )
+                .is_ok_and(|response| {
+                    response.starts_with(b"HTTP/1.1 202 ") || response.starts_with(b"HTTP/1.0 202 ")
+                });
+            }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerState {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub port: u16,
+}
+
+pub enum Action {
+    Restart,
+    Quit,
 }
 
 pub struct WorkerSupervisor {
-    root: Option<PathBuf>,
+    runtime: Option<Runtime>,
     pub port: u16,
-    state: Mutex<Lifecycle>,
-}
-
-#[derive(Default)]
-struct Lifecycle {
-    managed: Option<ManagedWorker>,
-    stopped: bool,
+    pub log_path: PathBuf,
+    current: Mutex<WorkerState>,
+    control: Sender<Action>,
+    restarting: AtomicBool,
+    quitting: AtomicBool,
+    pub finished: AtomicBool,
 }
 
 impl WorkerSupervisor {
-    pub fn new(root: Option<PathBuf>) -> Self {
-        let port = root
-            .as_deref()
-            .map(read_configured_port)
-            .unwrap_or(DEFAULT_PORT);
-        Self {
-            root,
-            port,
-            state: Mutex::default(),
-        }
+    pub fn new(resources: Option<&Path>) -> (Self, Receiver<Action>) {
+        let roaming = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir)
+            .join("KeepSpace");
+        let runtime = Runtime::discover(
+            env::var_os("KEEPSPACE_ROOT").as_deref().map(Path::new),
+            env::current_exe().ok().as_deref().and_then(Path::parent),
+            env::current_dir().ok().as_deref(),
+            resources,
+            env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            &roaming.join("workspace.txt"),
+        );
+        Self::from_runtime(runtime, roaming)
     }
 
-    pub fn root(&self) -> io::Result<&Path> {
-        self.root.as_deref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "未找到 KeepSpace 工作区，请设置 KEEPSPACE_ROOT 或从项目目录启动。",
-            )
-        })
+    fn from_runtime(runtime: Option<Runtime>, roaming: PathBuf) -> (Self, Receiver<Action>) {
+        let port = runtime
+            .as_ref()
+            .map_or(DEFAULT_PORT, |r| r.port(env::var("PORT").ok().as_deref()));
+        let log_path = runtime
+            .as_ref()
+            .map_or(roaming, |r| {
+                r.user_data.clone().unwrap_or_else(|| r.worker.join("data"))
+            })
+            .join("launcher.log");
+        let (control, rx) = mpsc::channel();
+        (
+            Self {
+                runtime,
+                port,
+                log_path,
+                control,
+                current: Mutex::new(WorkerState {
+                    status: "starting",
+                    message: None,
+                    port,
+                }),
+                restarting: AtomicBool::new(true),
+                quitting: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            },
+            rx,
+        )
     }
 
-    pub fn log_path(&self) -> io::Result<PathBuf> {
-        Ok(self.root()?.join("apps/worker/data/launcher.log"))
+    fn runtime(&self) -> io::Result<&Runtime> {
+        self.runtime.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
+            "未找到可用的 KeepSpace 节点。请重新安装桌面版，或将 KEEPSPACE_ROOT 指向含 apps/worker/run.py 和 .venv/Scripts/python.exe 的项目目录。"))
+    }
+
+    pub fn vault(&self) -> io::Result<PathBuf> {
+        Ok(self.runtime()?.vault(env::var("VAULT_DIR").ok().as_deref()))
     }
 
     pub fn open_log(&self) -> io::Result<File> {
-        let log = self.log_path()?;
-        fs::create_dir_all(log.parent().unwrap())?;
-        OpenOptions::new().create(true).append(true).open(log)
+        fs::create_dir_all(self.log_path.parent().unwrap())?;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
     }
 
-    pub fn ensure_running(&self) -> io::Result<()> {
-        if is_worker_healthy(self.port, PROBE_TIMEOUT) {
-            // An existing external server is never adopted or stopped.
+    pub fn report(&self, error: impl std::fmt::Display) {
+        eprintln!("{error}");
+        if let Ok(mut log) = self.open_log() {
+            let _ = writeln!(log, "[KeepSpace] {error}");
+        }
+    }
+
+    pub fn state(&self) -> WorkerState {
+        self.current.lock().unwrap().clone()
+    }
+
+    pub fn restart(&self) -> io::Result<()> {
+        if !self.quitting.load(Ordering::Acquire) && !self.restarting.swap(true, Ordering::AcqRel) {
+            self.control
+                .send(Action::Restart)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    pub fn quit(&self) {
+        if !self.quitting.swap(true, Ordering::AcqRel) {
+            let _ = self.control.send(Action::Quit);
+        }
+    }
+
+    fn ensure_running(&self, child: &mut Option<Child>) -> io::Result<()> {
+        let runtime = self.runtime()?;
+        if healthy(self.port, PROBE_TIMEOUT) {
+            // Never send shutdown to an external worker, including on restart.
             return Ok(());
         }
-        let worker = self.root()?.join("apps/worker");
-        let python = worker.join(".venv/Scripts/python.exe");
-        if !python.is_file() {
+        if connect(self.port, POLL).is_ok() {
             return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Missing {}", python.display()),
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "端口 {} 已被占用，无法验证 KeepSpace 节点。请检查 PORT。",
+                    self.port
+                ),
             ));
         }
-        let log = self.open_log()?;
-        {
-            // Serialize process creation with quit, never the network probes or sleeps.
-            let mut state = self.state.lock().unwrap();
-            if state.stopped || state.managed.is_some() {
-                return Ok(());
-            }
-            state.managed = Some(ManagedWorker::spawn(&python, &worker, log)?);
+        if self.quitting.load(Ordering::Acquire) {
+            return Ok(());
         }
-
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            {
-                let mut state = self.state.lock().unwrap();
-                let Some(child) = &state.managed else {
-                    return Ok(());
-                };
-                if let Some(code) = child.try_wait()? {
-                    state.managed.take();
-                    return Err(io::Error::other(format!(
-                        "Worker exited during startup ({code})"
-                    )));
-                }
+        let managed = child.insert(runtime.spawn(self.port, self.open_log()?)?);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.quitting.load(Ordering::Acquire) {
+            if let Some(code) = managed.process.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "算力节点启动失败（退出码 {code}），请查看运行日志。"
+                )));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.shutdown();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Worker failed to start in 15s",
+                    "算力节点启动超时（30 秒）。",
                 ));
             }
-            if is_worker_healthy(self.port, PROBE_TIMEOUT.min(remaining)) {
+            if healthy(self.port, PROBE_TIMEOUT.min(remaining)) {
                 return Ok(());
             }
-            thread::sleep(
-                Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())),
-            );
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+        Ok(())
+    }
+
+    fn stop(&self, child: &mut Option<Child>) {
+        if let Some(child) = child.take() {
+            if !child.shutdown(self.port, GRACE) {
+                self.report("算力节点未在 15 秒内退出，已关闭进程组。请检查云端 GPU 状态。");
+            }
         }
     }
 
-    pub fn shutdown(&self) {
-        let managed = {
-            let mut state = self.state.lock().unwrap();
-            state.stopped = true;
-            state.managed.take()
+    // Only this background thread ever owns the job. The UI reads snapshots and
+    // sends requests, so startup, watchdog, restart and exit cannot race a drop.
+    pub fn run(&self, rx: Receiver<Action>, notify: impl Fn(WorkerState)) {
+        let publish = |status, message: Option<String>| {
+            if let Some(error) = &message {
+                self.report(error);
+            }
+            let state = WorkerState {
+                status,
+                message,
+                port: self.port,
+            };
+            *self.current.lock().unwrap() = state.clone();
+            notify(state);
         };
-        drop(managed);
+        let mut child = None;
+        'launch: while !self.quitting.load(Ordering::Acquire) {
+            publish("starting", None);
+            self.stop(&mut child);
+            if self.quitting.load(Ordering::Acquire) {
+                break;
+            }
+            let result = self.ensure_running(&mut child);
+            if self.quitting.load(Ordering::Acquire) {
+                break;
+            }
+            self.restarting.store(false, Ordering::Release);
+            match result {
+                Ok(()) => publish("ready", None),
+                Err(err) => {
+                    publish("error", Some(err.to_string()));
+                    self.stop(&mut child);
+                }
+            }
+            loop {
+                match rx.recv_timeout(Duration::from_secs(8)) {
+                    Ok(Action::Quit) | Err(RecvTimeoutError::Disconnected) => break 'launch,
+                    Ok(Action::Restart) => continue 'launch,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(managed) = &child {
+                            match managed.process.try_wait() {
+                                Ok(None) => (),
+                                Ok(Some(code)) => {
+                                    child.take();
+                                    publish(
+                                        "error",
+                                        Some(format!(
+                                            "算力节点意外退出（{code}），请重启算力节点。"
+                                        )),
+                                    );
+                                }
+                                Err(err) => publish("error", Some(err.to_string())),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.stop(&mut child);
+        self.finished.store(true, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        net::TcpListener,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::{net::TcpListener, sync::atomic::AtomicUsize};
+
+    const HEALTH: &str = "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\",\"version\":\"1\",\"engine\":\"mock\",\"mock_mode\":true}";
 
     struct Fixture(PathBuf);
 
@@ -251,11 +511,29 @@ mod tests {
             Self(path)
         }
 
-        fn workspace(&self, name: &str) -> PathBuf {
+        fn repo(&self, name: &str) -> PathBuf {
             let root = self.0.join(name);
-            fs::create_dir_all(root.join("apps/worker")).unwrap();
+            fs::create_dir_all(root.join("apps/worker/.venv/Scripts")).unwrap();
             fs::write(root.join("apps/worker/run.py"), "").unwrap();
+            fs::write(root.join("apps/worker/.venv/Scripts/python.exe"), "").unwrap();
             root
+        }
+
+        fn standalone(&self) -> Runtime {
+            let root = self.0.join("bundle");
+            fs::create_dir_all(root.join("worker")).unwrap();
+            fs::create_dir_all(root.join("python")).unwrap();
+            fs::write(root.join("python/python.exe"), "").unwrap();
+            fs::write(root.join("worker/run.py"), "").unwrap();
+            Runtime::discover(
+                None,
+                None,
+                None,
+                Some(&self.0),
+                Some(&self.0),
+                &self.0.join("workspace.txt"),
+            )
+            .unwrap()
         }
     }
 
@@ -266,92 +544,126 @@ mod tests {
     }
 
     #[test]
-    fn read_configured_port_defaults_on_missing_and_invalid_settings() {
-        let fixture = Fixture::new();
-        assert_eq!(read_configured_port(&fixture.0), DEFAULT_PORT);
-        fs::write(fixture.0.join(".env"),
-            "# PORT=12\nOTHER_PORT=1\nPORT=0\nPORT=-1\nPORT=65536\nPORT=123abc\nPORT='123\"\nPORT=+7\nPORT=").unwrap();
-        assert_eq!(read_configured_port(&fixture.0), DEFAULT_PORT);
-    }
-
-    #[test]
-    fn read_configured_port_supports_bom_quotes_comments_and_last_valid_setting() {
-        let fixture = Fixture::new();
-        for (text, port) in [
-            ("\u{feff}PORT=1\r\n", 1),
-            (" port = '65535' # high", 65535),
-            ("PORT=80\n PORT = \"9234\"  # desktop\nPORT=99999", 9234),
-        ] {
-            fs::write(fixture.0.join(".env"), text).unwrap();
-            assert_eq!(read_configured_port(&fixture.0), port);
-        }
-    }
-
-    #[test]
-    fn parse_health_response_requires_http_success_and_top_level_ok() {
-        assert!(parse_health_response(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"extra\":1, \"status\": \"ok\"}"));
-        assert!(parse_health_response(
-            b"HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\"}"
-        ));
-        for invalid in [
-            "HTTP/1.1 2000 OK\r\n\r\n{\"status\":\"ok\"}",
-            "HTTP/1.1 500 Error\r\n\r\n{\"status\":\"ok\"}",
-            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"error\",\"other\":\"ok\"}",
-            "HTTP/1.1 200 OK\r\n\r\n{\"nested\":{\"status\":\"ok\"}}",
-            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"",
-            "HTTP/1.1 200 OK\r\n{\"status\":\"ok\"}",
-            "HTTP/1.1 200 OK\r\n\r\nnull",
-            "",
-        ] {
-            assert!(!parse_health_response(invalid.as_bytes()), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn resolve_workspace_root_from_honors_priority_and_persists_discoveries() {
-        let fixture = Fixture::new();
-        let explicit = fixture.workspace("explicit");
-        let exe = fixture.workspace("exe");
-        let cwd = fixture.workspace("cwd");
-        let saved = fixture.0.join("settings/workspace.txt");
+    fn discovery_prefers_valid_repos_then_bundle_then_saved() {
+        let f = Fixture::new();
+        let standalone = f.standalone();
+        let explicit = f.repo("explicit");
+        let exe = f.repo("exe");
+        let cwd = f.repo("cwd");
+        let saved = f.0.join("workspace.txt");
         let bin = exe.join("apps/desktop/src-tauri/target/release");
         let nested = cwd.join("apps/worker");
-        for (env, dirs, expected) in [
-            (Some(&explicit), Some(&bin), &explicit),
-            (Some(&fixture.0), Some(&bin), &exe),
-            (None, None, &cwd),
+        let resolve = |a, b, c| Runtime::discover(a, b, c, Some(&f.0), Some(&f.0), &saved);
+        assert_eq!(
+            resolve(Some(&explicit), Some(&bin), Some(&nested))
+                .unwrap()
+                .root,
+            explicit
+        );
+        fs::remove_file(explicit.join("apps/worker/.venv/Scripts/python.exe")).unwrap();
+        assert_eq!(
+            resolve(Some(&explicit), Some(&bin), Some(&nested))
+                .unwrap()
+                .root,
+            exe
+        );
+        assert_eq!(resolve(None, None, Some(&nested)).unwrap().root, cwd);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), cwd.to_string_lossy());
+        assert_eq!(resolve(None, None, None).unwrap().root, standalone.root);
+        fs::remove_file(standalone.python).unwrap();
+        fs::write(&saved, format!("\u{feff} {} \r\n", cwd.display())).unwrap();
+        assert_eq!(resolve(None, None, None).unwrap().root, cwd);
+        fs::remove_file(cwd.join("apps/worker/run.py")).unwrap();
+        assert!(resolve(None, None, None).is_none());
+    }
+
+    #[test]
+    fn port_accepts_bom_quotes_and_ignores_invalid_settings() {
+        let f = Fixture::new();
+        let r = Runtime::repo(&f.repo("repo")).unwrap();
+        assert_eq!(r.port(None), DEFAULT_PORT);
+        fs::write(r.root.join(".env"),"# PORT=12\nOTHER_PORT=1\nPORT=0\nPORT=-1\nPORT=65536\nPORT=123abc\nPORT='123\"\nPORT=+7\nPORT=").unwrap();
+        assert_eq!(r.port(None), DEFAULT_PORT);
+        fs::write(r.root.join(".env"), "\u{feff}port='65535' # high").unwrap();
+        assert_eq!(r.port(None), 65535);
+        fs::write(
+            r.worker.join(".env"),
+            "PORT=80\n PORT = \"9234\" # desktop\nPORT=99999",
+        )
+        .unwrap();
+        assert_eq!(r.port(Some("0")), 9234);
+        assert_eq!(r.port(Some("\u{feff}\"9001\"")), 9001);
+    }
+
+    #[test]
+    fn vault_and_log_paths_match_worker_settings() {
+        let f = Fixture::new();
+        let r = Runtime::repo(&f.repo("repo")).unwrap();
+        assert_eq!(r.vault(None), r.root.join("vault"));
+        fs::write(r.root.join(".env"), "VAULT_DIR='中文 # 1' # comment").unwrap();
+        assert_eq!(r.vault(None), r.worker.join("中文 # 1"));
+        fs::write(r.worker.join(".env"), "VAULT_DIR=local").unwrap();
+        assert_eq!(r.vault(None), r.worker.join("local"));
+        assert_eq!(r.vault(Some("C:/Photos")), Path::new("C:/Photos"));
+        let standalone = f.standalone();
+        let data = f.0.join("KeepSpace");
+        assert_eq!(standalone.vault(None), data.join("vault"));
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join(".env"), "\u{feff}PORT=8888\nVAULT_DIR=D:/空间").unwrap();
+        assert_eq!(standalone.port(None), 8888);
+        assert_eq!(standalone.vault(None), Path::new("D:/空间"));
+        let (supervisor, _) = WorkerSupervisor::from_runtime(Some(standalone), f.0.clone());
+        assert_eq!(supervisor.log_path, data.join("launcher.log"));
+    }
+
+    #[test]
+    fn health_requires_keep_space_fields_and_http_success() {
+        assert!(parse_health_response(HEALTH.as_bytes()));
+        assert!(parse_health_response(
+            HEALTH.replace("true", "false").as_bytes()
+        ));
+        for response in [
+            HEALTH.replace("200", "2000"),
+            HEALTH.replace("200", "500"),
+            HEALTH.replace("\"ok\"", "\"error\""),
+            HEALTH.replace("\"1\"", "1"),
+            HEALTH.replace("\"mock\"", "null"),
+            HEALTH.replace("true", "\"true\""),
+            "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\"}".into(),
+            "HTTP/1.1 200 OK\r\n\r\nnull".into(),
+            String::new(),
         ] {
-            let found = resolve_workspace_root_from(
-                env.map(PathBuf::as_path),
-                dirs.map(PathBuf::as_path),
-                Some(&nested),
-                Some(&saved),
-            );
-            assert_eq!(found.as_ref(), Some(expected));
-            assert_eq!(
-                fs::read_to_string(&saved).unwrap(),
-                expected.to_string_lossy()
-            );
+            assert!(!parse_health_response(response.as_bytes()), "{response}");
         }
     }
 
     #[test]
-    fn resolve_workspace_root_from_reads_installed_workspace_and_rejects_stale_paths() {
-        let fixture = Fixture::new();
-        let root = fixture.workspace("中文路径");
-        let saved = fixture.0.join("workspace.txt");
-        let resolve = || resolve_workspace_root_from(None, None, None, Some(&saved));
-        assert_eq!(resolve(), None);
-        fs::write(&saved, format!("\u{feff}  {} \r\n", root.display())).unwrap();
-        assert_eq!(resolve().as_ref(), Some(&root));
-        fs::remove_file(root.join("apps/worker/run.py")).unwrap();
-        assert_eq!(resolve(), None);
+    fn shutdown_header_is_private_and_body_is_empty() {
+        assert_eq!(shutdown_request(9123,"deadbeef"),"POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:9123\r\nX-KeepSpace-Shutdown-Secret: deadbeef\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 
     #[test]
-    fn external_worker_is_probed_and_left_running_on_shutdown() {
+    fn missing_runtime_reports_and_logs_without_connecting() {
+        let f = Fixture::new();
+        let (s, rx) = WorkerSupervisor::from_runtime(None, f.0.clone());
+        s.run(rx, |event| {
+            if event.status == "error" {
+                s.quit();
+                s.quit();
+            }
+        });
+        assert_eq!(s.state().status, "error");
+        assert!(fs::read_to_string(f.0.join("launcher.log"))
+            .unwrap()
+            .contains("KEEPSPACE_ROOT"));
+    }
+
+    #[test]
+    fn external_worker_only_receives_health_probes() {
+        let f = Fixture::new();
+        let (mut s, rx) = WorkerSupervisor::from_runtime(Some(f.standalone()), f.0.clone());
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = server.local_addr().unwrap().port();
+        s.port = server.local_addr().unwrap().port();
         let responder = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = server.accept().unwrap();
@@ -360,17 +672,141 @@ mod tests {
                 let mut request = vec![0; expected.len()];
                 stream.read_exact(&mut request).unwrap();
                 assert_eq!(request, expected);
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}")
-                    .unwrap();
+                stream.write_all(HEALTH.as_bytes()).unwrap();
             }
         });
-        let mut supervisor = WorkerSupervisor::new(None);
-        supervisor.port = port;
-        supervisor.ensure_running().unwrap();
-        assert!(supervisor.state.lock().unwrap().managed.is_none());
-        supervisor.shutdown();
-        assert!(is_worker_healthy(port, Duration::from_secs(2)));
+        s.run(rx, |event| {
+            if event.status != "starting" {
+                s.quit();
+            }
+        });
+        assert_eq!(s.state().status, "ready");
+        assert!(healthy(s.port, Duration::from_secs(2)));
         responder.join().unwrap();
+    }
+
+    fn managed_fixture(f: &Fixture, script: &str) -> (WorkerSupervisor, Receiver<Action>) {
+        let mut runtime = f.standalone();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        runtime.python = base.join("resources/bundle/python/python.exe");
+        if !runtime.python.is_file() {
+            runtime.python = base.join("../../worker/.venv/Scripts/python.exe");
+        }
+        fs::write(runtime.worker.join("run.py"), script).unwrap();
+        let (mut s, rx) = WorkerSupervisor::from_runtime(Some(runtime), f.0.clone());
+        s.port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        (s, rx)
+    }
+
+    #[test]
+    fn watchdog_reports_unexpected_exit() {
+        let f = Fixture::new();
+        let (s, rx) = managed_fixture(
+            &f,
+            r#"
+import os
+from http.server import HTTPServer, BaseHTTPRequestHandler
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok","engine":"mock","version":"1","mock_mode":true}')
+with HTTPServer(('127.0.0.1',int(os.environ['PORT'])), Handler) as server:
+    server.handle_request()
+raise SystemExit(42)
+"#,
+        );
+        let seen = Mutex::new(Vec::new());
+        s.run(rx, |event| {
+            seen.lock().unwrap().push(event.status);
+            if event.status == "error" {
+                s.quit();
+            }
+        });
+        assert_eq!(*seen.lock().unwrap(), ["starting", "ready", "error"]);
+        assert!(s.state().message.unwrap().contains("42"));
+    }
+
+    #[test]
+    fn timeout_keeps_the_job_until_grace_expires() {
+        let f = Fixture::new();
+        let (s, _rx) = managed_fixture(&f, "import time; time.sleep(60)");
+        let child = s
+            .runtime()
+            .unwrap()
+            .spawn(s.port, s.open_log().unwrap())
+            .unwrap();
+        let grace = Duration::from_millis(350);
+        let start = Instant::now();
+        assert!(!child.shutdown(s.port, grace));
+        assert!(start.elapsed() >= grace);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn managed_restart_and_quit_wait_for_cleanup_and_rotate_secret() {
+        let f = Fixture::new();
+        let (s, rx) = managed_fixture(
+            &f,
+            r#"
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+import os, time
+env = os.environ
+assert env['PYTHONIOENCODING'] == 'utf-8' and env['PYTHONUNBUFFERED'] == '1'
+assert env['KEEPSPACE_STANDALONE'] == env['PYTHONNOUSERSITE'] == '1'
+assert Path(env['PYTHONPATH']) == Path.cwd()
+assert Path(env['KEEPSPACE_DEMO_DIR']) == Path.cwd().parent / 'samples/demo_scene'
+secret = env['KEEPSPACE_SHUTDOWN_SECRET']
+assert len(secret) == 32 and int(secret,16)
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == '/api/health'
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok","engine":"mock","version":"1","mock_mode":true}')
+    def do_POST(self):
+        assert self.path == '/api/internal/shutdown'
+        assert self.headers['X-KeepSpace-Shutdown-Secret'] == secret
+        self.send_response(202)
+        self.end_headers()
+        self.server.done = True
+with HTTPServer(('127.0.0.1',int(env['PORT'])), Handler) as server:
+    while not getattr(server, 'done', False):
+        server.handle_request()
+time.sleep(0.35)
+import hashlib
+with (Path(env['KEEPSPACE_USER_DATA_DIR'])/'cleanup').open('a') as file:
+    print(hashlib.sha256(secret.encode()).hexdigest(), file=file)
+"#,
+        );
+        let events = Mutex::new(Vec::new());
+        s.run(rx, |event| {
+            let mut seen = events.lock().unwrap();
+            seen.push(event.status);
+            match event.status {
+                "ready" if seen.len() == 2 => s.restart().unwrap(),
+                "ready" | "error" => {
+                    s.quit();
+                    s.quit();
+                }
+                _ => (),
+            }
+        });
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["starting", "ready", "starting", "ready"],
+            "{}",
+            fs::read_to_string(&s.log_path).unwrap()
+        );
+        let markers = fs::read_to_string(f.0.join("KeepSpace/cleanup")).unwrap();
+        let lines: Vec<_> = markers.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_ne!(lines[0], lines[1]);
+        assert!(connect(s.port, POLL).is_err());
     }
 }

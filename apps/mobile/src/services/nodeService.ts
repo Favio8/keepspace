@@ -61,6 +61,16 @@ export const prefsStore = createStore<PrefsState>({ gyroParallax: true, wifiOnly
 type OnlineListener = () => void;
 const onlineListeners = new Set<OnlineListener>();
 
+export interface NodeHealthEvent {
+  becameOnline: boolean;
+  endpointChanged: boolean;
+}
+type HealthListener = (event: NodeHealthEvent) => void;
+const healthListeners = new Set<HealthListener>();
+
+type UnpairListener = () => void;
+const unpairListeners = new Set<UnpairListener>();
+
 /**
  * Fires whenever the node transitions offline/unknown -> online, OR upgrades from a remote route
  * (tailscale/tunnel/custom) back to a home route (lan/usb), waking held Wi-Fi-only uploads.
@@ -69,6 +79,22 @@ export function onNodeOnline(listener: OnlineListener): () => void {
   onlineListeners.add(listener);
   return () => {
     onlineListeners.delete(listener);
+  };
+}
+
+/** Fires on every successful `checkNode()` (including while already online, e.g. to wake paused uploads). */
+export function onNodeHealthy(listener: HealthListener): () => void {
+  healthListeners.add(listener);
+  return () => {
+    healthListeners.delete(listener);
+  };
+}
+
+/** Fires when `unpair()` clears credentials so dependent stores (e.g. syncStore) reset cleanly. */
+export function onNodeUnpair(listener: UnpairListener): () => void {
+  unpairListeners.add(listener);
+  return () => {
+    unpairListeners.delete(listener);
   };
 }
 
@@ -90,7 +116,9 @@ export function isOnHomeNetwork(): boolean {
   return activeKind === 'lan' || activeKind === 'usb';
 }
 
-let checking: Promise<void> | null = null;
+let checking: { promise: Promise<void>; epoch: number } | null = null;
+/** Monotonically incremented on `testAndSaveConnection()` and `unpair()` to discard stale `checkNode()` runs. */
+let credsEpoch = 0;
 let lastHomeProbeAt = 0;
 let lastPairingRefreshAt = 0;
 
@@ -129,12 +157,65 @@ function sameEndpoints(a: NodeEndpoint[] | undefined, b: NodeEndpoint[] | undefi
   return true;
 }
 
-function buildProbeOrder(
+function isAuthOrRateError(e: unknown): boolean {
+  const err = toApiError(e);
+  return err.status === 401 || err.code === 'ERR_UNAUTHORIZED' || err.status === 429 || err.code === 'ERR_RATE_LIMITED';
+}
+
+function authErrorMessage(e: unknown): string | null {
+  const err = toApiError(e);
+  if (err.status === 401 || err.code === 'ERR_UNAUTHORIZED') return '配对码已失效，请重新扫码配对';
+  if (err.status === 429 || err.code === 'ERR_RATE_LIMITED') return '尝试过于频繁，请稍后再试';
+  return null;
+}
+
+/**
+ * Races all probes in a tier concurrently, resolving as soon as the FIRST endpoint succeeds.
+ * If every probe fails, returns `{ winner: null, error }` (preferring 401/429 over network errors).
+ */
+function raceProbeTier<T>(
+  endpoints: NodeEndpoint[],
+  probe: (ep: NodeEndpoint) => Promise<T>,
+): Promise<{ winner: NodeEndpoint; value: T } | { winner: null; error: unknown }> {
+  if (endpoints.length === 0) return Promise.resolve({ winner: null, error: null });
+  if (endpoints.length === 1) {
+    const ep = endpoints[0];
+    return probe(ep).then(
+      (value) => ({ winner: ep, value }),
+      (error: unknown) => ({ winner: null, error }),
+    );
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = endpoints.length;
+    let chosenErr: unknown = null;
+    for (const ep of endpoints) {
+      probe(ep).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve({ winner: ep, value });
+        },
+        (err: unknown) => {
+          if (settled) return;
+          if (!chosenErr || isAuthOrRateError(err)) chosenErr = err;
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            resolve({ winner: null, error: chosenErr });
+          }
+        },
+      );
+    }
+  });
+}
+
+function buildProbeTiers(
   creds: NodeCredentials,
   wasOnline: boolean,
   prevKind: EndpointKind | null,
   opts: CheckOptions,
-): NodeEndpoint[] {
+): NodeEndpoint[][] {
   const baseList =
     creds.endpoints && creds.endpoints.length > 0
       ? creds.endpoints
@@ -142,64 +223,81 @@ function buildProbeOrder(
   const prioritized = mergeEndpoints([], baseList, creds.baseUrl);
   const currentUrl = normalizeBaseUrl(creds.baseUrl);
   const currentEp = prioritized.find((e) => e.url === currentUrl) ?? null;
+  const home = prioritized.filter((e) => isHomeEndpointKind(e.kind));
+  const remote = prioritized.filter((e) => !isHomeEndpointKind(e.kind));
 
   if (!wasOnline) {
     lastHomeProbeAt = Date.now();
-    return prioritized;
+    return [home, remote].filter((t) => t.length > 0);
   }
 
   if (isHomeEndpointKind(prevKind)) {
-    if (!currentEp) return prioritized;
-    return [currentEp, ...prioritized.filter((e) => e.url !== currentEp.url)];
+    if (!currentEp) return [home, remote].filter((t) => t.length > 0);
+    const otherHome = home.filter((e) => e.url !== currentEp.url);
+    return [[currentEp], otherHome, remote].filter((t) => t.length > 0);
   }
 
-  // Currently online on a remote route: re-probe home LAN/USB every 30 s, on detail view, or on resume.
+  // Currently online on a remote route:
+  // - On explicit `preferHome` (e.g. app resume), probe home tier first (in parallel, <=900 ms) so
+  //   returning home snaps back to LAN immediately.
+  // - Otherwise, when due for a home re-probe, race home endpoints IN PARALLEL with `currentEp`
+  //   so active remote pull-to-refresh is never blocked by dead home-LAN timeouts.
   const now = Date.now();
-  const shouldProbeHome = Boolean(opts.detail || opts.preferHome || now - lastHomeProbeAt >= HOME_REPROBE_MS);
-  if (shouldProbeHome) {
+  const otherRemote = currentEp ? remote.filter((e) => e.url !== currentEp.url) : remote;
+  if (opts.preferHome && home.length > 0) {
     lastHomeProbeAt = now;
-    const home = prioritized.filter((e) => isHomeEndpointKind(e.kind));
-    const rest = prioritized.filter((e) => !isHomeEndpointKind(e.kind));
-    if (currentEp && !isHomeEndpointKind(currentEp.kind)) {
-      return [...home, currentEp, ...rest.filter((e) => e.url !== currentEp.url)];
-    }
-    return [...home, ...rest];
+    const remoteTier = currentEp ? [currentEp, ...otherRemote] : otherRemote;
+    return [home, remoteTier].filter((t) => t.length > 0);
   }
-
+  const shouldProbeHome = Boolean(opts.detail || now - lastHomeProbeAt >= HOME_REPROBE_MS);
+  if (shouldProbeHome && home.length > 0) {
+    lastHomeProbeAt = now;
+    const tier1 = currentEp ? [...home, currentEp] : home;
+    return [tier1, otherRemote].filter((t) => t.length > 0);
+  }
   if (currentEp) {
-    return [currentEp, ...prioritized.filter((e) => e.url !== currentEp.url)];
+    const rest = prioritized.filter((e) => e.url !== currentEp.url);
+    return [[currentEp], rest].filter((t) => t.length > 0);
   }
-  return prioritized;
+  return [home, remote].filter((t) => t.length > 0);
 }
 
 export function checkNode(opts: CheckOptions = {}): Promise<void> {
-  if (checking) return checking;
-  checking = (async () => {
+  const epoch = credsEpoch;
+  if (checking && checking.epoch === epoch) return checking.promise;
+  const run = (async () => {
     const state = nodeStore.get();
     const creds = state.creds;
     if (!creds) {
-      nodeStore.set({ connection: 'unpaired', activeKind: null, health: null, pairing: null });
+      if (epoch === credsEpoch) {
+        nodeStore.set({ connection: 'unpaired', activeKind: null, health: null, pairing: null });
+      }
       return;
     }
     const wasOnline = state.connection === 'online';
     const prevKind = state.activeKind;
-    const candidates = buildProbeOrder(creds, wasOnline, prevKind, opts);
+    const tiers = buildProbeTiers(creds, wasOnline, prevKind, opts);
 
     let winner: NodeEndpoint | null = null;
     let health: HealthResponse | null = null;
     let lastError = '无法连接节点';
 
-    for (const ep of candidates) {
-      const probeClient = new ApiClient({ baseUrl: ep.url, token: creds.token });
-      try {
-        health = await probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind]);
-        winner = ep;
+    for (const tier of tiers) {
+      if (epoch !== credsEpoch) return;
+      const res = await raceProbeTier(tier, (ep) => {
+        const probeClient = new ApiClient({ baseUrl: ep.url, token: creds.token });
+        return probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind]);
+      });
+      if (epoch !== credsEpoch) return;
+      if (res.winner) {
+        winner = res.winner;
+        health = res.value;
         break;
-      } catch (e) {
-        lastError = toApiError(e).message;
       }
+      if (res.error) lastError = toApiError(res.error).message;
     }
 
+    if (epoch !== credsEpoch) return;
     if (!winner || !health) {
       nodeStore.set({ connection: 'offline', activeKind: null, lastCheckedAt: Date.now(), lastError });
       return;
@@ -210,32 +308,44 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
     let pairing: PairingInfo | null = nodeStore.get().pairing;
     let refreshedPairing = false;
     const now = Date.now();
-    // Refresh /api/pairing/info on initial connect, detail view, or every 60 s so newly enabled
-    // remote routes on the PC are learned automatically without re-scanning.
-    if (opts.detail || detailWanted || !pairing || now - lastPairingRefreshAt >= PAIRING_REFRESH_MS) {
+    // Refresh /api/pairing/info on initial connect, reconnect, detail view, or every 60 s so
+    // auth status is verified and remote routes stay current without re-scanning.
+    if (opts.detail || detailWanted || !wasOnline || !pairing || now - lastPairingRefreshAt >= PAIRING_REFRESH_MS) {
       try {
         const timeoutMs = Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[winnerEp.kind]);
         pairing = await winnerClient.pairingInfo(timeoutMs);
+        if (epoch !== credsEpoch) return;
         lastPairingRefreshAt = Date.now();
         refreshedPairing = true;
-      } catch {
-        // Stats and route discovery are best-effort once /api/health already succeeded.
+      } catch (e) {
+        if (epoch !== credsEpoch) return;
+        const authMsg = authErrorMessage(e);
+        if (authMsg) {
+          nodeStore.set({
+            connection: 'offline',
+            activeKind: null,
+            lastCheckedAt: Date.now(),
+            lastError: authMsg,
+          });
+          return;
+        }
+        // Other errors: stats and route discovery are best-effort once /api/health already succeeded.
       }
     }
 
+    if (epoch !== credsEpoch) return;
+
     let nextEndpoints: NodeEndpoint[];
     if (refreshedPairing && pairing) {
-      const existing =
-        pairing.remote && pairing.remote.tunnel_state === 'stopped' && !pairing.remote.tunnel_url
-          ? (creds.endpoints ?? []).filter((e) => e.kind !== 'tunnel')
-          : (creds.endpoints ?? []);
-      const incoming =
-        pairing.endpoints && pairing.endpoints.length > 0
-          ? pairing.endpoints
-          : pairing.base_url
-            ? [{ kind: inferEndpointKind(pairing.base_url), url: pairing.base_url }]
-            : [];
-      nextEndpoints = mergeEndpoints(existing, incoming, winnerEp.url);
+      const hasAuthoritativeList = Array.isArray(pairing.endpoints) && pairing.endpoints.length > 0;
+      const incoming = hasAuthoritativeList
+        ? pairing.endpoints!
+        : pairing.base_url
+          ? [{ kind: inferEndpointKind(pairing.base_url), url: pairing.base_url }]
+          : [];
+      nextEndpoints = mergeEndpoints(creds.endpoints ?? [], incoming, winnerEp.url, {
+        authoritativeServerKinds: hasAuthoritativeList,
+      });
     } else {
       nextEndpoints = mergeEndpoints(creds.endpoints ?? [], [winnerEp], winnerEp.url);
     }
@@ -248,13 +358,17 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
       endpoints: nextEndpoints,
     };
 
+    const endpointChanged = nextCreds.baseUrl !== creds.baseUrl;
     if (
-      nextCreds.baseUrl !== creds.baseUrl ||
+      endpointChanged ||
       nextCreds.nodeName !== creds.nodeName ||
       !sameEndpoints(nextCreds.endpoints, creds.endpoints)
     ) {
+      if (epoch !== credsEpoch) return;
       await saveCredentials(nextCreds).catch(() => undefined);
     }
+
+    if (epoch !== credsEpoch) return;
 
     nodeStore.set({
       creds: nextCreds,
@@ -270,10 +384,12 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
     if (!wasOnline || upgradedToHome) {
       onlineListeners.forEach((l) => l());
     }
+    healthListeners.forEach((l) => l({ becameOnline: !wasOnline || upgradedToHome, endpointChanged }));
   })().finally(() => {
-    checking = null;
+    if (checking?.epoch === epoch) checking = null;
   });
-  return checking;
+  checking = { promise: run, epoch };
+  return run;
 }
 
 /**
@@ -288,25 +404,31 @@ export async function testAndSaveConnection(
   const primaryUrl = normalizeBaseUrl(rawUrl);
   const cleanToken = token.trim();
   const candidates = mergeEndpoints([], extraEndpoints ?? [], primaryUrl);
+  const homeTier = candidates.filter((e) => isHomeEndpointKind(e.kind));
+  const remoteTier = candidates.filter((e) => !isHomeEndpointKind(e.kind));
+  const tiers = [homeTier, remoteTier].filter((t) => t.length > 0);
 
   let winner: NodeEndpoint | null = null;
   let info: PairingInfo | null = null;
   let lastErr: unknown = null;
 
-  for (const ep of candidates) {
-    const client = new ApiClient({ baseUrl: ep.url, token: cleanToken });
-    const timeoutMs =
-      candidates.length > 1
-        ? ENDPOINT_TIMEOUT_MS[ep.kind]
-        : Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind]);
-    try {
-      info = await client.pairingInfo(timeoutMs);
-      winner = ep;
+  for (const tier of tiers) {
+    const res = await raceProbeTier(tier, (ep) => {
+      const client = new ApiClient({ baseUrl: ep.url, token: cleanToken });
+      const timeoutMs =
+        candidates.length > 1
+          ? Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind])
+          : Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[ep.kind]);
+      return client.pairingInfo(timeoutMs);
+    });
+    if (res.winner) {
+      winner = res.winner;
+      info = res.value;
       break;
-    } catch (e) {
-      const err = toApiError(e);
-      if (err.code === 'ERR_UNAUTHORIZED') throw err;
-      lastErr = err;
+    }
+    if (res.error) {
+      if (isAuthOrRateError(res.error)) throw toApiError(res.error);
+      lastErr = res.error;
     }
   }
 
@@ -316,13 +438,15 @@ export async function testAndSaveConnection(
 
   const winnerEp = winner;
   const seeded = mergeEndpoints([], extraEndpoints ?? [], winnerEp.url);
-  const serverEndpoints =
-    info.endpoints && info.endpoints.length > 0
-      ? info.endpoints
-      : info.base_url
-        ? [{ kind: inferEndpointKind(info.base_url), url: info.base_url }]
-        : [];
-  const endpoints = mergeEndpoints(seeded, serverEndpoints, winnerEp.url);
+  const hasAuthoritativeList = Array.isArray(info.endpoints) && info.endpoints.length > 0;
+  const serverEndpoints = hasAuthoritativeList
+    ? info.endpoints!
+    : info.base_url
+      ? [{ kind: inferEndpointKind(info.base_url), url: info.base_url }]
+      : [];
+  const endpoints = mergeEndpoints(seeded, serverEndpoints, winnerEp.url, {
+    authoritativeServerKinds: hasAuthoritativeList,
+  });
   const activeKind = endpoints.find((e) => e.url === winnerEp.url)?.kind ?? winnerEp.kind;
 
   const creds: NodeCredentials = {
@@ -331,6 +455,9 @@ export async function testAndSaveConnection(
     nodeName: info.node_name,
     endpoints,
   };
+  // Invalidate any in-flight checkNode() from before this pairing.
+  credsEpoch += 1;
+  checking = null;
   await saveCredentials(creds);
 
   const client = new ApiClient({ baseUrl: winnerEp.url, token: cleanToken });
@@ -354,14 +481,18 @@ export async function testAndSaveConnection(
     pairedAt: now,
   });
   onlineListeners.forEach((l) => l());
+  healthListeners.forEach((l) => l({ becameOnline: true, endpointChanged: true }));
   return info;
 }
 
 export async function unpair(): Promise<void> {
+  credsEpoch += 1;
+  checking = null;
   lastHomeProbeAt = 0;
   lastPairingRefreshAt = 0;
   await clearCredentials();
-  nodeStore.set({ creds: null, connection: 'unpaired', activeKind: null, health: null, pairing: null });
+  nodeStore.set({ creds: null, connection: 'unpaired', activeKind: null, health: null, pairing: null, lastError: null });
+  unpairListeners.forEach((l) => l());
 }
 
 export async function setGyroParallax(enabled: boolean): Promise<void> {

@@ -52,15 +52,32 @@ interface TextureArrays {
   colors: Uint8Array;
   /** SH bytes packed into RGBA32UI texels (`shDegree` texels per splat), or null for SH0. */
   sh: Uint32Array | null;
+  shDegree: number;
   centerH: number;
   covH: number;
   shH: number;
 }
 
-function buildTextureArrays(data: SplatData): TextureArrays {
+const DEFAULT_MAX_TEXTURE_SIZE = 16384;
+
+function buildTextureArrays(data: SplatData, maxTextureSize = DEFAULT_MAX_TEXTURE_SIZE): TextureArrays {
   const n = data.count;
+  const limit = Number.isFinite(maxTextureSize) && maxTextureSize > 0 ? Math.floor(maxTextureSize) : DEFAULT_MAX_TEXTURE_SIZE;
   const centerH = Math.max(1, Math.ceil(n / TEX_WIDTH));
   const covH = Math.max(1, Math.ceil((n * 2) / TEX_WIDTH));
+  if (Math.max(centerH, covH) > limit) {
+    const maxSplats = Math.floor((TEX_WIDTH * limit) / 2);
+    throw new Error(`ERR_LOAD_FAILED: scene has ${n.toLocaleString()} splats (texture height ${Math.max(centerH, covH)} exceeds GPU MAX_TEXTURE_SIZE ${limit}; max ~${maxSplats.toLocaleString()} splats)`);
+  }
+  const sourceDegree = effectiveShDegree(data);
+  let degree = sourceDegree;
+  while (degree > 0 && Math.max(1, Math.ceil((n * degree) / TEX_WIDTH)) > limit) {
+    degree--;
+  }
+  if (degree < sourceDegree) {
+    console.warn(`[splat-mesh] SH texture height exceeds GPU MAX_TEXTURE_SIZE (${limit}); downgrading SH degree ${sourceDegree} → ${degree}`);
+  }
+  const shH = degree > 0 ? Math.max(1, Math.ceil((n * degree) / TEX_WIDTH)) : 1;
   const centers = new Float32Array(TEX_WIDTH * centerH * 4);
   for (let i = 0; i < n; i++) {
     centers[i * 4] = data.centers[i * 3]!;
@@ -71,10 +88,8 @@ function buildTextureArrays(data: SplatData): TextureArrays {
   buildCovariances(data, covs);
   const colors = new Uint8Array(TEX_WIDTH * centerH * 4);
   colors.set(data.colors.subarray(0, n * 4));
-  const degree = effectiveShDegree(data);
-  const shH = Math.max(1, Math.ceil((n * degree) / TEX_WIDTH));
-  const sh = degree > 0 ? buildShTexels(data.sh!, n, degree, shH) : null;
-  return { centers, covs, colors, sh, centerH, covH, shH };
+  const sh = degree > 0 ? buildShTexels(data.sh!, n, degree, shH, sourceDegree) : null;
+  return { centers, covs, colors, sh, shDegree: degree, centerH, covH, shH };
 }
 
 /** SH degree actually renderable: 0 when the bands are missing or shorter than declared. */
@@ -90,19 +105,20 @@ const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
  * texels of 16 bytes (4 bytes per uint, little-endian: block byte j sits in uint j >> 2 at bit
  * 8·(j & 3)). Degree 1 → 1 texel (16 B), 2 → 2 texels (32 B), 3 → 3 texels (48 B) per splat.
  */
-export function buildShTexels(src: Uint8Array, n: number, degree: number, height: number): Uint32Array {
-  const stride = shBytesPerSplat(degree);
+export function buildShTexels(src: Uint8Array, n: number, degree: number, height: number, sourceDegree = degree): Uint32Array {
+  const srcStride = shBytesPerSplat(sourceDegree);
+  const dstStride = shBytesPerSplat(degree);
   const block = degree * 16;
   const words = new Uint32Array(TEX_WIDTH * height * 4);
   if (LITTLE_ENDIAN) {
     const bytes = new Uint8Array(words.buffer);
-    for (let i = 0; i < n; i++) bytes.set(src.subarray(i * stride, (i + 1) * stride), i * block);
+    for (let i = 0; i < n; i++) bytes.set(src.subarray(i * srcStride, i * srcStride + dstStride), i * block);
     return words;
   }
   for (let i = 0; i < n; i++) {
-    const s = i * stride;
+    const s = i * srcStride;
     const o = (i * block) >> 2;
-    for (let j = 0; j < stride; j++) words[o + (j >> 2)]! |= src[s + j]! << ((j & 3) * 8);
+    for (let j = 0; j < dstStride; j++) words[o + (j >> 2)]! |= src[s + j]! << ((j & 3) * 8);
   }
   return words;
 }
@@ -138,10 +154,11 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
   private readonly drawSize = new THREE.Vector2();
   private readonly invWorld = new THREE.Matrix4();
   private readonly sortView = new THREE.Matrix4();
+  private readonly maxTextureSize: number;
 
-  constructor(data: SplatData) {
+  constructor(data: SplatData, maxTextureSize = DEFAULT_MAX_TEXTURE_SIZE) {
     const n = data.count;
-    const { centers, covs, colors, sh, centerH, covH, shH } = buildTextureArrays(data);
+    const { centers, covs, colors, sh, shDegree, centerH, covH, shH } = buildTextureArrays(data, maxTextureSize);
 
     const textures = [
       dataTexture(centers, centerH, THREE.FloatType),
@@ -181,7 +198,7 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
         uCovariances: { value: textures[1] },
         uColors: { value: textures[2] },
         uSh: { value: shTexture },
-        uShDegree: { value: sh ? data.shDegree : 0 },
+        uShDegree: { value: sh ? shDegree : 0 },
         uColorDomain: { value: data.colorDomain === "srgb" ? 0 : 1 },
         // Camera position in the mesh's local frame (SH directions live in the stored splat frame).
         uCameraPos: { value: new THREE.Vector3() },
@@ -203,6 +220,7 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
 
     super(geometry, material);
     this.data = data;
+    this.maxTextureSize = maxTextureSize;
     this.textures = textures;
     this.shTexture = shTexture;
     this.indexAttr = indexAttr;
@@ -283,7 +301,7 @@ export class SplatMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.S
   /** Marks GPU textures, buffers and the program dirty (used after a WebGL context restore). */
   reupload(): void {
     // The CPU copies were released after the first upload: rebuild them from SplatData.
-    const { centers, covs, colors, sh } = buildTextureArrays(this.data);
+    const { centers, covs, colors, sh } = buildTextureArrays(this.data, this.maxTextureSize);
     const arrays: Array<Float32Array | Uint8Array | Uint32Array> = sh ? [centers, covs, colors, sh] : [centers, covs, colors];
     this.textures.forEach((t, k) => {
       (t.image as { data: unknown }).data = arrays[k];

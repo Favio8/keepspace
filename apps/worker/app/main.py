@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
 import mimetypes
+import os
+import signal
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
 from app.api import health, jobs, remote, spaces, uploads
@@ -69,7 +76,27 @@ VAULT_MIME_TYPES: dict[str, str] = {
     ".txt": "text/plain; charset=utf-8",
 }
 
-NO_CACHE_VAULT_EXTENSIONS: frozenset[str] = frozenset({".json", ".jpg", ".jpeg", ".png", ".webp", ".log"})
+
+class VaultHeaders:
+    """Apply the same policy to assets, ranges, conditional requests and errors."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/vault/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_response(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "private, no-cache"
+                headers.add_vary_header("Cookie, Authorization, X-KeepSpace-Token")
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self.app(scope, receive, send_response)
 
 
 def _detect_vault_media_type(file_path: Path) -> str:
@@ -94,22 +121,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create a configured KeepSpace Worker FastAPI application."""
     cfg = settings or Settings()
 
+    async def seed_demo() -> None:
+        try:
+            await asyncio.to_thread(application.state.vault.seed_demo_if_empty)
+        except (OSError, ValueError, KeepSpaceError):
+            logger.exception("Unable to seed the optional demo scene")
+
+    async def wait_for_demo() -> None:
+        # Only gallery and vault reads/writes need to wait for first-run media generation.
+        task = getattr(application.state, "demo_task", None)
+        if task is not None:
+            await asyncio.shield(task)
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.db.init_db()
+        application.state.vault.sweep_temporary_directories()
         application.state.upload_service.cleanup_expired_uploads()
         _ = application.state.pairing.token
-        if cfg.seed_demo_scene:
-            application.state.vault.seed_demo_if_empty()
         application.state.job_runner.start()
         try:
             application.state.remote_access.startup()
+            if cfg.seed_demo_scene:
+                application.state.demo_task = asyncio.create_task(seed_demo())
             if cfg.print_qr_on_startup:
-                application.state.pairing.print_startup_banner()
+                threading.Thread(
+                    target=application.state.pairing.print_startup_banner,
+                    daemon=True, name="keepspace-banner",
+                ).start()
             yield
         finally:
-            application.state.remote_access.shutdown()
-            application.state.job_runner.shutdown()
+            try:
+                application.state.remote_access.shutdown()
+            finally:
+                application.state.job_runner.shutdown()
+                await wait_for_demo()
 
     application = FastAPI(
         title="KeepSpace Worker API",
@@ -127,12 +173,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
 
+    application.add_middleware(VaultHeaders)
+
     # Wire state dependencies eagerly so both lifespan and direct ASGI tests work seamlessly.
     db = WorkerDB(cfg.db_path)
     vault = VaultService(
         vault_dir=cfg.resolved_vault_dir,
         samples_dir=cfg.resolved_samples_dir,
         ffmpeg_path=cfg.ffmpeg_path,
+        demo_dir=cfg.keepspace_demo_dir,
     )
     remote_access = RemoteAccessManager(cfg)
     pairing = PairingManager(cfg, remote_access)
@@ -153,11 +202,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(remote.router)
     application.include_router(uploads.router)
     application.include_router(jobs.router)
-    application.include_router(spaces.router)
+    application.include_router(spaces.router, dependencies=[Depends(wait_for_demo)])
+
+    shutdown_secret = os.environ.get("KEEPSPACE_SHUTDOWN_SECRET", "")
+
+    @application.post("/api/internal/shutdown", status_code=202, include_in_schema=False)
+    async def shutdown(request: Request, background: BackgroundTasks) -> dict[str, str]:
+        if (
+            not shutdown_secret or not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or any(h in request.headers for h in ("cf-connecting-ip", "x-forwarded-for", "forwarded"))
+            or not hmac.compare_digest(
+                request.headers.get("x-keepspace-shutdown-secret", "").encode(), shutdown_secret.encode()
+            )
+        ):
+            raise KeepSpaceError("ERR_FORBIDDEN", "Shutdown denied", 403)
+        server = getattr(application.state, "uvicorn_server", None)
+        if server is not None:
+            server.should_exit = True
+        else:
+            background.add_task(signal.raise_signal, signal.SIGINT)
+        return {"status": "shutting_down"}
 
     @application.api_route(
         "/vault/{space_id}/{file_path:path}", methods=["GET", "HEAD"], tags=["vault"],
-        dependencies=[Depends(require_vault_access)],
+        dependencies=[Depends(require_vault_access), Depends(wait_for_demo)],
     )
     def serve_vault_file(space_id: str, file_path: str, request: Request) -> FileResponse:
         if _has_raw_traversal(request):
@@ -167,15 +235,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=422,
             )
         target = application.state.vault.resolve_vault_file(space_id, file_path)
-        headers = (
-            {"Cache-Control": "no-cache"}
-            if target.suffix.lower() in NO_CACHE_VAULT_EXTENSIONS
-            else {"Cache-Control": "private, max-age=0, must-revalidate"}
-        )
         return FileResponse(
             path=target,
             media_type=_detect_vault_media_type(target),
-            headers=headers,
         )
 
     # Optional Desktop Web Console static mount when packages/viewer/dist is built.

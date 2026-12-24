@@ -36,12 +36,19 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
   const photosRef = useRef(photos);
   photosRef.current = photos;
   const inFlight = useRef(0);
+  const aliveRef = useRef(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const titleInput = useRef<HTMLInputElement>(null);
 
-  useEffect(() => titleInput.current?.focus(), []);
+  useEffect(() => {
+    aliveRef.current = true;
+    titleInput.current?.focus();
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const dirty = title !== (initial?.title ?? "") || note !== (initial?.note ?? "") || !samePhotos(photos, initial?.photos ?? []) || uploading > 0;
   const dirtyCb = useRef(onDirtyChange);
@@ -49,18 +56,18 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
   useEffect(() => dirtyCb.current?.(dirty), [dirty]);
   useEffect(() => () => dirtyCb.current?.(false), []);
 
-  const addFiles = async (files: FileList | null): Promise<void> => {
-    if (!files) return;
+  const addFiles = async (picked: File[]): Promise<void> => {
+    if (picked.length === 0 || !aliveRef.current) return;
     setError(null);
     const room = MAX_PHOTOS - photosRef.current.length - inFlight.current;
     if (room <= 0) {
       setError(`每个锚点最多 ${MAX_PHOTOS} 张照片`);
       return;
     }
-    const picked = [...files];
     if (picked.length > room) setError(`每个锚点最多 ${MAX_PHOTOS} 张照片，已忽略多余的 ${picked.length - room} 张`);
     const list = picked.slice(0, room);
     for (const f of list) {
+      if (!aliveRef.current) break;
       if (!PHOTO_EXT.test(f.name)) {
         setError("仅支持 JPG / PNG / WebP 图片");
         continue;
@@ -74,16 +81,17 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
       setUploading(inFlight.current);
       try {
         const path = await onUploadPhoto(f);
+        if (!aliveRef.current) break;
         setPhotos((p) => {
           const next = p.length < MAX_PHOTOS ? [...p, path] : p;
           photosRef.current = next;
           return next;
         });
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (aliveRef.current) setError(err instanceof Error ? err.message : String(err));
       } finally {
         inFlight.current--;
-        setUploading(inFlight.current);
+        if (aliveRef.current) setUploading(inFlight.current);
       }
     }
   };
@@ -104,8 +112,10 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
         created_at: initial?.created_at ?? isoWithOffset(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setSaving(false);
+      if (aliveRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        setSaving(false);
+      }
     }
   };
 
@@ -151,7 +161,9 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
           </div>
           <input ref={fileInput} type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple hidden onChange={(e) => {
             const el = e.target as HTMLInputElement;
-            void addFiles(el.files).then(() => (el.value = ""));
+            const picked = el.files ? [...el.files] : [];
+            el.value = "";
+            if (picked.length > 0) void addFiles(picked);
           }} />
         </div>
         {error && <p class="ks-inline-error">{error}</p>}

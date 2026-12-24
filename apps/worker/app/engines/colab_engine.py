@@ -11,11 +11,11 @@ import math
 import re
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
 import numpy as np
@@ -67,13 +67,34 @@ def _command(distro: str, *args: str) -> list[str]:
     return [*prefix, 'export PATH="$HOME/.local/bin:$PATH"; export PYTHONUNBUFFERED=1; exec colab "$@"', "colab", *args]
 
 
-@lru_cache(maxsize=8)
-def colab_available(distro: str) -> bool:
-    try:
-        result = subprocess.run(_command(distro, "version"), capture_output=True, timeout=8)
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+class _ColabProbe:
+    """Coalesce concurrent WSL probes and allow configuration changes without restart."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, bool]] = {}
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __call__(self, distro: str) -> bool:
+        with self._lock:
+            cached = self._cache.get(distro)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+            try:
+                result = subprocess.run(_command(distro, "version"), capture_output=True, timeout=8)
+                available = result.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                available = False
+            if len(self._cache) >= 8 and distro not in self._cache:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[distro] = (time.monotonic() + (60 if available else 15), available)
+            return available
+
+
+colab_available = _ColabProbe()
 
 
 def _leases(path: Path) -> dict[str, str]:
@@ -91,7 +112,9 @@ def _update_lease(path: Path, name: str, distro: str | None) -> None:
     with storage_lock(path):
         leases = _leases(path)
         if distro is not None:
-            if not _SESSION.fullmatch(name) or name in leases:
+            if leases:
+                raise EngineError(_FAILED, "Unresolved Colab lease. Check colab sessions and restart the Worker.")
+            if not _SESSION.fullmatch(name):
                 raise EngineError(_FAILED, "Cannot reserve Colab session name")
             leases[name] = distro
         else:
@@ -110,6 +133,24 @@ def _confirmed_absent(name: str, output: str) -> bool:
         if not session or session[1] in ("?", name):
             return False
     return bool(lines)
+
+
+def _check_allocation_timeout(name: str, distro: str) -> None:
+    """A timed-out CLI may already have created a billable VM without local metadata."""
+    try:
+        listing = subprocess.run(
+            _command(distro, "sessions"), capture_output=True, timeout=15,
+            encoding="utf-8", errors="replace", check=False,
+        )
+        if listing.returncode == 0 and _confirmed_absent(name, listing.stdout):
+            return
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Unable to inspect Colab sessions after allocation timeout")
+    raise EngineError(
+        _FAILED, "Colab allocation timed out and a paid session may still exist. "
+        "GPU fallback cancelled. Run 'colab sessions' in WSL and check for an untracked [?] "
+        "or active session. Stop it in Colab before retrying.",
+    )
 
 
 def _stop(path: Path, name: str, distro: str) -> bool:
@@ -149,8 +190,8 @@ def recover_colab_leases(settings: Settings) -> None:
 
 
 def _dataset(ctx: JobContext, frames: FrameExtractionResult, poses: PoseEstimationResult) -> Path:
-    root = ctx.work_dir / "undistorted"
-    if poses.dataset_dir != root or poses.alignment is None or not poses.alignment.cameras:
+    root = ctx.work_dir.resolve() / "undistorted"
+    if poses.dataset_dir.resolve() != root or poses.alignment is None or not poses.alignment.cameras:
         raise EngineError(_FAILED, "gsplat requires a valid undistorted COLMAP model")
     names = {f.name for f in frames.selected_frames}
     files = [Path("sparse/0") / f"{part}.bin" for part in ("cameras", "images", "points3D")]
@@ -163,7 +204,7 @@ def _dataset(ctx: JobContext, frames: FrameExtractionResult, poses: PoseEstimati
         for relative in files:
             ctx.check_cancelled()
             source = root / relative
-            if source.resolve() != source.absolute() or not source.is_file():
+            if source.resolve() != source or not source.is_file():
                 raise EngineError(_FAILED, f"Missing or redirected dataset file: {relative}")
             if source.suffix.lower() in {".jpg", ".jpeg"} and source.stat().st_size > 160_000:
                 try:
@@ -398,11 +439,12 @@ class ColabEngine(BrushEngine):
                         ctx.log(f"Colab refused {gpu} quota")
                         break
                     except (EngineError, TimeoutError, subprocess.TimeoutExpired) as exc:
-                        if _TIMEOUT.search(str(exc)) or _QUOTA.search(str(exc)) or isinstance(
-                            exc, (TimeoutError, subprocess.TimeoutExpired)
-                        ):
+                        timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or _TIMEOUT.search(str(exc))
+                        if timed_out or _QUOTA.search(str(exc)):
                             if last:
                                 raise
+                            if timed_out:
+                                _check_allocation_timeout(name, distro)
                             ctx.log(f"Colab {gpu} allocation failed: {exc}")
                             break
                         if attempt == 2 or not _TRANSIENT.search(str(exc)):
@@ -440,7 +482,7 @@ class ColabEngine(BrushEngine):
             upload_parts(dataset)
             cache_name = ""
             sm_tag = _GPU_SM.get(allocated_gpu.upper())
-            cache_dir = cfg.resolved_data_dir / "colab_cache"
+            cache_dir = cfg.resolved_data_dir.resolve() / "colab_cache"
             if sm_tag and cache_dir.is_dir():
                 try:
                     matches = [p for p in cache_dir.glob(f"gsplat_cuda_*_{sm_tag}.so.gz")

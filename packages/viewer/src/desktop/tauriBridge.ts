@@ -6,10 +6,30 @@
 
 interface TauriInternals {
   invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+  unregisterCallback?: (id: number) => void;
 }
 
 interface TauriWindow {
   __TAURI_INTERNALS__?: TauriInternals;
+}
+
+export type DesktopWorkerStatus = "starting" | "ready" | "error";
+
+export interface DesktopWorkerState {
+  status: DesktopWorkerStatus;
+  message?: string;
+  port?: number;
+}
+
+function parseDesktopWorkerState(raw: unknown): DesktopWorkerState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.status !== "starting" && obj.status !== "ready" && obj.status !== "error") return null;
+  const out: DesktopWorkerState = { status: obj.status };
+  if (typeof obj.message === "string" && obj.message.length > 0) out.message = obj.message;
+  if (typeof obj.port === "number" && Number.isFinite(obj.port) && obj.port > 0) out.port = obj.port;
+  return out;
 }
 
 /** True only when running inside a Tauri v2 webview with the IPC invoke bridge injected. */
@@ -68,6 +88,83 @@ export function hideDesktopWindow(): void {
 
 export function startDesktopWindowDragging(): void {
   void invokeDesktop("desktop_window_start_dragging").catch(() => undefined);
+}
+
+/** Queries the current managed Worker lifecycle state from the Tauri desktop host. */
+export async function desktopWorkerState(): Promise<DesktopWorkerState | null> {
+  try {
+    const raw = await invokeDesktop<unknown>("desktop_worker_state");
+    return parseDesktopWorkerState(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Requests the Tauri desktop host to restart its managed Worker process. */
+export async function desktopRestartWorker(): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  await invokeDesktop("desktop_restart_worker");
+  return true;
+}
+
+/**
+ * Subscribes to Worker lifecycle updates (`ks:worker-state`) from the Tauri desktop host.
+ * Listens on both Tauri v2's event bus (`plugin:event|listen`) and DOM `CustomEvent` so both
+ * `app.emit` and `window.eval(dispatchEvent)` delivery paths work seamlessly.
+ */
+export function onDesktopWorkerState(handler: (state: DesktopWorkerState) => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const domListener = (e: Event): void => {
+    const detail = (e as CustomEvent<unknown>).detail;
+    const parsed = parseDesktopWorkerState(detail);
+    if (parsed) handler(parsed);
+  };
+  window.addEventListener("ks:worker-state", domListener);
+
+  let disposed = false;
+  let eventId: number | null = null;
+  let callbackId: number | null = null;
+  const internals = (window as unknown as TauriWindow).__TAURI_INTERNALS__;
+  if (typeof internals?.invoke === "function" && typeof internals?.transformCallback === "function") {
+    try {
+      callbackId = internals.transformCallback((event: unknown) => {
+        if (disposed) return;
+        const payload = event && typeof event === "object" && "payload" in event
+          ? (event as { payload?: unknown }).payload
+          : event;
+        const parsed = parseDesktopWorkerState(payload);
+        if (parsed) handler(parsed);
+      });
+      void internals.invoke<number>("plugin:event|listen", {
+        event: "ks:worker-state",
+        target: { kind: "Any" },
+        handler: callbackId,
+      }).then((id) => {
+        if (disposed) {
+          void internals.invoke?.("plugin:event|unlisten", { event: "ks:worker-state", eventId: id }).catch(() => undefined);
+        } else {
+          eventId = id;
+        }
+      }).catch(() => undefined);
+    } catch {
+      /* fall back to DOM CustomEvent listener */
+    }
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener("ks:worker-state", domListener);
+    if (eventId !== null) {
+      void internals?.invoke?.("plugin:event|unlisten", { event: "ks:worker-state", eventId }).catch(() => undefined);
+    }
+    if (callbackId !== null) {
+      try {
+        internals?.unregisterCallback?.(callbackId);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 }
 
 /**

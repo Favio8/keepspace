@@ -132,7 +132,8 @@ export class ChunkedUpload {
         this.emit({ sentBytes: sent, chunk: i + 1 });
       }
       this.emit({ phase: "finalizing", message: "校验并合并分片…" });
-      const done = await this.withRetry(() => this.api.uploadComplete(uploadId, fileHash.hex()));
+      const digest = fileHash.hex();
+      const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest));
       localStorage.removeItem(resumeKey(this.file));
       this.emit({ phase: "done", message: "上传完成，已加入重建队列" });
       return done;

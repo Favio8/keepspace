@@ -253,9 +253,13 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   };
 
   const deletePin = async (id: string): Promise<void> => {
-    await p.onSavePins(pins.filter((x) => x.id !== id));
-    closeSheet();
-    toast("记忆锚点已删除", "info");
+    try {
+      await p.onSavePins(pins.filter((x) => x.id !== id));
+      closeSheet();
+      toast("记忆锚点已删除", "info");
+    } catch (err) {
+      toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, "error", 5000);
+    }
   };
 
   const pickPin = (pin: MemoryPin): void => {
@@ -393,7 +397,19 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
           )}
 
           {sheet?.kind === "create" && (
-            <PinEditor key={sheet.position.join(",")} initial={null} position={sheet.position} canUpload={p.canWrite} photoUrl={p.photoUrl} onUploadPhoto={p.onUploadPhoto} onSave={savePin} onClose={closeSheet} onDirtyChange={onDirtyChange} />
+            <PinEditor
+              key={sheet.position.join(",")}
+              initial={null}
+              position={sheet.position}
+              canUpload={p.canWrite}
+              photoUrl={p.photoUrl}
+              onUploadPhoto={p.onUploadPhoto}
+              onSave={savePin}
+              onClose={() => {
+                if (confirmDiscard()) closeSheet();
+              }}
+              onDirtyChange={onDirtyChange}
+            />
           )}
           {sheet?.kind === "edit" && viewPin && (
             <PinEditor
@@ -405,6 +421,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
               onUploadPhoto={p.onUploadPhoto}
               onSave={savePin}
               onClose={() => {
+                if (!confirmDiscard()) return;
                 dirtyRef.current = false;
                 setSheet({ kind: "view", pinId: viewPin.id });
               }}

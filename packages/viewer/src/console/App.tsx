@@ -17,6 +17,7 @@ import { OfflinePanel } from "./components/OfflinePanel";
 import { PairingModal } from "./components/PairingModal";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
+import { rejectVideo, UploadDialog } from "./components/UploadZone";
 import { Workspace } from "./components/Workspace";
 import { loadDemoSpace, summaryFromDetail } from "./demo";
 import { toast } from "./toast";
@@ -47,7 +48,7 @@ export function App(): JSX.Element {
   /** User expanded the sidebar while the window is narrow (not persisted). */
   const [narrowOpen, setNarrowOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [incoming, setIncoming] = useState<{ file: File; seq: number } | null>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
   /** Auto-select the newest space once per session; never retry ids that failed to open. */
   const autoSelectedRef = useRef(false);
   const failedIds = useRef(new Set<string>());
@@ -61,7 +62,9 @@ export function App(): JSX.Element {
     // The viewed space may still be showing its progressive training preview (or the previous
     // model): refetch so the new reconstruction hot-swaps into the viewport.
     if (job.status === "COMPLETED" && job.space_id === selectedRef.current) {
-      w.api.getSpace(job.space_id).then(setDetail, () => undefined);
+      w.api.getSpace(job.space_id).then((next) => {
+        if (selectedRef.current === next.id) setDetail(next);
+      }, () => undefined);
     }
   }, []);
   const worker = useWorker(onJobFinished);
@@ -90,17 +93,32 @@ export function App(): JSX.Element {
         e.preventDefault();
         return;
       }
-      if (
-        (e.ctrlKey || e.metaKey)
-        && (e.key === "+" || e.key === "-" || e.key === "=" || e.key === "_" || e.code === "Equal" || e.code === "Minus" || e.code === "NumpadAdd" || e.code === "NumpadSubtract")
-      ) {
+      if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         e.preventDefault();
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod) {
+        const k = e.key.toLowerCase();
+        if (
+          k === "r" || k === "p" || k === "f"
+          || e.key === "+" || e.key === "-" || e.key === "=" || e.key === "_"
+          || e.code === "Equal" || e.code === "Minus" || e.code === "NumpadAdd" || e.code === "NumpadSubtract"
+        ) {
+          e.preventDefault();
+        }
       }
     };
     window.addEventListener("contextmenu", onContextMenu);
     window.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("keydown", onKeyDown);
-    const offPairing = onDesktopOpenPairing(() => setPairingOpen(true));
+    const offPairing = onDesktopOpenPairing(() => {
+      if (!workerRef.current?.pairing) {
+        toast("节点尚未就绪，请稍候", "info");
+        return;
+      }
+      setPairingOpen(true);
+    });
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("contextmenu", onContextMenu);
@@ -174,6 +192,19 @@ export function App(): JSX.Element {
   // away to the video); show the veil and accept only while the node is online.
   const onlineRef = useRef(online);
   onlineRef.current = online;
+  const openUpload = useCallback((file: File): void => {
+    if (!onlineRef.current) {
+      toast("节点离线，暂时无法上传视频", "warn");
+      return;
+    }
+    const reason = rejectVideo(file);
+    if (reason) {
+      toast(reason, "warn");
+      return;
+    }
+    setUploadFile(file);
+  }, []);
+
   useEffect(() => {
     let depth = 0;
     const onEnter = (e: DragEvent): void => {
@@ -201,11 +232,7 @@ export function App(): JSX.Element {
       if (handled) return;
       const file = e.dataTransfer?.files[0];
       if (!file) return;
-      if (!onlineRef.current) {
-        toast("节点离线，暂时无法上传视频", "warn");
-        return;
-      }
-      setIncoming((cur) => ({ file, seq: (cur?.seq ?? 0) + 1 }));
+      openUpload(file);
     };
     window.addEventListener("dragenter", onEnter);
     window.addEventListener("dragover", onOver);
@@ -217,7 +244,7 @@ export function App(): JSX.Element {
       window.removeEventListener("dragleave", onLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, []);
+  }, [openUpload]);
 
   const enterDemo = async (): Promise<void> => {
     try {
@@ -252,7 +279,7 @@ export function App(): JSX.Element {
 
   const updateSpace = (next: SpaceDetail): void => {
     if (demoActive) setDemo(next);
-    else setDetail(next);
+    else if (selectedRef.current === next.id) setDetail(next);
   };
 
   const savePins = async (pins: MemoryPin[]): Promise<void> => {
@@ -349,7 +376,10 @@ export function App(): JSX.Element {
       conn={conn}
       error={worker.connError}
       baseUrl={api.baseUrl}
+      desktop={desktop}
+      desktopState={worker.desktopState}
       onRetry={() => void worker.connect()}
+      onRestartWorker={desktop ? () => void worker.restartWorker() : undefined}
       onDemo={() => void enterDemo()}
       onToken={(t) => void worker.submitToken(t)}
       onChangeBase={(url) => void worker.changeBase(url)}
@@ -369,7 +399,6 @@ export function App(): JSX.Element {
         demo={demoActive}
         mockMode={worker.pairing?.mock_mode ?? worker.health?.mock_mode ?? false}
         pairing={online ? worker.pairing : null}
-        engines={online ? worker.engines : []}
         spaces={spaces}
         spacesLoaded={demoActive || worker.spacesLoaded || !online}
         selectedId={selectedId}
@@ -378,13 +407,10 @@ export function App(): JSX.Element {
         resolveUrl={(path) => (demoActive ? path : api.url(path))}
         onSelect={(id) => setSelectedId(id)}
         onOpenPairing={() => setPairingOpen(true)}
-        onUpload={(f, m) => void startUpload(f, m)}
         onCancelJob={cancelJob}
         onCancelUpload={uploads.cancel}
         onDismissUpload={uploads.dismiss}
-        incoming={incoming}
-        onIncomingConsumed={() => setIncoming(null)}
-        onPickVideo={(file) => setIncoming((cur) => ({ file, seq: (cur?.seq ?? 0) + 1 }))}
+        onPickVideo={openUpload}
       />
       <Workspace
         space={space}
@@ -405,6 +431,19 @@ export function App(): JSX.Element {
         onRenameSpace={renameSpace}
         onDeleteSpace={deleteSpace}
       />
+      {uploadFile && (
+        <UploadDialog
+          file={uploadFile}
+          engines={online ? worker.engines : []}
+          defaultEngine={worker.pairing?.engine ?? null}
+          onCancel={() => setUploadFile(null)}
+          onConfirm={(meta) => {
+            const f = uploadFile;
+            setUploadFile(null);
+            void startUpload(f, meta);
+          }}
+        />
+      )}
       {pairingOpen && worker.pairing && (
         <PairingModal
           info={worker.pairing}

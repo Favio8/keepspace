@@ -22,35 +22,72 @@ export type HostMessageHandler = (message: HostToViewerMessage) => void;
 export type InvalidMessageHandler = (reason: string) => void;
 
 const DEDUPE_MS = 50;
+const FULL_HASH_LIMIT = 4096;
+const MAX_RECENT_SIGS = 32;
 
-/** `len:hashHead64:hashTail32` as a fresh primitive (never a slice of the input). */
+type MessageChannel = "window" | "document";
+
+/**
+ * Lightweight primitive signature that never slices/retains multi-MB strings.
+ * - `<= 4096` chars: hashes the ENTIRE string with two independent 32-bit mixers so distinct
+ *   control messages with identical headers/tails never collide.
+ * - `> 4096` chars (e.g. inline base64 splats): hashes head (256), tail (256), and evenly
+ *   spaced interior strides across the entire payload + total length.
+ */
 export function stringSignature(s: string): string {
+  const len = s.length;
   let h1 = 0x811c9dc5;
-  const headEnd = Math.min(64, s.length);
-  for (let i = 0; i < headEnd; i++) h1 = Math.imul(h1 ^ s.charCodeAt(i), 0x01000193);
-  let h2 = 0x811c9dc5;
-  for (let i = Math.max(headEnd, s.length - 32); i < s.length; i++) h2 = Math.imul(h2 ^ s.charCodeAt(i), 0x01000193);
-  return `${s.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+  let h2 = 0x9e3779b1;
+  if (len <= FULL_HASH_LIMIT) {
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
+    return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+  }
+  const headEnd = 256;
+  const tailStart = len - 256;
+  for (let i = 0; i < headEnd; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  const span = tailStart - headEnd;
+  const stride = Math.max(1, Math.floor(span / 256));
+  for (let pos = headEnd; pos < tailStart; pos += stride) {
+    const end = Math.min(tailStart, pos + 4);
+    for (let j = pos; j < end; j++) {
+      const c = s.charCodeAt(j);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + j), 0x85ebca6b);
+    }
+  }
+  for (let i = tailStart; i < len; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 export class HostBridge {
-  private readonly listener = (event: Event): void => this.handle(event);
+  private readonly onWindow = (event: Event): void => this.handle(event, "window");
+  private readonly onDocument = (event: Event): void => this.handle(event, "document");
   /**
-   * The same message may be dispatched on both window and document. De-dupe within a short
-   * window by a lightweight signature (length + head + tail) for strings and by identity
-   * (WeakSet) for objects, so multi-MB LOAD_SPACE payloads are never retained.
+   * The same message may be dispatched on both `window` and `document` (Android WebView).
+   * Track recent signatures per channel so dual-channel echoes are dropped without ever
+   * swallowing distinct messages (or intentional repeats on the same channel) in the same ms.
    */
-  private lastSig: string | null = null;
-  private lastSigAt = 0;
-  private seenObjects = new WeakSet<object>();
-  private lastObjAt = 0;
+  private readonly recentSigs = new Map<string, { at: number; channel: MessageChannel }>();
+  private seenObjects = new WeakMap<object, { at: number; channel: MessageChannel }>();
 
   constructor(
     private readonly onMessage: HostMessageHandler,
     private readonly onInvalid: InvalidMessageHandler,
   ) {
-    window.addEventListener("message", this.listener);
-    document.addEventListener("message", this.listener);
+    window.addEventListener("message", this.onWindow);
+    document.addEventListener("message", this.onDocument);
   }
 
   /** True when a host exists that can receive our messages. */
@@ -73,33 +110,48 @@ export class HostBridge {
   }
 
   dispose(): void {
-    window.removeEventListener("message", this.listener);
-    document.removeEventListener("message", this.listener);
+    window.removeEventListener("message", this.onWindow);
+    document.removeEventListener("message", this.onDocument);
+    this.recentSigs.clear();
   }
 
-  private isDuplicate(data: unknown, now: number): boolean {
+  private pruneRecent(now: number): void {
+    for (const [k, v] of this.recentSigs) {
+      if (now - v.at >= DEDUPE_MS) this.recentSigs.delete(k);
+    }
+    if (this.recentSigs.size >= MAX_RECENT_SIGS) {
+      const oldest = this.recentSigs.keys().next().value;
+      if (oldest !== undefined) this.recentSigs.delete(oldest);
+    }
+  }
+
+  private isDuplicate(data: unknown, now: number, channel: MessageChannel): boolean {
     if (typeof data === "string") {
-      // Numeric signature: V8 substrings can keep the multi-MB parent string alive, so hash
-      // the first 64 and last 32 code units instead of storing slices.
+      this.pruneRecent(now);
       const sig = stringSignature(data);
-      const dup = sig === this.lastSig && now - this.lastSigAt < DEDUPE_MS;
-      this.lastSig = sig;
-      this.lastSigAt = now;
-      return dup;
+      const prev = this.recentSigs.get(sig);
+      if (prev && prev.channel !== channel && now - prev.at < DEDUPE_MS) {
+        this.recentSigs.delete(sig);
+        return true;
+      }
+      this.recentSigs.set(sig, { at: now, channel });
+      return false;
     }
     if (typeof data === "object" && data !== null) {
-      if (now - this.lastObjAt >= DEDUPE_MS) this.seenObjects = new WeakSet();
-      this.lastObjAt = now;
-      if (this.seenObjects.has(data)) return true;
-      this.seenObjects.add(data);
+      const prev = this.seenObjects.get(data);
+      if (prev && prev.channel !== channel && now - prev.at < DEDUPE_MS) {
+        this.seenObjects.delete(data);
+        return true;
+      }
+      this.seenObjects.set(data, { at: now, channel });
     }
     return false;
   }
 
-  private handle(event: Event): void {
+  private handle(event: Event, channel: MessageChannel): void {
     if (!(event instanceof MessageEvent) && !("data" in event)) return;
     const data: unknown = (event as MessageEvent<unknown>).data;
-    if (this.isDuplicate(data, performance.now())) return;
+    if (this.isDuplicate(data, performance.now(), channel)) return;
     const result = parseHostMessage(data);
     if (result.ok) {
       if (import.meta.env.DEV) console.debug("[keepspace-bridge] ←", result.message.type);

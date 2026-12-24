@@ -5,6 +5,7 @@ vault/{space_id}/manifest.json is the Single Source of Truth for all spaces.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -14,6 +15,8 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from PIL import Image
 
 from app.errors import KeepSpaceError
 from app.storage import replace_file, retry_locked, storage_lock
@@ -121,7 +124,10 @@ class _CachedSpace:
 class VaultService:
     """Vault-First manager reading and writing spaces directly under vault/."""
 
-    def __init__(self, vault_dir: Path, samples_dir: Path, ffmpeg_path: str = "ffmpeg") -> None:
+    def __init__(
+        self, vault_dir: Path, samples_dir: Path, ffmpeg_path: str = "ffmpeg", demo_dir: Path | None = None,
+    ) -> None:
+        self.demo_dir = demo_dir.resolve() if demo_dir else None
         self.vault_dir = vault_dir.resolve()
         self.samples_dir = samples_dir.resolve()
         self.ffmpeg_path = ffmpeg_path
@@ -191,12 +197,32 @@ class VaultService:
         space_dir.mkdir(parents=True, exist_ok=True)
         return atomic_write_manifest(space_dir, manifest)
 
+    def sweep_temporary_directories(self) -> None:
+        try:
+            entries = list(self.vault_dir.iterdir()) if self.vault_dir.is_dir() else []
+        except OSError as exc:
+            logger.warning("Cannot scan temporary vault directories: %s", exc)
+            return
+        for entry in entries:
+            if entry.name.startswith((".deleting-", ".export-")):
+                try:
+                    if entry.is_dir() and entry.resolve() == entry:
+                        shutil.rmtree(entry)
+                except (OSError, RuntimeError) as exc:
+                    logger.warning("Deferred cleanup of %s: %s", entry, exc)
+
     def delete_space(self, space_id: str) -> None:
         """Caller holds the space lock from the busy check through removal."""
         space_dir = self.resolve_space_dir(space_id)
         tombstone = self.vault_dir / f".deleting-{space_id}-{secrets.token_hex(6)}"
-        retry_locked(lambda: space_dir.rename(tombstone))
-        retry_locked(lambda: shutil.rmtree(tombstone))
+        try:
+            retry_locked(lambda: space_dir.rename(tombstone))
+        except PermissionError as exc:
+            raise KeepSpaceError("ERR_SPACE_BUSY", "Space is in use, retry shortly", 409) from exc
+        try:
+            retry_locked(lambda: shutil.rmtree(tombstone))
+        except OSError as exc:
+            logger.warning("Space deleted, deferring cleanup of %s: %s", tombstone, exc)
 
     def _scan_spaces(self) -> list[_CachedSpace]:
         """Refresh the snapshot from disk, retaining no deleted or invalid entries."""
@@ -313,6 +339,14 @@ class VaultService:
                 status_code=422,
             )
 
+        try:
+            with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+                if image.get_format_mimetype() != ALLOWED_ATTACHMENT_EXTS[ext]:
+                    raise ValueError("Extension does not match image")
+                image.verify()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Invalid photo attachment", 422) from exc
+
         att_name = f"att_{secrets.token_hex(4)}{ext}"
         rel_path = f"attachments/{att_name}"
         with storage_lock(space_dir):
@@ -331,6 +365,8 @@ class VaultService:
             return False
 
         sample_dir = self.samples_dir / "demo_scene"
+        if self.demo_dir and (self.demo_dir / "scene.ply").is_file():
+            sample_dir = self.demo_dir
         sample_manifest = sample_dir / "manifest.json"
         sample_ply = sample_dir / "scene.ply"
         target_dir = self.resolve_space_dir("demo_scene", must_exist=False)

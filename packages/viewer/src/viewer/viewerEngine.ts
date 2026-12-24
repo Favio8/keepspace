@@ -35,7 +35,7 @@ export interface LoadedInfo {
 
 export interface ViewerEvents {
   onLoadStart?(spaceId: string): void;
-  onLoadProgress?(fraction: number | null): void;
+  onLoadProgress?(fraction: number | null, loaded?: number, total?: number | null): void;
   onLoaded?(info: LoadedInfo): void;
   onPinPlaced?(position: Vec3, screenPoint: { x: number; y: number }): void;
   onPinSelected?(pin: MemoryPin): void;
@@ -98,7 +98,10 @@ export class ViewerEngine {
   private readonly raycaster = new THREE.Raycaster();
   private readonly resizeObs: ResizeObserver;
   private mesh: SplatMesh | null = null;
-  private current: { spaceId: string; splatUrl: string } | null = null;
+  /** Currently mounted mesh identity (only updated once a load finishes). */
+  private loaded: { spaceId: string; splatUrl: string } | null = null;
+  /** Identity of an in-flight download/decode, kept separate from `loaded`. */
+  private inFlightTarget: { spaceId: string; splatUrl: string; freshBinary: boolean } | null = null;
   private initialCamera: CameraPose | null = null;
   private audioKey: string | null = null;
   private _mode: ViewerMode = "orbit";
@@ -233,7 +236,7 @@ export class ViewerEngine {
   }
 
   get loadedSpaceId(): string | null {
-    return this.mesh ? (this.current?.spaceId ?? null) : null;
+    return this.mesh ? (this.loaded?.spaceId ?? null) : null;
   }
 
   get splatCount(): number {
@@ -245,9 +248,10 @@ export class ViewerEngine {
    * export replacing the progressive preview), keep the current splats and camera on screen
    * until the new model is decoded, then swap without a fade. The bridge never sets it.
    */
-  async loadSpace(p: LoadSpaceRequest, opts: { keepView?: boolean } = {}): Promise<void> {
+  async loadSpace(p: LoadSpaceRequest, opts: { keepView?: boolean; rethrow?: boolean } = {}): Promise<void> {
     const freshBinary = Boolean(p.splatBase64) || Boolean(p.splatBytes);
-    const same = this.mesh && this.current?.spaceId === p.spaceId && this.current.splatUrl === p.splatUrl && !freshBinary;
+    const sameLoaded = this.mesh !== null && this.loaded?.spaceId === p.spaceId && this.loaded.splatUrl === p.splatUrl && !freshBinary;
+    const sameInFlight = this.inFlightTarget !== null && this.inFlightTarget.spaceId === p.spaceId && this.inFlightTarget.splatUrl === p.splatUrl && !freshBinary && !this.inFlightTarget.freshBinary;
     this.initialCamera = p.initialCamera;
     this.setPins(p.pins);
     this.pins.setDraft(null);
@@ -256,21 +260,29 @@ export class ViewerEngine {
       this.audioKey = audioKey;
       void this.loadAudio(p, audioKey);
     }
-    if (same) {
+    if (sameLoaded) {
+      if (this.inFlightTarget) {
+        this.loadToken++;
+        this.loadAbort?.abort();
+        this.loadAbort = null;
+        this.inFlightTarget = null;
+      }
       // CONTRACTS §3.3.2 — in-place pin/camera update, geometry untouched.
       if (poseIsUsable(p.initialCamera, this.mesh!.data.bounds)) this.extendReference(p.initialCamera);
       return;
     }
-    const hotSwap = opts.keepView === true && this.mesh !== null && this.current?.spaceId === p.spaceId;
+    if (sameInFlight) return;
+    const hotSwap = opts.keepView === true && this.mesh !== null && this.loaded?.spaceId === p.spaceId;
 
     const token = ++this.loadToken;
     this.loadAbort?.abort();
     const abort = new AbortController();
     this.loadAbort = abort;
     const started = performance.now();
-    this.current = { spaceId: p.spaceId, splatUrl: p.splatUrl };
+    this.inFlightTarget = { spaceId: p.spaceId, splatUrl: p.splatUrl, freshBinary };
     if (!hotSwap) {
       this.disposeMesh();
+      this.loaded = null;
       // Until the new bounds are known, drop the previous space's distance limits so the
       // provisional pose is not clamped against the wrong radius.
       this.rig.clearSceneBounds();
@@ -284,16 +296,17 @@ export class ViewerEngine {
       if (p.splatFormat) source.format = p.splatFormat;
       const { data, format, bytes } = await loadSplatSource(
         source,
-        (loaded, total) => token === this.loadToken && this.events.onLoadProgress?.(total ? loaded / total : null),
+        (loaded, total) => token === this.loadToken && this.events.onLoadProgress?.(total ? loaded / total : null, loaded, total),
         abort.signal,
       );
       if (token !== this.loadToken) return;
       if (!this.renderer) throw new Error("WebGL2 is not available on this device");
-      const mesh = new SplatMesh(data);
+      const mesh = new SplatMesh(data, this.renderer.capabilities.maxTextureSize);
       if (hotSwap) this.disposeMesh();
       mesh.onSortApplied = () => this.invalidate();
       mesh.opacity = hotSwap ? 1 : 0;
       this.mesh = mesh;
+      this.loaded = { spaceId: p.spaceId, splatUrl: p.splatUrl };
       this.scene.add(mesh);
       const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
         ? this.initialCamera
@@ -316,12 +329,14 @@ export class ViewerEngine {
       this.events.onLoaded?.({ spaceId: p.spaceId, count: data.count, format, bytes, sortMode: mesh.sortMode, loadMs: Math.round(performance.now() - started) });
     } catch (err) {
       if (token !== this.loadToken || isAbortError(err)) return;
-      this.current = null;
+      this.loaded = null;
       if (hotSwap) this.disposeMesh(); // same end state as a failed fresh load
       const message = err instanceof Error ? err.message : String(err);
       this.events.onError?.("ERR_LOAD_FAILED", message, true);
+      if (opts.rethrow) throw err;
     } finally {
       if (this.loadAbort === abort) this.loadAbort = null;
+      if (token === this.loadToken) this.inFlightTarget = null;
     }
   }
 
@@ -331,7 +346,8 @@ export class ViewerEngine {
     this.loadAbort?.abort();
     this.loadAbort = null;
     this.disposeMesh();
-    this.current = null;
+    this.loaded = null;
+    this.inFlightTarget = null;
     this.initialCamera = null;
     this.fade = null;
     this.setPins([]);
@@ -671,7 +687,6 @@ export class ViewerEngine {
       this.dirty = true;
     }
     this.updateResolution(now);
-    if (!this.occlusionDone && now - this.lastMove > OCCLUSION_SETTLE_MS) this.stepOcclusion();
     if (this.dirty && this.renderer && !this.contextLost) {
       this.dirty = false;
       this.sampleFrame(now);
@@ -679,9 +694,13 @@ export class ViewerEngine {
       this.mesh?.prepare(this.rig.camera);
       if (this.hdr) this.hdr.render(this.scene, this.rig.camera);
       else this.renderer.render(this.scene, this.rig.camera);
+      // Project pins BEFORE occlusion tests so newly added / synced pins get `onscreen=true`.
       this.pins.update(this.rig.camera, this.width, this.height);
     } else {
       this.lastFrameAt = 0; // idle frame: the next rendered frame starts a fresh interval
+    }
+    if (!this.occlusionDone && now - this.lastMove > OCCLUSION_SETTLE_MS) {
+      if (this.stepOcclusion()) this.pins.update(this.rig.camera, this.width, this.height);
     }
     // Keep ticking only while something is still in motion; otherwise sleep until woken.
     if (this.contextLost) return;
@@ -697,11 +716,11 @@ export class ViewerEngine {
    * After the camera settles, dim pins hidden behind splat surfaces. Time-sliced: at most
    * OCCLUSION_PINS_PER_FRAME rays per frame; any camera movement cancels the pass.
    */
-  private stepOcclusion(): void {
+  private stepOcclusion(): boolean {
     const mesh = this.mesh;
     if (!mesh || mesh.data.count > OCCLUSION_MAX_SPLATS || this.contextLost) {
       this.occlusionDone = true;
-      return;
+      return false;
     }
     if (!this.occlusionQueue) this.occlusionQueue = this.pins.pinIds();
     const queue = this.occlusionQueue;
@@ -726,6 +745,7 @@ export class ViewerEngine {
       this.occlusionDone = true;
     }
     if (changed) this.dirty = true;
+    return changed;
   }
 
   private disposeMesh(): void {

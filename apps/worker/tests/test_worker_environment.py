@@ -137,7 +137,8 @@ def test_native_fps_and_candidate_cleanup(tmp_path, monkeypatch):
     run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(metadata)))
     monkeypatch.setattr(media.subprocess, "run", run)
 
-    def extract(cmd):
+    def extract(cmd, *, timeout):
+        assert timeout == ctx.settings.ffmpeg_timeout_sec
         assert "fps=23.9760," in cmd[cmd.index("-vf") + 1]
         Image.new("L", (4, 4)).save(ctx.work_dir / "candidates/cand_00001.jpg")
         return 0

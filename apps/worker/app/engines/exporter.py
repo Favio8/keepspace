@@ -54,7 +54,7 @@ def finalize_space_export(
     is_preview: bool = False,
 ) -> ExportResult:
     """Atomically publish reconstruction outputs into vault/{space_id}/."""
-    if is_preview and ctx.is_reconstruct:
+    if is_preview and (ctx.is_reconstruct or ctx.preview_published):
         raise ValueError("A preview may only create a new space")
     root = ctx.vault_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -80,7 +80,7 @@ def finalize_space_export(
         if ctx.log_path.is_file():
             shutil.copy2(ctx.log_path, stage / "job.log")
 
-        if not ctx.is_reconstruct:
+        if not (ctx.is_reconstruct or ctx.preview_published):
             assets = SpaceAssets(splat=name, cover="cover.jpg" if (stage / "cover.jpg").is_file() else None)
             if frames.ambient_audio_path and frames.ambient_audio_path.is_file():
                 assets.ambient_audio = "ambient.m4a"
@@ -112,7 +112,7 @@ def finalize_space_export(
                 manifest.reconstruction = meta
                 if upgrade:
                     manifest.initial_camera = poses.initial_camera
-                if old.is_file():
+                if ctx.is_reconstruct and old.is_file():
                     _snapshot(old, stage / "backup")
                 with ctx.publishing(), ExitStack() as undo:
                     if (stage / "backup").exists():

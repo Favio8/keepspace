@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api", tags=["health"])
 
 
 @router.get("/health", response_model=HealthResponse)
-def get_health(request: Request) -> HealthResponse:
+async def get_health(request: Request) -> HealthResponse:
     settings = request.app.state.settings
     return HealthResponse(
         status="ok",
@@ -29,9 +29,10 @@ def get_health(request: Request) -> HealthResponse:
 )
 def get_pairing_info(request: Request, response: Response) -> PairingInfoResponse:
     pairing: PairingManager = request.app.state.pairing
-    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    secure = request.url.scheme == "https" or proto == "https"
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
-        VAULT_COOKIE, pairing.vault_session, httponly=True, secure=secure, samesite="lax", path="/vault",
+        VAULT_COOKIE, pairing.vault_session, httponly=True, secure=secure, samesite="strict", path="/vault",
     )
     return pairing.build_pairing_info()

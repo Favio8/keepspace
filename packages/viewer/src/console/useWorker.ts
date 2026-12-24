@@ -8,13 +8,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiClient, ApiError } from "../api/client";
 import { ACTIVE_JOB_STATES, type EngineName, type HealthInfo, type JobStatus, type PairingInfo, type SpaceSummary } from "../api/types";
+import {
+  desktopRestartWorker,
+  desktopWorkerState,
+  isTauriDesktop,
+  onDesktopWorkerState,
+  type DesktopWorkerState,
+} from "../desktop/tauriBridge";
 
 export type ConnState = "connecting" | "online" | "offline" | "unauthorized";
+
+const STARTUP_BACKOFF_MS = [250, 500, 1000, 3000, 5000] as const;
 
 export interface WorkerHook {
   api: ApiClient;
   conn: ConnState;
   connError: string | null;
+  desktopState: DesktopWorkerState | null;
   health: HealthInfo | null;
   pairing: PairingInfo | null;
   spaces: SpaceSummary[];
@@ -26,6 +36,7 @@ export interface WorkerHook {
    */
   engines: EngineName[];
   connect(): Promise<void>;
+  restartWorker(): Promise<void>;
   submitToken(token: string): Promise<void>;
   /** Saves a user-typed node address (`keepspace.apiBase`) and reconnects to it. */
   changeBase(url: string): Promise<void>;
@@ -41,6 +52,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
   const api = useMemo(() => new ApiClient(), []);
   const [conn, setConn] = useState<ConnState>("connecting");
   const [connError, setConnError] = useState<string | null>(null);
+  const [desktopState, setDesktopState] = useState<DesktopWorkerState | null>(null);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
   const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
@@ -54,29 +66,55 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
   /** Serialized last snapshots: identical polls skip setState entirely. */
   const spacesSnap = useRef("");
   const jobsSnap = useRef("");
+  const healthSnap = useRef("");
+  /** Monotonic sequence guarding concurrent `connect()` calls and `changeBase()` switches. */
+  const connectSeq = useRef(0);
+  const baseGen = useRef(0);
+  const connRef = useRef<ConnState>(conn);
+  connRef.current = conn;
+  const desktopStateRef = useRef<DesktopWorkerState | null>(desktopState);
+  desktopStateRef.current = desktopState;
+  const backoffIdx = useRef(0);
+  const backoffTimer = useRef(0);
+
+  const clearBackoff = useCallback(() => {
+    if (backoffTimer.current) {
+      window.clearTimeout(backoffTimer.current);
+      backoffTimer.current = 0;
+    }
+  }, []);
 
   const handleErr = useCallback((err: unknown): void => {
     if (err instanceof ApiError && err.status === 401) {
       setConn("unauthorized");
       setConnError("需要配对 Token 才能访问此节点");
     } else if (err instanceof ApiError && err.offline) {
-      setConn("offline");
-      setConnError(err.message);
+      if (desktopStateRef.current?.status === "starting") {
+        setConn("connecting");
+        setConnError(null);
+      } else {
+        setConn("offline");
+        setConnError(err.message);
+      }
     }
   }, []);
 
   const refreshPairing = useCallback(async () => {
+    const gen = baseGen.current;
     try {
       const info = await api.pairingInfo();
+      if (gen !== baseGen.current) return;
       setPairing(info);
     } catch (err) {
-      handleErr(err);
+      if (gen === baseGen.current) handleErr(err);
     }
   }, [api, handleErr]);
 
   const refreshSpaces = useCallback(async () => {
+    const gen = baseGen.current;
     try {
       const list = await api.listSpaces();
+      if (gen !== baseGen.current) return;
       const snap = JSON.stringify(list);
       if (snap !== spacesSnap.current) {
         spacesSnap.current = snap;
@@ -84,13 +122,15 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
       }
       setSpacesLoaded(true);
     } catch (err) {
-      handleErr(err);
+      if (gen === baseGen.current) handleErr(err);
     }
   }, [api, handleErr]);
 
   const refreshJobs = useCallback(async () => {
+    const gen = baseGen.current;
     try {
       const list = await api.listJobs(20);
+      if (gen !== baseGen.current) return;
       const seeded = seededRef.current;
       let stageChanged = false;
       for (const j of list) {
@@ -113,65 +153,177 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
         setJobs(list);
       }
     } catch (err) {
-      handleErr(err);
+      if (gen === baseGen.current) handleErr(err);
     }
   }, [api, handleErr, refreshSpaces]);
 
+  const connectRef = useRef<() => Promise<void>>(async () => undefined);
+
   const connect = useCallback(async () => {
+    const seq = ++connectSeq.current;
+    clearBackoff();
     setConn("connecting");
     setConnError(null);
+    if (isTauriDesktop() && desktopStateRef.current === null) {
+      const initial = await desktopWorkerState();
+      if (seq !== connectSeq.current) return;
+      if (initial) {
+        desktopStateRef.current = initial;
+        setDesktopState(initial);
+      }
+    }
     try {
-      setHealth(await api.discover());
-      setPairing(await api.bootstrap());
+      const h = await api.discover();
+      if (seq !== connectSeq.current) return;
+      const info = await api.bootstrap();
+      if (seq !== connectSeq.current) return;
+      backoffIdx.current = 0;
+      setHealth(h);
+      setPairing(info);
       setConn("online");
+      setConnError(null);
       await Promise.all([refreshSpaces(), refreshJobs()]);
     } catch (err) {
+      if (seq !== connectSeq.current) return;
       if (err instanceof ApiError && err.status === 401) {
         // Remote LAN browser: health is public, pairing needs the token.
+        backoffIdx.current = 0;
         if (api.token) api.setToken(null);
         setConn("unauthorized");
         setConnError("请输入节点终端中显示的配对 Token");
+      } else if (desktopStateRef.current?.status === "starting") {
+        // Desktop cold-start: keep UI in "connecting" with fast backoff instead of flashing offline.
+        setConn("connecting");
+        setConnError(null);
+        const delay = STARTUP_BACKOFF_MS[Math.min(backoffIdx.current, STARTUP_BACKOFF_MS.length - 1)]!;
+        backoffIdx.current++;
+        backoffTimer.current = window.setTimeout(() => {
+          backoffTimer.current = 0;
+          void connectRef.current();
+        }, delay);
       } else {
         setConn("offline");
-        setConnError(err instanceof Error ? err.message : String(err));
+        const desktopMsg = desktopStateRef.current?.status === "error" ? desktopStateRef.current.message : null;
+        setConnError(desktopMsg ?? (err instanceof Error ? err.message : String(err)));
       }
     }
-  }, [api, refreshJobs, refreshSpaces]);
+  }, [api, clearBackoff, refreshJobs, refreshSpaces]);
+  connectRef.current = connect;
+
+  const restartWorker = useCallback(async () => {
+    clearBackoff();
+    backoffIdx.current = 0;
+    const starting: DesktopWorkerState = { status: "starting" };
+    desktopStateRef.current = starting;
+    setDesktopState(starting);
+    setConn("connecting");
+    setConnError(null);
+    try {
+      await desktopRestartWorker();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const failed: DesktopWorkerState = { status: "error", message: msg };
+      desktopStateRef.current = failed;
+      setDesktopState(failed);
+      setConn("offline");
+      setConnError(msg);
+      return;
+    }
+    void connect();
+  }, [clearBackoff, connect]);
 
   const submitToken = useCallback(async (token: string) => {
     api.setToken(token.trim());
+    backoffIdx.current = 0;
     await connect();
   }, [api, connect]);
 
   const changeBase = useCallback(async (url: string) => {
+    baseGen.current++;
+    backoffIdx.current = 0;
+    seededRef.current = false;
+    prevJobs.current.clear();
+    spacesSnap.current = "";
+    jobsSnap.current = "";
+    healthSnap.current = "";
+    setSpaces([]);
+    setSpacesLoaded(false);
+    setJobs([]);
+    setPairing(null);
+    setHealth(null);
     api.preferBase(url);
     await connect();
   }, [api, connect]);
 
+  // Subscribe to Tauri desktop managed Worker lifecycle events (`ks:worker-state`).
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    const applyState = (st: DesktopWorkerState): void => {
+      desktopStateRef.current = st;
+      setDesktopState(st);
+      if (st.status === "starting") {
+        backoffIdx.current = 0;
+        if (connRef.current !== "online") {
+          setConn("connecting");
+          setConnError(null);
+        }
+      } else if (st.status === "ready") {
+        clearBackoff();
+        backoffIdx.current = 0;
+        void connectRef.current();
+      } else if (st.status === "error") {
+        clearBackoff();
+        if (connRef.current !== "online") {
+          connectSeq.current++;
+          setConn("offline");
+          setConnError(st.message ?? "算力节点启动失败");
+        }
+      }
+    };
+    const off = onDesktopWorkerState(applyState);
+    void desktopWorkerState().then((st) => {
+      if (st) applyState(st);
+    });
+    return () => {
+      off();
+      clearBackoff();
+    };
+  }, [clearBackoff]);
+
   useEffect(() => {
     void connect();
-  }, [connect]);
+    return () => clearBackoff();
+  }, [clearBackoff, connect]);
 
-  // Back from a hidden tab: catch up once immediately instead of waiting for the next tick.
+  // Back from a hidden tab: catch up immediately when online, or reconnect immediately when offline.
   useEffect(() => {
-    if (conn !== "online") return;
+    if (conn !== "online" && conn !== "offline") return;
     const onVis = (): void => {
       if (hidden()) return;
-      void refreshJobs();
-      void refreshSpaces();
+      if (conn === "online") {
+        void refreshJobs();
+        void refreshSpaces();
+      } else if (conn === "offline") {
+        void connect();
+      }
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
-  }, [conn, refreshJobs, refreshSpaces]);
+  }, [conn, connect, refreshJobs, refreshSpaces]);
 
   // Telemetry every 8 s (health too: engine availability, e.g. a cloud GPU coming online).
-  const healthSnap = useRef("");
   useEffect(() => {
     if (conn !== "online") return;
+    const gen = baseGen.current;
     const t = window.setInterval(() => {
       if (hidden()) return;
-      api.pairingInfo().then(setPairing, handleErr);
+      api.pairingInfo().then((info) => {
+        if (gen === baseGen.current) setPairing(info);
+      }, (err) => {
+        if (gen === baseGen.current) handleErr(err);
+      });
       api.health().then((h) => {
+        if (gen !== baseGen.current) return;
         const snap = JSON.stringify(h);
         if (snap === healthSnap.current) return;
         healthSnap.current = snap;
@@ -201,17 +353,35 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => window.clearInterval(t);
   }, [conn, awaitingPreview, refreshSpaces]);
 
-  // Auto-retry while offline (Worker might just be starting)
+  // Auto-retry while offline (probe all candidates including preferred & desktop URL without flashing UI).
   useEffect(() => {
     if (conn !== "offline") return;
     const t = window.setInterval(() => {
       if (hidden()) return;
-      api.health().then(() => void connect(), () => undefined);
+      api.discover().then(() => void connect(), () => undefined);
     }, 10_000);
     return () => window.clearInterval(t);
   }, [api, conn, connect]);
 
-  return { api, conn, connError, health, pairing, spaces, spacesLoaded, jobs, engines, connect, submitToken, changeBase, refreshPairing, refreshSpaces, refreshJobs };
+  return {
+    api,
+    conn,
+    connError,
+    desktopState,
+    health,
+    pairing,
+    spaces,
+    spacesLoaded,
+    jobs,
+    engines,
+    connect,
+    restartWorker,
+    submitToken,
+    changeBase,
+    refreshPairing,
+    refreshSpaces,
+    refreshJobs,
+  };
 }
 
 /** Union of both engine lists, de-duplicated, pairing order first. */

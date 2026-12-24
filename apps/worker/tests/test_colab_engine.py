@@ -5,6 +5,7 @@ import importlib.util
 import json
 import ssl
 import struct
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -126,7 +127,7 @@ def test_all_stages_upload_allowlist_progress_publication(job, monkeypatch, fall
     monkeypatch.setattr(engine, "_detect_colmap_flag_prefixes", lambda _: ("Ext", "Match", "Ext"))
     monkeypatch.setattr(engine, "_supports_global_mapper", lambda _: True)
     monkeypatch.setattr(engine, "_supports_view_graph_calibrator", lambda _: True)
-    cleanup = cleanup_mock(monkeypatch, iter([OTHER]))
+    cleanup = cleanup_mock(monkeypatch, iter([OTHER, OTHER]))
     if chunked:
         monkeypatch.setattr(cloud, "_CHUNK", 2048)
     gpus, uploaded, stages = [], [], []
@@ -236,7 +237,8 @@ def test_all_stages_upload_allowlist_progress_publication(job, monkeypatch, fall
     assert any("STEP 5000/10000 splats=25 loss=0.150000 psnr=35.250" in line
                for report in reports for line in report[-1])
     assert uploaded[-1] == "content/remote_gsplat_train.py"
-    assert cleanup == [["stop", "-s", name], ["sessions"]]
+    checks = [["sessions"]] if fallback == "T4" else []
+    assert cleanup == checks + [["stop", "-s", name], ["sessions"]]
     assert json.loads(lease.read_text()) == {}
     assert any(a[0] == "TRAINING" and a[3] == 50 and a[4] >= 1 for a in reports)
     meta = result.manifest.reconstruction
@@ -257,7 +259,7 @@ def test_cleanup_on_errors(job, monkeypatch, outcome):
     alignment = compute_colmap_canonical_alignment(sparse)
     poses = PoseEstimationResult(root, sparse, 13, 13, alignment=alignment)
     frames = FrameExtractionResult(root, list((root / "images").glob("*.jpg")), None, None)
-    calls = cleanup_mock(monkeypatch, iter([EMPTY]))
+    calls = cleanup_mock(monkeypatch, iter([EMPTY] * 3))
     attempted = []
 
     def run(cmd, **kwargs):
@@ -280,7 +282,8 @@ def test_cleanup_on_errors(job, monkeypatch, outcome):
     monkeypatch.setattr(ctx, "run_subprocess", run)
     with pytest.raises(JobCancelledError if outcome == "cancel" else EngineError):
         engine.train_splats(ctx, frames, poses)
-    assert calls == [["stop", "-s", "ks-1234567890"], ["sessions"]]
+    checks = [["sessions"]] * 2 if outcome == "timeout" else []
+    assert calls == checks + [["stop", "-s", "ks-1234567890"], ["sessions"]]
     assert json.loads(lease.read_text()) == {}
     if outcome in ("quota", "timeout"):
         assert attempted == ["A100", "L4", "T4"]
@@ -295,7 +298,9 @@ def test_orphan_recovery_verifies_and_retains_unconfirmed_lease(job, monkeypatch
     calls = cleanup_mock(monkeypatch, iter([
         OTHER.replace("unrelated", "ks-orphan"), "unrecognized output", OTHER.replace("unrelated", "?"), EMPTY,
     ]))
-    with worker_client(create_app(ctx.settings)):
+    app = create_app(ctx.settings)
+    with worker_client(app):
+        assert app.state.job_runner.colab_recovery_done.wait(3)
         assert json.loads(path.read_text()) == {"ks-orphan": "Ubuntu"}
     cloud.recover_colab_leases(ctx.settings)
     assert calls == [["stop", "-s", "ks-orphan"], ["sessions"]] * 4
@@ -447,3 +452,23 @@ def test_view_graph_calibrator_probe_cached(monkeypatch):
     assert probe.call_args.args[0] == ["test-colmap-4", "view_graph_calibrator", "-h"]
     probe.return_value = SimpleNamespace(returncode=1, stdout="", stderr="unknown option")
     assert not detect("test-colmap-3")
+
+
+@pytest.mark.parametrize("listing", [OTHER.replace("unrelated", "?"), "unrecognized response"])
+def test_unknown_session_after_timeout_prevents_double_allocation(job, monkeypatch, listing):
+    ctx, engine, lease = job
+    root = ctx.work_dir / "undistorted"
+    sparse = model(root)
+    poses = PoseEstimationResult(root, sparse, 13, 13, alignment=compute_colmap_canonical_alignment(sparse))
+    frames = FrameExtractionResult(root, list((root / "images").glob("*.jpg")), None, None)
+    calls = cleanup_mock(monkeypatch, iter([listing] * 4))
+    cmd = Mock(side_effect=subprocess.TimeoutExpired("colab new", 45))
+    monkeypatch.setattr(ctx, "run_subprocess", cmd)
+    with pytest.raises(EngineError, match="colab sessions"):
+        engine.train_splats(ctx, frames, poses)
+    cmd.assert_called_once()
+    assert cmd.call_args.args[0][-1] == "A100" and cmd.call_args.kwargs["timeout"] == 45
+    assert calls == [["sessions"]] + [["stop", "-s", "ks-1234567890"], ["sessions"]] * 3
+    assert json.loads(lease.read_text()) == {"ks-1234567890": "Ubuntu"}
+    with pytest.raises(EngineError, match="Unresolved"):
+        cloud._update_lease(lease, "ks-next", "Ubuntu")

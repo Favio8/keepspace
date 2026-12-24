@@ -201,6 +201,8 @@ def test_existing_worker_identity(isolated, monkeypatch, tmp_path, valid):
     if valid:
         isolated.stop_existing_worker(9012)
         signal.assert_called_once_with(456)
+        process.children.assert_called_once_with(recursive=True)
+        process.wait.assert_called_once_with(timeout=desktop.SHUTDOWN_TIMEOUT)
     else:
         with pytest.raises(RuntimeError):
             isolated.stop_existing_worker(9012)
@@ -297,6 +299,17 @@ def test_install_and_remove_shortcuts(tmp_path):
 
 @windows
 def test_autostart_only(isolated, tmp_path, monkeypatch):
+    # Exercise the .pyw fallback independently of any native builds on the host.
+    root = tmp_path / "tray"
+    pythonw = root / "apps/worker/.venv/Scripts/pythonw.exe"
+    pythonw.parent.mkdir(parents=True)
+    pythonw.touch()
+    installer = root / "scripts" / desktop.INSTALLER.name
+    installer.parent.mkdir()
+    shutil.copyfile(desktop.INSTALLER, installer)
+    launch = installer.with_name(SOURCE.name)
+    launch.touch()
+    monkeypatch.setattr(isolated, "INSTALLER", installer)
     monkeypatch.setenv("APPDATA", str(tmp_path))
     link = isolated.autostart_shortcut_path()
     assert link == tmp_path / "Microsoft/Windows/Start Menu/Programs/Startup/KeepSpace.lnk"
@@ -304,6 +317,96 @@ def test_autostart_only(isolated, tmp_path, monkeypatch):
     isolated.set_autostart_enabled(True)
     assert isolated.is_autostart_enabled()
     assert list(tmp_path.rglob("*.lnk")) == [link]
-    assert shortcut_properties(link.parent)["Arguments"] == f'"{SOURCE}" --background'
+    props = shortcut_properties(link.parent)
+    assert Path(props["TargetPath"]) == pythonw
+    assert props["Arguments"] == f'"{launch}" --background'
     isolated.set_autostart_enabled(False)
     assert not isolated.is_autostart_enabled()
+
+
+def test_tray_grace_and_recursive_cleanup(monkeypatch):
+    parent, child, descendant = Mock(), Mock(pid=11), Mock()
+    child.poll.return_value = None
+    child.wait.side_effect = [subprocess.TimeoutExpired("worker", 35), 0]
+    parent.children.return_value = [descendant]
+    descendant.terminate.side_effect = psutil.AccessDenied()
+    monkeypatch.setattr(psutil, "Process", lambda _: parent)
+    monkeypatch.setattr(desktop, "request_shutdown", Mock())
+    desktop.stop_child(child)
+    assert desktop.SHUTDOWN_TIMEOUT >= 30
+    parent.children.assert_called_once_with(recursive=True)
+    assert child.wait.call_args_list[0].kwargs["timeout"] == desktop.SHUTDOWN_TIMEOUT
+    descendant.terminate.assert_called_once()
+    child.terminate.assert_called_once()
+
+
+def test_tray_shutdown_uses_owned_secret(monkeypatch):
+    monkeypatch.setattr(desktop, "_owned_worker", (41, 9101, "private"))
+    http = MagicMock()
+    monkeypatch.setattr(desktop, "HTTPConnection", http)
+    http.return_value.getresponse.return_value.__enter__.return_value.status = 202
+    desktop.request_shutdown(41)
+    http.assert_called_once_with("127.0.0.1", 9101, timeout=2)
+    http.return_value.request.assert_called_once_with(
+        "POST", "/api/internal/shutdown", headers={"X-KeepSpace-Shutdown-Secret": "private"},
+    )
+    http.return_value.close.assert_called_once()
+
+
+@windows
+def test_bootstrap_port_health_and_installer_escaping(tmp_path, monkeypatch):
+    # Execute just the script functions with a stub health response. No installs or live requests.
+    root = tmp_path / "bootstrap"
+    worker = root / "apps/worker"
+    worker.mkdir(parents=True)
+    (root / ".env").write_text('PORT="9011" # root', encoding="utf-8-sig")
+    (worker / ".env").write_text("PORT='9012' # worker", encoding="utf-8-sig")
+    monkeypatch.setenv("KS_TEST_ROOT", str(root))
+    monkeypatch.setenv("KS_SCRIPT_DIR", str(SOURCE.parent))
+    powershell("-Command", r"""
+    $ErrorActionPreference = "Stop"
+    $EnvFile = Join-Path $env:KS_TEST_ROOT '.env'
+    $WorkerDir = Join-Path $env:KS_TEST_ROOT 'apps\worker'
+    foreach ($name in 'start.ps1','install_engines.ps1','check_env.ps1') {
+        $parseErrors = $null
+        $tree = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $env:KS_SCRIPT_DIR $name), [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw $parseErrors[0] }
+        foreach ($func in $tree.FindAll({param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Get-KeepSpacePort','Test-KeepSpaceHealth','Set-EnvLine')
+        }, $true)) { . ([scriptblock]::Create($func.Extent.Text)) }
+    }
+    $env:PORT = $null
+    if ((Get-KeepSpacePort) -ne 9012) { throw 'worker file precedence' }
+    $env:PORT = '"9013"'
+    if ((Get-KeepSpacePort) -ne 9013) { throw 'environment precedence' }
+    $value = 'C:\$1\$&\$$\brush.exe'
+    if ((Set-EnvLine 'BIN=old' 'BIN' $value) -ne "BIN=$value") { throw 'dollar escaping' }
+    function Invoke-RestMethod { return $mockResponse }
+    $mockResponse = @{status='ok'}
+    if (Test-KeepSpaceHealth 'http://test.invalid') { throw 'wrong service' }
+    $mockResponse = @{status='ok'; version='1'; engine='mock'; mock_mode=$true}
+    if (-not (Test-KeepSpaceHealth 'http://test.invalid')) { throw 'valid service' }
+    """)
+
+
+def test_shell_hash_uses_argument_and_defaults_agree(tmp_path):
+    import hashlib
+    import shlex
+
+    script = (ROOT / "start.sh").read_text(encoding="utf-8")
+    line = next(line for line in script.splitlines() if line.startswith("REQ_HASH="))
+    _, flag, code, filename = shlex.split(line.split("$(", 1)[1].rsplit(")", 1)[0])
+    assert filename == "$REQ_FILE" and '"$REQ_FILE"' in line
+    req = tmp_path / "someone's files.txt"
+    req.write_bytes(b"example")
+    actual = subprocess.check_output([sys.executable, flag, code, str(req)], text=True)
+    assert actual.strip() == hashlib.sha256(b"example").hexdigest()
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    env = dict(line.split("=", 1) for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#"))
+    for name in ("BRUSH_ITERATIONS", "COLMAP_MAX_THREADS", "REQUIRE_VAULT_AUTH", "SH_DEGREE",
+                 "PROGRESSIVE_PREVIEW", "FFMPEG_TIMEOUT_SEC", "COLMAP_TIMEOUT_SEC", "BRUSH_TIMEOUT_SEC",
+                 "REMOTE_PUBLIC_URL", "CLOUDFLARE_TUNNEL_TOKEN", "AUTO_START_TUNNEL"):
+        assert name + ': "$' + '{' + name + ':-' + env[name] + '}"' in compose

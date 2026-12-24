@@ -546,16 +546,19 @@ def test_vault_no_cache_headers_and_expired_upload_cleanup(tmp_path: Path) -> No
         # Mutable metadata/cover files MUST carry Cache-Control: no-cache
         manifest_res = client.get("/vault/demo_scene/manifest.json", headers=auth_headers())
         assert manifest_res.status_code == 200
-        assert manifest_res.headers.get("cache-control") == "no-cache"
+        assert manifest_res.headers.get("cache-control") == "private, no-cache"
 
         cover_res = client.get("/vault/demo_scene/cover.jpg")
         assert cover_res.status_code == 200
-        assert cover_res.headers.get("cache-control") == "no-cache"
+        assert cover_res.headers.get("cache-control") == "private, no-cache"
 
-        # Immutable splat geometry does NOT set no-cache and supports HEAD
+        # Geometry uses the same private cache policy and supports HEAD
         ply_res = client.get("/vault/demo_scene/scene.ply")
         assert ply_res.status_code == 200
-        assert ply_res.headers.get("cache-control") != "no-cache"
+        for response in (manifest_res, cover_res, ply_res):
+            assert response.headers["cache-control"] == "private, no-cache"
+            assert {"Cookie", "Authorization", "X-KeepSpace-Token"} <= set(response.headers["vary"].split(", "))
+            assert response.headers["x-content-type-options"] == "nosniff"
 
         head_res = client.head("/vault/demo_scene/scene.ply")
         assert head_res.status_code == 200

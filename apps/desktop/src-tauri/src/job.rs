@@ -2,6 +2,9 @@
 //! creation. Command::spawn followed by AssignProcessToJobObject leaves a race
 //! if the launcher starts another interpreter or the desktop crashes first.
 use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
     fs::File,
     io,
     mem::{size_of, size_of_val, zeroed},
@@ -59,8 +62,46 @@ impl Drop for Attributes {
     }
 }
 
+// CreateProcessW requires a sorted, double-NUL terminated UTF-16 environment.
+// Python's stdio encoding is set separately, independent of the system locale.
+fn environment(overrides: &[(&str, OsString)]) -> Vec<u16> {
+    let mut vars = BTreeMap::new();
+    for (name, value) in env::vars_os() {
+        let key = name.to_string_lossy().to_uppercase();
+        if !matches!(
+            key.as_str(),
+            "PYTHONHOME"
+                | "PYTHONPATH"
+                | "VIRTUAL_ENV"
+                | "KEEPSPACE_STANDALONE"
+                | "KEEPSPACE_USER_DATA_DIR"
+                | "KEEPSPACE_DEMO_DIR"
+        ) {
+            vars.insert(key, (name, value));
+        }
+    }
+    for (name, value) in overrides {
+        vars.insert(name.to_uppercase(), (OsString::from(name), value.clone()));
+    }
+    let mut block = Vec::new();
+    for (name, value) in vars.into_values() {
+        block.extend(name.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 impl ManagedWorker {
-    pub fn spawn(python: &Path, worker: &Path, log: File) -> io::Result<Self> {
+    pub fn spawn(
+        python: &Path,
+        worker: &Path,
+        log: File,
+        vars: &[(&str, OsString)],
+    ) -> io::Result<Self> {
+        let block = environment(vars);
         let job = kill_on_close_job()?;
         let stdin = File::open("NUL")?;
         let jobs = [job.as_raw_handle()];
@@ -121,8 +162,11 @@ impl ManagedWorker {
                 null(),
                 null(),
                 1,
-                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                null(),
+                CREATE_NO_WINDOW
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_NEW_PROCESS_GROUP
+                    | CREATE_UNICODE_ENVIRONMENT,
+                block.as_ptr().cast(),
                 cwd.as_ptr(),
                 &info.StartupInfo,
                 &mut child,

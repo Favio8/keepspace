@@ -2,37 +2,35 @@ mod job;
 mod worker;
 
 use std::{
-    io::{self, Write},
-    os::windows::process::CommandExt,
+    env, io,
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
     process::Command,
+    ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
     thread,
     time::Duration,
 };
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use worker::{resolve_workspace_root, WorkerSupervisor};
+use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use worker::{WorkerState, WorkerSupervisor};
 
 struct Desktop {
     worker: WorkerSupervisor,
+    supervisor: Mutex<Option<thread::JoinHandle<()>>>,
     reveal_pending: AtomicBool,
 }
 
 impl Desktop {
-    fn report(&self, error: impl std::fmt::Display) {
-        eprintln!("{error}");
-        if let Ok(mut log) = self.worker.open_log() {
-            let _ = writeln!(log, "[KeepSpace] {error}");
-        }
-    }
-
     fn open_vault(&self) -> io::Result<()> {
-        let path = self.worker.root()?.join("vault");
+        let path = self.worker.vault()?;
         std::fs::create_dir_all(&path)?;
         Command::new("explorer.exe").arg(path).spawn()?;
         Ok(())
@@ -40,14 +38,68 @@ impl Desktop {
 
     fn open_logs(&self) -> io::Result<()> {
         self.worker.open_log()?;
-        // Expand the quoted path only once, even with %, ! or & in the workspace.
-        Command::new("cmd.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .env("KEEPSPACE_LOG", self.worker.log_path()?)
-            .raw_arg(r#"/D /V:OFF /C start "" "%KEEPSPACE_LOG%""#)
-            .spawn()?;
+        let path = &self.worker.log_path;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: wide is terminated and valid through ShellExecuteW.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                null(),
+                wide.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            Command::new("notepad.exe").arg(path).spawn()?;
+        }
         Ok(())
     }
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn set_autostart(enabled: bool) -> io::Result<()> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+    if enabled {
+        key.set_value(
+            "KeepSpace",
+            &format!("\"{}\" --background", env::current_exe()?.display()),
+        )
+    } else {
+        key.delete_value("KeepSpace")
+    }
+}
+
+fn autostart_enabled() -> io::Result<bool> {
+    let enabled = match RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN_KEY)
+        .and_then(|key| key.get_value::<String, _>("KeepSpace"))
+    {
+        Ok(command) => !command.trim().is_empty(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if let Some(base) = env::var_os("APPDATA") {
+        let legacy =
+            PathBuf::from(base).join("Microsoft/Windows/Start Menu/Programs/Startup/KeepSpace.lnk");
+        if legacy.is_file() {
+            if !enabled {
+                set_autostart(true)?;
+            }
+            std::fs::remove_file(legacy)?;
+            return Ok(true);
+        }
+    }
+    Ok(enabled)
+}
+
+fn allowed_navigation(url: &Url, dev: Option<&Url>) -> bool {
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some("tauri.localhost")
+        && url.port().is_none())
+        || dev.is_some_and(|origin| origin.origin() == url.origin())
 }
 
 fn show_main(app: &AppHandle, pairing: bool) -> tauri::Result<()> {
@@ -125,25 +177,29 @@ fn desktop_window_start_dragging(window: WebviewWindow) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-fn desktop_open_vault(state: State<'_, Desktop>) -> Result<(), String> {
-    state.open_vault().map_err(|err| err.to_string())
+fn desktop_worker_state(state: State<'_, Desktop>) -> WorkerState {
+    state.worker.state()
 }
 
 #[tauri::command]
-fn desktop_open_logs(state: State<'_, Desktop>) -> Result<(), String> {
-    state.open_logs().map_err(|err| err.to_string())
+fn desktop_restart_worker(state: State<'_, Desktop>) -> Result<(), String> {
+    state.worker.restart().map_err(|err| err.to_string())
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let item = |id: &str, title: &str| MenuItem::with_id(app, id, title, true, None::<&str>);
     let open = item("open", "打开 KeepSpace")?;
     let pairing = item("pairing", "手机配对与出门远程")?;
+    let restart = item("restart", "重启算力节点")?;
     let autostart = CheckMenuItem::with_id(
         app,
         "autostart",
         "开机静默自启",
         true,
-        app.autolaunch().is_enabled().unwrap_or(false),
+        autostart_enabled().unwrap_or_else(|err| {
+            app.state::<Desktop>().worker.report(err);
+            false
+        }),
         None::<&str>,
     )?;
     let vault = item("vault", "打开空间目录 (Vault)")?;
@@ -153,11 +209,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &open, &pairing, &autostart, &vault, &logs, &separator, &quit,
+            &open, &pairing, &restart, &autostart, &vault, &logs, &separator, &quit,
         ],
     )?;
 
-    TrayIconBuilder::new()
+    TrayIconBuilder::with_id("keepspace")
         .icon(
             app.default_window_icon()
                 .expect("Missing KeepSpace icon")
@@ -173,31 +229,24 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     show_main(app, event.id.as_ref() == "pairing").map_err(io::Error::other)
                 }
                 "autostart" => {
-                    let launcher = app.autolaunch();
-                    let result = launcher.is_enabled().and_then(|enabled| {
-                        if enabled {
-                            launcher.disable()
-                        } else {
-                            launcher.enable()
-                        }
-                    });
-                    let checked = launcher.is_enabled().unwrap_or(false);
+                    let result = autostart_enabled().and_then(|enabled| set_autostart(!enabled));
+                    let checked = autostart_enabled().unwrap_or(false);
                     if let Err(err) = autostart.set_checked(checked) {
-                        desktop.report(err);
+                        desktop.worker.report(err);
                     }
-                    result.map_err(io::Error::other)
+                    result
                 }
+                "restart" => desktop.worker.restart(),
                 "vault" => desktop.open_vault(),
                 "logs" => desktop.open_logs(),
                 "quit" => {
-                    desktop.worker.shutdown();
-                    app.exit(0);
+                    desktop.worker.quit();
                     Ok(())
                 }
                 _ => Ok(()),
             };
             if let Err(err) = result {
-                desktop.report(err);
+                desktop.worker.report(err);
             }
         })
         .on_tray_icon_event(|tray, event| {
@@ -209,7 +258,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 if let Err(err) = show_main(app, false) {
-                    app.state::<Desktop>().report(err);
+                    app.state::<Desktop>().worker.report(err);
                 }
             }
         })
@@ -227,30 +276,59 @@ pub fn run() {
                 }
             }
         }))
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec!["--background"]),
-        ))
         .setup(move |app| {
+            let (worker, actions) =
+                WorkerSupervisor::new(app.path().resource_dir().ok().as_deref());
             app.manage(Desktop {
-                worker: WorkerSupervisor::new(resolve_workspace_root()),
+                worker,
+                supervisor: Mutex::default(),
                 reveal_pending: AtomicBool::new(!background),
             });
+            let dev = if tauri::is_dev() {
+                app.config().build.dev_url.clone()
+            } else {
+                None
+            };
+            WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .on_navigation(move |url| allowed_navigation(url, dev.as_ref()))
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
             setup_tray(app.handle())?;
             let handle = app.handle().clone();
-            thread::spawn(move || {
-                let state = handle.state::<Desktop>();
-                if let Err(err) = state.worker.ensure_running() {
-                    state.report(err);
-                }
+            let supervisor = thread::spawn(move || {
+                let desktop = handle.state::<Desktop>();
+                desktop.worker.run(actions, |state| {
+                    let app = handle.clone();
+                    if let Err(err) = handle.run_on_main_thread(move || {
+                        let label = match state.status {
+                            "ready" => "算力节点已就绪",
+                            "starting" => "算力节点启动中",
+                            _ => "算力节点异常，请查看日志",
+                        };
+                        if let Some(tray) = app.tray_by_id("keepspace") {
+                            if let Err(err) = tray.set_tooltip(Some(format!("KeepSpace · {label}")))
+                            {
+                                app.state::<Desktop>().worker.report(err);
+                            }
+                        }
+                        if let Err(err) = app.emit("ks:worker-state", state) {
+                            app.state::<Desktop>().worker.report(err);
+                        }
+                    }) {
+                        desktop.worker.report(err);
+                    }
+                });
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || app.exit(0));
             });
+            *app.state::<Desktop>().supervisor.lock().unwrap() = Some(supervisor);
             if !background {
                 let handle = app.handle().clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(2500));
                     if let Some(window) = handle.get_webview_window("main") {
                         if let Err(err) = reveal_once(&window) {
-                            handle.state::<Desktop>().report(err);
+                            handle.state::<Desktop>().worker.report(err);
                         }
                     }
                 });
@@ -263,7 +341,7 @@ pub fn run() {
                 let desktop = window.state::<Desktop>();
                 desktop.reveal_pending.store(false, Ordering::Release);
                 if let Err(err) = window.hide() {
-                    desktop.report(err);
+                    desktop.worker.report(err);
                 }
             }
         })
@@ -275,9 +353,56 @@ pub fn run() {
             desktop_window_is_maximized,
             desktop_window_hide,
             desktop_window_start_dragging,
-            desktop_open_vault,
-            desktop_open_logs,
+            desktop_worker_state,
+            desktop_restart_worker,
         ])
-        .run(tauri::generate_context!())
-        .expect("KeepSpace desktop failed to run");
+        .build(tauri::generate_context!())
+        .expect("KeepSpace desktop failed to build")
+        .run(|app, event| {
+            let Some(desktop) = app.try_state::<Desktop>() else {
+                return;
+            };
+            match event {
+                RunEvent::ExitRequested { api, .. }
+                    if !desktop.worker.finished.load(Ordering::Acquire) =>
+                {
+                    api.prevent_exit();
+                    desktop.worker.quit();
+                }
+                RunEvent::Exit => {
+                    desktop.worker.quit();
+                    if let Some(thread) = desktop.supervisor.lock().unwrap().take() {
+                        if thread.join().is_err() {
+                            desktop.worker.report("Worker supervisor panicked");
+                        }
+                    }
+                }
+                _ => (),
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_is_limited_to_the_app_and_exact_dev_origin() {
+        let dev = Url::parse("http://127.0.0.1:5173").unwrap();
+        assert!(allowed_navigation(
+            &Url::parse("http://tauri.localhost/index.html").unwrap(),
+            None
+        ));
+        assert!(allowed_navigation(&dev, Some(&dev)));
+        assert!(!allowed_navigation(&dev, None));
+        for other in [
+            "https://tauri.localhost.example.org",
+            "http://tauri.localhost:5000",
+            "http://127.0.0.1:5174",
+            "file:///C:/other.html",
+            "data:text/html,hello",
+        ] {
+            assert!(!allowed_navigation(&Url::parse(other).unwrap(), Some(&dev)));
+        }
+    }
 }

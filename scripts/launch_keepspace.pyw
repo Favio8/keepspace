@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -24,6 +25,9 @@ SCRIPTS = WORKER / ".venv" / "Scripts"
 VIEWER = ROOT / "packages" / "viewer" / "dist" / "index.html"
 LOG = WORKER / "data" / "launcher.log"
 INSTALLER = ROOT / "scripts" / "install_desktop_shortcut.ps1"
+# JobRunner may spend 30 seconds releasing a paid VM after Uvicorn drains requests.
+SHUTDOWN_TIMEOUT = 35
+_owned_worker: tuple[int, int, str] | None = None
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 MUTEX_NAME = r"Local\KeepSpaceDesktopTray"
 
@@ -149,15 +153,18 @@ def show_error(message: str) -> None:
 
 
 def start_worker(port: int) -> subprocess.Popen:
-    # python.exe + CREATE_NO_WINDOW provides a hidden console for a targeted
-    # Ctrl+Break. pythonw.exe alone would give Uvicorn no console for shutdown.
+    global _owned_worker
+    secret = secrets.token_urlsafe(32)
     with LOG.open("ab") as log:
-        return subprocess.Popen(
+        child = subprocess.Popen(
             [str(SCRIPTS / "python.exe"), "run.py"], cwd=WORKER,
             creationflags=NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            env={**os.environ, "PORT": str(port), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+            env={**os.environ, "PORT": str(port), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+                 "KEEPSPACE_SHUTDOWN_SECRET": secret},
         )
+    _owned_worker = (child.pid, port, secret)
+    return child
 
 
 def port_in_use(port: int) -> bool:
@@ -182,6 +189,18 @@ def wait_for_worker(child: subprocess.Popen | None, port: int) -> None:
 
 
 def request_shutdown(group: int) -> None:
+    if _owned_worker and _owned_worker[0] == group:
+        _, port, secret = _owned_worker
+        conn = HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            conn.request("POST", "/api/internal/shutdown", headers={"X-KeepSpace-Shutdown-Secret": secret})
+            with conn.getresponse() as response:
+                if response.status == 202:
+                    return
+        except (OSError, HTTPException):
+            pass
+        finally:
+            conn.close()
     kernel = ctypes.windll.kernel32
     if group > 0 and kernel.AttachConsole(group):
         try:
@@ -197,14 +216,16 @@ def stop_child(child: subprocess.Popen) -> None:
     import psutil
 
     # On Windows the venv executable is often a redirector with a Python child.
-    with suppress(psutil.NoSuchProcess):
-        children = psutil.Process(child.pid).children()
+    children = []
+    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        children = psutil.Process(child.pid).children(recursive=True)
+    with suppress(ProcessLookupError, PermissionError):
         request_shutdown(child.pid)
         try:
-            child.wait(timeout=10)
+            child.wait(timeout=SHUTDOWN_TIMEOUT)
         except subprocess.TimeoutExpired:
-            for process in children:
-                with suppress(psutil.NoSuchProcess):
+            for process in reversed(children):
+                with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
                     process.terminate()
             child.terminate()
             child.wait(timeout=3)
@@ -215,11 +236,15 @@ def stop_existing_worker(port: int) -> None:
 
     if not is_worker_healthy(port):
         return
-    for conn in psutil.net_connections(kind="tcp4"):
+    try:
+        connections = psutil.net_connections(kind="tcp4")
+    except psutil.AccessDenied as exc:
+        raise RuntimeError("权限不足，无法确认 KeepSpace 进程，已保留该程序。") from exc
+    for conn in connections:
         if (conn.status != psutil.CONN_LISTEN or not conn.pid or conn.laddr.port != port
                 or conn.laddr.ip not in ("127.0.0.1", "0.0.0.0")):
             continue
-        with suppress(psutil.NoSuchProcess):
+        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             process = psutil.Process(conn.pid)
             cmd = process.cmdline()
             if (process.name().lower() not in ("python.exe", "pythonw.exe") or len(cmd) != 2
@@ -231,12 +256,16 @@ def stop_existing_worker(port: int) -> None:
             group = process.pid
             if parent and Path(parent.exe()) == SCRIPTS / "python.exe" and parent.cmdline()[1:] == cmd[1:]:
                 group = parent.pid
+            children = process.children(recursive=True)
             request_shutdown(group)
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=SHUTDOWN_TIMEOUT)
             except psutil.TimeoutExpired:
                 # An older console launcher may not have a dedicated group.
                 if process.is_running() and is_worker_healthy(port):
+                    for child in reversed(children):
+                        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                            child.terminate()
                     process.terminate()
                     process.wait(timeout=3)
             return

@@ -34,12 +34,14 @@ import { isoWithOffset } from '../utils/format';
 import { uuid } from '../utils/ids';
 import { Sha256 } from '../utils/sha256';
 import { toApiError, type ApiClient } from './apiClient';
-import { checkNode, getClient, isOnHomeNetwork, isOnline, onNodeOnline, prefsStore } from './nodeService';
+import { checkNode, getClient, isOnHomeNetwork, isOnline, onNodeHealthy, onNodeOnline, prefsStore } from './nodeService';
 
 const CAPTURE_DIR = `${FileSystem.documentDirectory ?? 'file:///'}captures/`;
 /** Read granularity: small enough that one slice (decode + hash) never blocks a frame for long. */
 const READ_SLICE_BYTES = 512 * 1024;
 const RETRIABLE_HTTP = new Set([502, 503, 504]);
+/** Bounded exponential backoff for transient network / 502-504 pauses (3s -> 10s -> 30s). */
+const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
 
 export interface UploadState {
   tasks: UploadTask[];
@@ -208,11 +210,44 @@ export const REMOTE_HOLD = '等待回到家中 Wi-Fi 自动上传';
 
 class PausedError extends Error {}
 class HoldError extends Error {}
+class RemoteHoldError extends Error {}
 class CancelledError extends Error {}
 class RetryError extends Error {}
 /** The node already finished this session (e.g. app died right after /complete). */
 class AlreadyCompletedError extends Error {}
 const missingRetries = new Map<string, number>();
+
+let retryAttempt = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRetryTimer(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function resetRetryBackoff(): void {
+  retryAttempt = 0;
+  clearRetryTimer();
+}
+
+function hasAutoRetryablePausedTask(): boolean {
+  return uploadStore
+    .get()
+    .tasks.some((t) => t.status === 'paused' && t.error !== MANUAL_PAUSE && t.error !== REMOTE_HOLD);
+}
+
+function scheduleTransientRetry(): void {
+  if (retryTimer) return;
+  const delay = RETRY_BACKOFF_MS[Math.min(retryAttempt, RETRY_BACKOFF_MS.length - 1)];
+  retryAttempt = Math.min(retryAttempt + 1, RETRY_BACKOFF_MS.length - 1);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void checkNode().then(() => {
+      if (isOnline()) void pump();
+      else if (hasAutoRetryablePausedTask()) scheduleTransientRetry();
+    });
+  }, delay);
+}
 
 function canUploadTaskNow(task: UploadTask): boolean {
   if (!isOnline()) return false;
@@ -271,18 +306,24 @@ async function runTask(id: string): Promise<boolean> {
       return true;
     }
     await ensureSession(id, client);
-    await uploadMissingChunks(id, client);
-    await complete(id, client);
+    await uploadMissingChunks(id);
+    await complete(id);
     allowRemoteOnce.delete(id);
+    resetRetryBackoff();
     return true;
   } catch (e) {
     if (e instanceof RetryError) return true;
     if (e instanceof AlreadyCompletedError) {
       await recoverCompleted(id);
+      resetRetryBackoff();
       return true;
     }
     if (e instanceof HoldError) {
       await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
+      return true;
+    }
+    if (e instanceof RemoteHoldError) {
+      await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
       return true;
     }
     if (e instanceof CancelledError) {
@@ -299,7 +340,8 @@ async function runTask(id: string): Promise<boolean> {
         status: 'paused',
         error: err.isNetwork ? '网络中断，恢复后自动续传' : '电脑暂时不可用，稍后自动续传',
       });
-      void checkNode();
+      scheduleTransientRetry();
+      if (err.isNetwork) void checkNode();
       return false;
     }
     // Card-facing text stays human; the raw error code goes to the dev log only.
@@ -375,7 +417,7 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
  * chunks the node already has are only hashed. If the full-file hash is already known (a retry
  * after ERR_MISSING_CHUNKS or a restart in `completing`), received chunks are skipped entirely.
  */
-async function uploadMissingChunks(id: string, client: ApiClient): Promise<void> {
+async function uploadMissingChunks(id: string): Promise<void> {
   const task = current(id);
   if (!task?.uploadId) throw new Error('上传会话缺失');
   const uploadId = task.uploadId;
@@ -392,21 +434,31 @@ async function uploadMissingChunks(id: string, client: ApiClient): Promise<void>
       if (hasher) await streamRange(id, live.fileUri, position, length, hasher, null);
       continue;
     }
+    // Re-read the active endpoint and home-Wi-Fi policy before every chunk so LAN<->remote
+    // failover switches seamlessly and leaving home Wi-Fi parks the task when wifiOnlyUpload is on.
+    const liveClient = getClient();
+    if (!liveClient || !isOnline()) throw new PausedError('等待节点连接');
+    if (!canUploadTaskNow(live)) throw new RemoteHoldError();
+
     if (!buffer || buffer.length !== length) buffer = new Uint8Array(length);
     await streamRange(id, live.fileUri, position, length, hasher, buffer);
     const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, buffer);
-    const res = await client.uploadChunk(uploadId, index, buffer, bytesToHex(new Uint8Array(digest)));
+    const res = await liveClient.uploadChunk(uploadId, index, buffer, bytesToHex(new Uint8Array(digest)));
+    resetRetryBackoff();
     await patchTask(id, { receivedChunks: res.received_chunks, status: 'uploading' });
   }
   if (hasher) await patchTask(id, { sha256: hasher.digestHex(), hashedBytes: task.totalSize });
 }
 
-async function complete(id: string, client: ApiClient): Promise<void> {
+async function complete(id: string): Promise<void> {
   const task = current(id);
   if (!task?.uploadId || !task.sha256) throw new Error('上传会话缺失');
+  const liveClient = getClient();
+  if (!liveClient || !isOnline()) throw new PausedError('等待节点连接');
+  if (!canUploadTaskNow(task)) throw new RemoteHoldError();
   await patchTask(id, { status: 'completing' });
   try {
-    const res = await client.completeUpload(task.uploadId, task.sha256);
+    const res = await liveClient.completeUpload(task.uploadId, task.sha256);
     await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
     missingRetries.delete(id);
     // The Worker has verified the SHA-256 and owns the raw video now.
@@ -421,8 +473,8 @@ async function complete(id: string, client: ApiClient): Promise<void> {
       throw new RetryError('补传缺失分片');
     }
     if (err.code === 'ERR_CHECKSUM_MISMATCH') {
-      // Never re-send a hash that the node rejected: force a full fresh pass on retry.
-      await patchTask(id, { sha256: null, hashedBytes: 0 });
+      // Never re-send a hash or reuse a corrupt upload session: force a clean fresh upload on retry.
+      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0 });
     }
     throw err;
   }
@@ -572,7 +624,17 @@ export async function initUploadQueue(): Promise<void> {
   uploadStore.set({ tasks });
   await sweepOrphanCaptures(tasks);
   onNodeOnline(() => {
+    resetRetryBackoff();
     void pump();
+  });
+  onNodeHealthy(({ becameOnline, endpointChanged }) => {
+    if (!hasAutoRetryablePausedTask()) return;
+    if (becameOnline || endpointChanged) {
+      resetRetryBackoff();
+      void pump();
+    } else if (!retryTimer) {
+      void pump();
+    }
   });
   let lastWifiOnly = prefsStore.get().wifiOnlyUpload;
   prefsStore.subscribe(() => {

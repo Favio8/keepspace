@@ -73,7 +73,8 @@ def cascade(tmp_path, monkeypatch):
     def simulate(total, attempts, *, guided=True):
         models = iter(attempts)
 
-        def run(cmd):
+        def run(cmd, *, timeout):
+            assert timeout == ctx.settings.colmap_timeout_sec
             commands.append(cmd[1])
             if cmd[1] == "feature_extractor":
                 assert cmd[cmd.index("--SiftExtraction.max_num_features") + 1] == "6144"

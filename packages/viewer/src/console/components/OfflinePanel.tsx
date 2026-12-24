@@ -5,6 +5,7 @@
 import type { JSX } from "preact";
 import { useState } from "preact/hooks";
 import { normalizeBaseUrl } from "../../api/client";
+import type { DesktopWorkerState } from "../../desktop/tauriBridge";
 import type { ConnState } from "../useWorker";
 import { Icon } from "./Icon";
 
@@ -12,28 +13,46 @@ interface Props {
   conn: ConnState;
   error: string | null;
   baseUrl: string;
+  desktop?: boolean;
+  desktopState?: DesktopWorkerState | null;
   onRetry(): void;
+  onRestartWorker?(): void;
   onDemo(): void;
   onToken(token: string): void;
   onChangeBase(url: string): void;
 }
 
-export function OfflinePanel({ conn, error, baseUrl, onRetry, onDemo, onToken, onChangeBase }: Props): JSX.Element {
+export function OfflinePanel({ conn, error, baseUrl, desktop, desktopState, onRetry, onRestartWorker, onDemo, onToken, onChangeBase }: Props): JSX.Element {
   const [token, setToken] = useState("");
   const [editBase, setEditBase] = useState(false);
   const [base, setBase] = useState(baseUrl);
   const normalized = normalizeBaseUrl(base);
   const unauthorized = conn === "unauthorized";
+  const desktopStarting = desktop && desktopState?.status === "starting" && conn === "connecting";
+  const desktopError = desktop && desktopState?.status === "error";
+  const displayError = desktopError ? (desktopState?.message ?? error) : error;
+  const heading = unauthorized
+    ? "需要配对 Token"
+    : desktopStarting
+      ? "正在启动 KeepSpace 算力节点…"
+      : conn === "connecting"
+        ? "正在寻找 KeepSpace 节点…"
+        : desktopError
+          ? "KeepSpace 算力节点启动异常"
+          : "无法连接到 KeepSpace 节点";
+  const body = unauthorized
+    ? "这台设备不是节点本机。请在电脑端终端或控制台的「配对手机」中复制 Token 粘贴到下方。"
+    : desktopStarting
+      ? "正在冷启动本机算力节点，首次启动可能需要数秒，就绪后会自动连接。"
+      : desktopError
+        ? "本机算力节点未能正常就绪，可尝试重启算力节点或查看运行日志。"
+        : "请确认电脑上的 Worker 已启动（默认端口 8787），并与本机处于同一网络。";
   return (
     <div class="ks-offline">
       <div class="ks-offline__card">
         <span class="ks-offline__icon"><Icon name={unauthorized ? "qr" : "wifiOff"} size={26} /></span>
-        <h2>{unauthorized ? "需要配对 Token" : conn === "connecting" ? "正在寻找 KeepSpace 节点…" : "无法连接到 KeepSpace 节点"}</h2>
-        <p>
-          {unauthorized
-            ? "这台设备不是节点本机。请在电脑端终端或控制台的「配对手机」中复制 Token 粘贴到下方。"
-            : "请确认电脑上的 Worker 已启动（默认端口 8787），并与本机处于同一网络。"}
-        </p>
+        <h2>{heading}</h2>
+        <p>{body}</p>
         <code class="mono ks-offline__url">{baseUrl}</code>
         <button type="button" class="ks-link ks-offline__base-toggle" aria-expanded={editBase} onClick={() => { setBase(baseUrl); setEditBase(!editBase); }}>
           <Icon name={editBase ? "chevronUp" : "chevronDown"} size={13} />更改节点地址
@@ -60,7 +79,7 @@ export function OfflinePanel({ conn, error, baseUrl, onRetry, onDemo, onToken, o
             <button type="submit" class="ks-btn ks-btn--secondary" disabled={!normalized || conn === "connecting"}>保存并连接</button>
           </form>
         )}
-        {error && !unauthorized && <small class="ks-offline__err mono">{error}</small>}
+        {displayError && !unauthorized && <small class="ks-offline__err mono">{displayError}</small>}
         {unauthorized && (
           <form class="ks-offline__token" onSubmit={(e) => { e.preventDefault(); if (token.trim()) onToken(token); }}>
             <input class="mono" placeholder="ks_xxxxxxxxxxxxxxxx" value={token} onInput={(e) => setToken((e.target as HTMLInputElement).value)} aria-label="配对 Token" />
@@ -68,6 +87,11 @@ export function OfflinePanel({ conn, error, baseUrl, onRetry, onDemo, onToken, o
           </form>
         )}
         <div class="ks-offline__actions">
+          {desktop && onRestartWorker && (desktopError || conn === "offline") && (
+            <button type="button" class="ks-btn ks-btn--primary" onClick={onRestartWorker}>
+              <Icon name="refresh" size={16} />重启算力节点
+            </button>
+          )}
           <button type="button" class="ks-btn ks-btn--secondary" onClick={onRetry} disabled={conn === "connecting"}>
             <Icon name="refresh" size={16} />重试连接
           </button>

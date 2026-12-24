@@ -155,7 +155,7 @@ if (-not $SkipEnvUpdate) {
     function Set-EnvLine {
         param([string]$Text, [string]$Key, [string]$Value)
         if ($Text -match "(?m)^$Key\s*=") {
-            return [Regex]::Replace($Text, "(?m)^$Key\s*=.*$", "$Key=$Value")
+            return [Regex]::Replace($Text, "(?m)^$Key\s*=.*$", ("$Key=$Value").Replace('$', '$$'))
         }
         return ($Text.TrimEnd() + "`r`n$Key=$Value`r`n")
     }
@@ -167,5 +167,10 @@ if (-not $SkipEnvUpdate) {
 }
 
 Write-Host ""
+$env:PATH = @(
+    [Environment]::GetEnvironmentVariable("Path", "Machine")
+    [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:PATH
+) -join ";"
 & (Join-Path $ScriptDir "check_env.ps1")
 exit $LASTEXITCODE

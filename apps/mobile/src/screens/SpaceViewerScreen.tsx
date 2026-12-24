@@ -31,7 +31,8 @@ import { PinBottomSheet, type PinSheetState } from '../components/PinBottomSheet
 import { showToast } from '../components/Toast';
 import { getClient, isOnline } from '../services/nodeService';
 import { saveDefaultCamera } from '../services/pinService';
-import { bumpVault } from '../services/syncService';
+import { bumpVault, syncStore } from '../services/syncService';
+import { useStore } from '../state/store';
 import { fileSize, localAudioUri, readManifest, spaceFileUri } from '../storage/localVault';
 import { colors, mono, radius, spacing, TOUCH_MIN } from '../theme/tokens';
 import type { Manifest, SplatFormat, ViewerMode, ViewerToHostMessage } from '../types/contracts';
@@ -181,6 +182,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const loadStallTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const manifestRef = useRef<Manifest | null>(null);
+  const vaultVersion = useStore(syncStore, (s) => s.vaultVersion);
+  const lastVaultVersion = useRef(vaultVersion);
   const readyRef = useRef(false);
   const base64Tried = useRef(false);
   const lastViewerEventAt = useRef(0);
@@ -313,6 +316,27 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     [post, splatUrlFor],
   );
 
+  // Hot-reload manifest when background sync updates local files (e.g. att_LOCAL -> att_SERVER
+  // rename or merged desktop pins), keeping 3D geometry intact via in-place LOAD_SPACE refresh.
+  useEffect(() => {
+    if (vaultVersion === lastVaultVersion.current) return;
+    lastVaultVersion.current = vaultVersion;
+    let alive = true;
+    readManifest(spaceId)
+      .then((m) => {
+        if (!alive || !m) return;
+        const prev = manifestRef.current;
+        if (prev && JSON.stringify(prev) === JSON.stringify(m)) return;
+        manifestRef.current = m;
+        setManifest(m);
+        if (readyRef.current) sendLoad(m);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [spaceId, vaultVersion, sendLoad]);
+
   const setViewerMode = useCallback(
     (next: HudMode, resetCamera = false) => {
       if (next === 'clean' && modeRef.current !== 'clean') {
@@ -331,15 +355,17 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const ramp = useCallback(async (to: number) => {
     const sound = soundRef.current;
     if (!sound) return;
+    if (to > 0 && AppState.currentState !== 'active') return;
     const token = ++rampToken.current;
     try {
       const st = await sound.getStatusAsync();
       if (!st.isLoaded) return;
+      if (to > 0 && AppState.currentState !== 'active') return;
       const from = st.volume;
       if (to > 0 && !st.isPlaying) await sound.playAsync();
       const steps = 12;
       for (let i = 1; i <= steps; i += 1) {
-        if (token !== rampToken.current) return;
+        if (token !== rampToken.current || (to > 0 && AppState.currentState !== 'active')) return;
         await sound.setVolumeAsync(from + ((to - from) * i) / steps);
         await new Promise((r) => setTimeout(r, RAMP_MS / steps));
       }
@@ -367,7 +393,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       }
       soundRef.current = sound;
       setHasAudio(true);
-      if (!mutedRef.current) void ramp(AUDIO_GAIN);
+      if (!mutedRef.current && AppState.currentState === 'active') void ramp(AUDIO_GAIN);
     })().catch(() => setHasAudio(false));
     return () => {
       disposed = true;
@@ -434,11 +460,14 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     (c: HostControl) => {
       if (c.ks_host === 'tap') return;
       if (c.ks_host === 'sway') {
-        if (c.ok && c.on && !swayHintShown.current) {
-          swayHintShown.current = true;
-          showToast('空间微动展示', { detail: '轻点画面即可接管视角', durationMs: 1600 });
-        }
-        if (!c.ok && c.on) {
+        if (c.ok) {
+          swayRef.current = c.on;
+          setSway(c.on);
+          if (c.on && !swayHintShown.current) {
+            swayHintShown.current = true;
+            showToast('空间微动展示', { detail: '轻点画面即可接管视角', durationMs: 1600 });
+          }
+        } else if (c.on) {
           // Older viewer bundle without the hook: revert quietly, explain once per screen.
           swayRef.current = false;
           setSway(false);
@@ -576,11 +605,16 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     sendLoad(m);
   }, [armLoadWatch, sendLoad]);
 
-  /** Fresh WebView: resets the handshake, the fallback guard and any in-flight stream. */
+  /** Fresh WebView: resets the handshake, the fallback guard, signed URL override and any in-flight stream. */
   const remount = useCallback(() => {
     genRef.current += 1;
     readyRef.current = false;
     base64Tried.current = false;
+    if (splatUrlOverride.current) {
+      const m = manifestRef.current;
+      const client = getClient();
+      splatUrlOverride.current = m && client && isOnline() ? client.signedVaultUrl(m.id, m.assets.splat) : null;
+    }
     if (loadFallbackTimer.current) clearTimeout(loadFallbackTimer.current);
     loadFallbackTimer.current = null;
     rejectWaiters('remount');
@@ -660,6 +694,18 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           if (code === 'ERR_NO_SURFACE_HIT') {
             showToast('请点击实体物体表面放置记忆');
           } else if (code === 'ERR_LOAD_FAILED') {
+            if (splatUrlOverride.current) {
+              splatUrlOverride.current = null;
+              void (async () => {
+                const bytes = m ? await fileSize(spaceFileUri(m.id, m.assets.splat)) : 0;
+                if (!mountedRef.current) return;
+                clearLoadTimers();
+                setLoad({ phase: 'tooLarge', bytes });
+                console.warn('[viewer] online load failed', message);
+                showToast('在线加载失败', { tone: 'warn', detail: '请检查电脑节点连接后重试' });
+              })();
+              break;
+            }
             tryBase64Fallback()
               .then(async (result) => {
                 if (result === 'streamed' || result === 'single') {
@@ -905,7 +951,16 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         pointerEvents={hudVisible && mode !== 'clean' ? 'box-none' : 'none'}
         style={[StyleSheet.absoluteFill, { opacity: hud, display: crashed || load.phase === 'tooLarge' ? 'none' : 'flex' }]}
       >
-        <View style={[styles.topRow, { paddingTop: insets.top + spacing.sm }]}>
+        <View
+          style={[
+            styles.topRow,
+            {
+              paddingTop: insets.top + spacing.sm,
+              paddingLeft: insets.left + spacing.lg,
+              paddingRight: insets.right + spacing.lg,
+            },
+          ]}
+        >
           <View style={styles.titleGroup}>
             <GlassButton icon="chevron-back" label="返回" onPress={onClose} />
             <View style={[styles.titlePill, !narrow && styles.titlePillWide]}>

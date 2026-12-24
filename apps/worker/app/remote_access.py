@@ -305,17 +305,23 @@ class CloudflareTunnelManager:
 
     def _run_once(self, binary: str, ready: threading.Event) -> str | None:
         named = self.tunnel_mode == "named"
-        args = ["run", "--token", self._token] if named else [
+        env = os.environ.copy()
+        env.pop("KEEPSPACE_SHUTDOWN_SECRET", None)
+        env.pop("CLOUDFLARE_TUNNEL_TOKEN", None)
+        if named:
+            env["TUNNEL_TOKEN"] = self._token
+        else:
+            env.pop("TUNNEL_TOKEN", None)
+        args = ["run"] if named else [
             "--protocol", "http2",
             "--url", f"http://127.0.0.1:{self.settings.port}",
         ]
         proc = subprocess.Popen(
             [binary, "tunnel", "--no-autoupdate", *args],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL if named else subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env,
             text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
         )
-        reader = None
         found = threading.Event()
         url = self.custom_url if named else None
         fatal_reason: str | None = None
@@ -324,7 +330,12 @@ class CloudflareTunnelManager:
             nonlocal url, fatal_reason
             with proc.stderr as stream:
                 for line in stream:
-                    if url is None and (match := self.QUICK_URL.search(line)):
+                    if named:
+                        # Never expose raw stderr (it can contain credentials).
+                        if any(word in line.lower() for word in ("invalid token", "token is not valid", "unauthorized")):
+                            fatal_reason = "cloudflared 拒绝隧道凭证，请检查 Cloudflare Tunnel Token"
+                            found.set()
+                    elif url is None and (match := self.QUICK_URL.search(line)):
                         url = match.group()
                         found.set()
                     elif url is None and fatal_reason is None and ("429" in line or "rate limit" in line.lower()):
@@ -333,29 +344,29 @@ class CloudflareTunnelManager:
                             "或使用 Tailscale 获得永不限流的固定远程地址"
                         )
 
+        reader = threading.Thread(target=drain, daemon=True, name="cloudflared-stderr")
         try:
-            if not named:
-                reader = threading.Thread(target=drain, daemon=True, name="cloudflared-stderr")
-                reader.start()
+            reader.start()
             deadline = time.monotonic() + (self.NAMED_DELAY if named else self.QUICK_TIMEOUT)
             while not self._stop.is_set() and proc.poll() is None:
                 if found.is_set() or time.monotonic() >= deadline:
+                    if named and fatal_reason:
+                        return fatal_reason
                     if not url:
                         return fatal_reason or "cloudflared 未在限时内返回隧道地址"
+                    if proc.poll() is not None or self._stop.is_set():
+                        break
                     self._state("running", url=url)
                     ready.set()
                     while not self._stop.wait(0.2) and proc.poll() is None:
                         pass
                     break
                 found.wait(0.05)
-            if reader:
-                reader.join(timeout=1)
-                reader = None
-            return fatal_reason
         finally:
             _terminate_tree(proc)
-            if reader:
+            if reader.ident is not None:
                 reader.join(timeout=1)
+        return fatal_reason
 
 
 class RemoteSettingsStore:

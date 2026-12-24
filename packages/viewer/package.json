@@ -13,7 +13,7 @@
     "build:all": "npm run build && npm run build:embed",
     "preview": "vite preview",
     "sync:mobile": "node scripts/sync-to-mobile.mjs",
-    "verify": "node scripts/verify-headless.mjs"
+    "verify": "node scripts/verify-unit.mjs && node scripts/verify-headless.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",

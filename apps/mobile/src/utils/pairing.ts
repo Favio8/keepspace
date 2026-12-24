@@ -67,7 +67,11 @@ export function normalizeBaseUrl(raw: string): string {
 }
 
 export function isValidBaseUrl(raw: string): boolean {
-  return /^https?:\/\/[A-Za-z0-9.\-_[\]:]+(:\d{1,5})?(\/.*)?$/i.test(normalizeBaseUrl(raw));
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) return false;
+  const norm = normalizeBaseUrl(trimmed);
+  return /^https?:\/\/(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9][A-Za-z0-9.\-_]*)(?::\d{1,5})?(\/[^\s]*)?$/i.test(norm);
 }
 
 function extractHost(rawUrl: string): string {
@@ -115,20 +119,32 @@ function sanitizeEndpoint(ep: { kind?: unknown; url?: unknown; label?: unknown }
   return out;
 }
 
+export interface MergeEndpointsOptions {
+  /**
+   * When true (authoritative list from `GET /api/pairing/info`), drop ALL previously cached
+   * server-managed kinds (`lan`, `tailscale`, `tunnel`) before inserting `incoming`, so disabled
+   * Tailscale or stopped/errored Tunnel routes are pruned while preserving `usb` and `custom`.
+   */
+  authoritativeServerKinds?: boolean;
+}
+
 /**
  * Merges existing saved endpoints with fresh incoming endpoints and an optional primary URL:
  *  - Normalizes and deduplicates by URL
  *  - Preserves 'usb' and user-typed 'custom' entries unless replaced by an identical URL
- *  - Replaces 'lan' | 'tailscale' | 'tunnel' kinds present in `incoming` with the fresh entries
+ *  - Replaces 'lan' | 'tailscale' | 'tunnel' kinds present in `incoming` (or ALL server-managed
+ *    kinds when `opts.authoritativeServerKinds` is true) with the fresh entries
  *  - Sorts strictly by priority: usb (0) -> lan (1) -> tailscale (2) -> tunnel (3) -> custom (4)
  */
 export function mergeEndpoints(
   existing: NodeEndpoint[],
   incoming: NodeEndpoint[],
   primaryUrl?: string,
+  opts?: MergeEndpointsOptions,
 ): NodeEndpoint[] {
   const cleanExisting = existing.map(sanitizeEndpoint).filter((e): e is NodeEndpoint => e !== null);
   const cleanIncoming = incoming.map(sanitizeEndpoint).filter((e): e is NodeEndpoint => e !== null);
+  const authoritative = opts?.authoritativeServerKinds === true;
 
   const refreshedKinds = new Set<EndpointKind>();
   for (const ep of cleanIncoming) {
@@ -137,8 +153,8 @@ export function mergeEndpoints(
 
   const byUrl = new Map<string, NodeEndpoint>();
   for (const ep of cleanExisting) {
-    // Drop stale server-managed routes when fresh routes of the same kind arrive.
-    if (SERVER_MANAGED_KINDS.has(ep.kind) && refreshedKinds.has(ep.kind)) continue;
+    // Drop stale server-managed routes when authoritative list arrives or fresh routes of the same kind arrive.
+    if (SERVER_MANAGED_KINDS.has(ep.kind) && (authoritative || refreshedKinds.has(ep.kind))) continue;
     byUrl.set(ep.url, ep);
   }
   for (const ep of cleanIncoming) {
@@ -179,12 +195,15 @@ export function parsePairingCode(data: string): ParsedPairing | null {
     try {
       const parsed: unknown = JSON.parse(text);
       if (isPairQrPayload(parsed)) {
-        const url = normalizeBaseUrl(parsed.url);
+        const rawUrl = parsed.url.trim();
+        const token = parsed.token.trim();
+        if (!rawUrl || !isValidBaseUrl(rawUrl) || !token) return null;
+        const url = normalizeBaseUrl(rawUrl);
         const rawEndpoints = parseRawEndpointList((parsed as unknown as Record<string, unknown>).endpoints);
         const endpoints = mergeEndpoints([], rawEndpoints, url);
         return {
           url,
-          token: parsed.token,
+          token,
           nodeName: typeof parsed.node_name === 'string' ? parsed.node_name : null,
           endpoints,
         };
@@ -196,9 +215,12 @@ export function parsePairingCode(data: string): ParsedPairing | null {
   }
   const match = /^keepspace:\/\/pair\/?\?(.*)$/i.exec(text);
   if (match) {
-    const q = parseQuery(match[1]);
-    if (q.url && q.token) {
-      const url = normalizeBaseUrl(q.url);
+    const rawQuery = (match[1] ?? '').split('#')[0] ?? '';
+    const q = parseQuery(rawQuery);
+    const rawUrl = (q.url ?? '').trim();
+    const token = (q.token ?? '').trim();
+    if (rawUrl && isValidBaseUrl(rawUrl) && token) {
+      const url = normalizeBaseUrl(rawUrl);
       const rawRemotes: string[] = [];
       if (q.remote) rawRemotes.push(...q.remote.split(','));
       if (q.remotes) rawRemotes.push(...q.remotes.split(','));
@@ -212,7 +234,7 @@ export function parsePairingCode(data: string): ParsedPairing | null {
       const endpoints = mergeEndpoints([], remoteEndpoints, url);
       return {
         url,
-        token: q.token,
+        token,
         nodeName: q.node_name ?? q.name ?? null,
         endpoints,
       };

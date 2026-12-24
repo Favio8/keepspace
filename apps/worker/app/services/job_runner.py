@@ -18,13 +18,20 @@ from app.config import Settings
 from app.db import WorkerDB
 from app.engines import get_engine
 from app.engines.base import STAGE_LABELS, EngineError, JobCancelledError, JobContext
-from app.engines.colab_engine import recover_colab_leases
 from app.errors import KeepSpaceError
 from app.schemas import JobCancelResponse, JobStatus, ReconstructRequest, ReconstructResponse
 from app.storage import storage_lock
 from app.vault import VaultService
 
 logger = logging.getLogger("keepspace.jobs")
+
+
+def recover_colab_leases(settings: Settings) -> None:
+    # Avoid importing the entire training stack (including NumPy) on server startup.
+    if (settings.resolved_data_dir / "colab_leases.json").exists():
+        from app.engines.colab_engine import recover_colab_leases as recover
+
+        recover(settings)
 
 
 @dataclass
@@ -56,13 +63,38 @@ class JobRunner:
         self._active_contexts: dict[str, JobContext] = {}
         self._cancelled_queued: set[str] = set()
         self._stop_event = threading.Event()
+        self.colab_recovery_done = threading.Event()
+        self._recovery_thread: threading.Thread | None = None
         self._worker_thread: threading.Thread | None = None
+
+    def _recover_colab(self) -> None:
+        try:
+            recover_colab_leases(self.settings)
+        except Exception:
+            logger.exception("Colab recovery failed. Unconfirmed leases block new allocations.")
+        finally:
+            self.colab_recovery_done.set()
+
+    def _wait_for_colab(self, ctx: JobContext) -> None:
+        deadline = monotonic() + 180
+        while not self.colab_recovery_done.wait(timeout=0.2):
+            ctx.check_cancelled()
+            if monotonic() >= deadline:
+                raise EngineError(
+                    "ERR_RECONSTRUCTION_FAILED", "Colab lease recovery still running. Check colab sessions and retry.",
+                )
+        ctx.check_cancelled()
 
     def start(self) -> None:
         with self._lock:
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 return
-            recover_colab_leases(self.settings)
+            if self._recovery_thread is None or not self._recovery_thread.is_alive():
+                self.colab_recovery_done.clear()
+                self._recovery_thread = threading.Thread(
+                    target=self._recover_colab, name="keepspace-lease-recovery", daemon=True,
+                )
+                self._recovery_thread.start()
             interrupted = self.db.fail_interrupted_jobs(STAGE_LABELS["FAILED"])
             if interrupted:
                 logger.warning("Marked %d interrupted jobs as failed", interrupted)
@@ -85,10 +117,12 @@ class JobRunner:
             )
             self._worker_thread.start()
 
-    def shutdown(self, timeout: float = 5.0) -> None:
+    def shutdown(self, timeout: float | None = None) -> None:
         self._stop_event.set()
         with self._lock:
             contexts = list(self._active_contexts.values())
+        if timeout is None:
+            timeout = 30.0 if any(ctx.engine_name == "gsplat" for ctx in contexts) else 5.0
         for ctx in contexts:
             ctx.cancel()
         self._queue.put(None)
@@ -348,9 +382,13 @@ class JobRunner:
                 self._cancelled_queued.discard(task.job_id)
                 shutil.rmtree(task.work_dir, ignore_errors=True)
                 return
+            if self._stop_event.is_set():
+                return
             self._active_contexts[task.job_id] = ctx
 
         try:
+            if task.engine_name == "gsplat":
+                self._wait_for_colab(ctx)
             engine = get_engine(task.engine_name)
             engine.run(ctx)
         except JobCancelledError:

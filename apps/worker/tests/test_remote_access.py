@@ -110,7 +110,7 @@ def test_vault_header_cookie_and_head(app):
         cookie = response.headers["set-cookie"]
         digest = hmac.new(TEST_TOKEN.encode(), b"keepspace-vault-session-v1", "sha256").hexdigest()
         assert f"ks_vault_session={digest}" in cookie
-        assert all(key in cookie.lower() for key in ("httponly", "samesite=lax", "path=/vault"))
+        assert all(key in cookie.lower() for key in ("httponly", "samesite=strict", "path=/vault"))
         assert "secure" not in cookie.lower()
         assert response.headers["cache-control"] == "no-store"
         assert client.get(ASSET).content == b"image"
@@ -125,6 +125,7 @@ def test_vault_header_cookie_and_head(app):
 @pytest.mark.parametrize("url,headers", [
     ("https://testserver/api/pairing/info", {}),
     ("/api/pairing/info", {"X-Forwarded-Proto": "HTTPS"}),
+    ("/api/pairing/info", {"X-Forwarded-Proto": " HTTPS , http"}),
 ])
 def test_secure_cookie(app, url, headers):
     with worker_client(app, headers=PROXY) as client:
@@ -175,12 +176,11 @@ def test_shared_rate_limit_per_ip_reset_and_expiry(app, monkeypatch):
             response = client.get(ASSET)
             assert response.status_code == 429
             assert response.json()["error"]["code"] == "ERR_RATE_LIMITED"
-            assert client.get(ASSET, headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 401
+            assert client.get(ASSET, headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 429
             assert client.get("/api/health").status_code == 200
-            if clock.return_value == 5:
-                clock.return_value += 60
-            else:
-                assert client.get(ASSET, headers=auth_headers()).status_code == 200
+            assert client.get(ASSET, headers=auth_headers()).status_code == 429
+            clock.return_value += 60
+            assert client.get(ASSET, headers=auth_headers()).status_code == 200
         assert client.get(ASSET).status_code == 401
 
 
@@ -427,7 +427,9 @@ def test_named_start_and_no_token_in_diagnostics(tmp_path, processes, caplog):
         result = tunnel.start()
         assert result["tunnel_state"] == "running" and result["tunnel_mode"] == "named"
         assert result["tunnel_url"] == "https://node.example"
-        assert processes.call_args.args[0] == ["cf", "tunnel", "--no-autoupdate", "run", "--token", "secret-value"]
+        assert processes.call_args.args[0] == ["cf", "tunnel", "--no-autoupdate", "run"]
+        assert processes.call_args.kwargs["env"]["TUNNEL_TOKEN"] == "secret-value"
+        assert processes.call_args.kwargs["stderr"] == subprocess.PIPE
         tunnel.stop()
         processes.side_effect = OSError("secret-value")
         error = tunnel.start()
@@ -484,3 +486,33 @@ def test_stop_during_backoff_prevents_restart(tunnel, processes, monkeypatch):
     assert tunnel.tunnel_state == "starting"
     assert tunnel.stop()["tunnel_state"] == "stopped"
     assert processes.call_count == 1
+
+
+def test_named_tunnel_failed_start_redacts_diagnostics(tmp_path, processes):
+    cfg = make_settings(tmp_path, cloudflare_tunnel_token="private-value", remote_public_url="https://ks.example")
+    tunnel = remote.CloudflareTunnelManager(cfg)
+    proc = fake_process("Unauthorized invalid token private-value")
+    proc.poll.return_value = 1
+    processes.return_value = proc
+    result = tunnel.start()
+    assert result["tunnel_state"] == "error" and result["tunnel_url"] is None
+    assert "Token" in result["last_error"] and "private-value" not in result["last_error"]
+    assert proc.stderr.closed
+    tunnel.stop()
+
+
+def test_shutdown_closes_pipe_before_reader_join(tunnel, processes, monkeypatch):
+    released = threading.Event()
+
+    class BlockingStream(io.StringIO):
+        def __iter__(self):
+            yield "https://demo.trycloudflare.com"
+            released.wait(3)
+
+    processes.return_value.stderr = BlockingStream()
+    monkeypatch.setattr(remote, "_terminate_tree", lambda _: released.set())
+    assert tunnel.start()["tunnel_state"] == "running"
+    started = time.monotonic()
+    tunnel.stop()
+    assert time.monotonic() - started < 0.9
+    assert released.is_set() and processes.return_value.stderr.closed

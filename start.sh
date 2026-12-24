@@ -57,7 +57,7 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 
-REQ_HASH="$("$VENV_DIR/bin/python" -c "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path('$REQ_FILE').read_bytes()).hexdigest())")"
+REQ_HASH="$("$VENV_DIR/bin/python" -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$REQ_FILE")"
 INSTALLED_HASH="$(cat "$REQ_STAMP" 2>/dev/null || true)"
 if [ "$REQ_HASH" != "$INSTALLED_HASH" ]; then
   echo "[3/5] Installing Python dependencies..."

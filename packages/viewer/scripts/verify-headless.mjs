@@ -25,6 +25,7 @@
  * 无第三方依赖的无头浏览器端到端校验。
  */
 import { spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -745,6 +746,10 @@ async function veilLevel(page, back, name) {
   await new Promise((r) => setTimeout(r, 2500));
   const streamErr = await p.evaluate("window.__out.find(m=>m.type==='ERROR')");
   check("__ksStreamFinish loads SPZ v3 without errors", finished === true && !streamErr, streamErr ? JSON.stringify(streamErr.payload) : `${(spz.length / 1024).toFixed(0)} KiB gzip`);
+  const hostLoads = await p.evaluate("window.__out.filter(m => m.ks_host === 'load')");
+  check("embed emits { ks_host: 'load', done: false } and { ks_host: 'load', loaded: 1, total: 1, done: true }",
+    hostLoads.some((m) => m.done === false) && hostLoads.some((m) => m.done === true && m.loaded === 1 && m.total === 1),
+    JSON.stringify(hostLoads));
   const spzShot = await p.screenshot("embed-stream-spz.png");
   const spzLit = await p.litRatio(spzShot, [0, 0, 1440, 900]);
   check("SPZ v3 renders + unusable initialCamera falls back to auto-framing", spzLit > 0.15, `${(spzLit * 100).toFixed(1)}% of pixels lit`);
@@ -752,9 +757,36 @@ async function veilLevel(page, back, name) {
   const cam2 = await p.waitFor("window.__out.find(m=>m.type==='CAMERA_SAVE_DEFAULT'&&m.payload.requestId==='req-2')", 3000).catch(() => null);
   const camTarget = cam2?.payload.camera.target ?? [0, 0, 500];
   check("fallback pose targets the scene, not the bad initialCamera", Math.hypot(...camTarget) < 10, JSON.stringify(camTarget));
-  const badFinish = await p.evaluate(`(window.__ksStreamStart(8), window.__ksStreamChunk("AAAA"), window.__ksStreamFinish("{not json"))`);
+  await p.evaluate("window.__out.length = 0; 0");
+  const badFinish = await p.evaluate(`(async () => {
+    window.__ksStreamStart(8);
+    window.__ksStreamChunk("AAAA");
+    try { await window.__ksStreamFinish("{not json"); return "resolved"; }
+    catch (e) { return String(e && e.message || e); }
+  })()`);
   const badErr = await p.waitFor("window.__out.find(m=>m.type==='ERROR'&&m.payload.code==='ERR_INVALID_MESSAGE'&&m.payload.message.includes('__ksStreamFinish'))", 3000).catch(() => null);
-  check("__ksStreamFinish rejects malformed message with ERR_INVALID_MESSAGE", badFinish === false && !!badErr, badErr?.payload.message ?? "");
+  check("__ksStreamFinish rejects malformed message and emits ERR_INVALID_MESSAGE", badFinish !== "resolved" && !!badErr, badFinish);
+
+  // __ksStreamChunk throws on error and __ksStreamFinish rejects on decode failure + split `==` padding works end-to-end
+  await p.evaluate("window.__out.length = 0; 0");
+  const chunkThrew = await p.evaluate(`(() => { try { window.__ksStreamChunk("AAAA"); return "ok"; } catch (e) { return String(e && e.message || e); } })()`);
+  const decodeReject = await p.evaluate(`(async () => {
+    const raw = new Uint8Array([1, 2, 3, 4, 5, 6, 7]); // 7 % 3 === 1 → base64 ends with ==
+    const b64 = btoa(String.fromCharCode(...raw));
+    window.__ksStreamStart(raw.length);
+    window.__ksStreamChunk(b64.slice(0, -1)); // split right between ==
+    const total = window.__ksStreamChunk(b64.slice(-1));
+    try {
+      await window.__ksStreamFinish({ spaceId: "bad_decode", splatUrl: "", splatFormat: "ply", initialCamera: { position: [0,0,2], target: [0,0,0], up: [0,1,0], fov: 50 }, pins: [] });
+      return { total, rejected: false };
+    } catch (e) {
+      return { total, rejected: true, msg: String(e && e.message || e) };
+    }
+  })()`);
+  const decodeErr = await p.waitFor("window.__out.find(m=>m.type==='ERROR'&&m.payload.code==='ERR_LOAD_FAILED')", 3000).catch(() => null);
+  check("__ksStreamChunk throws before start; split `==` assembles exact bytes and __ksStreamFinish rejects on decode failure",
+    chunkThrew !== "ok" && decodeReject.total === 7 && decodeReject.rejected === true && !!decodeErr,
+    JSON.stringify({ chunkThrew: chunkThrew.slice(0, 40), ...decodeReject }));
 
   // ---- >60k splats: worker sorter with ping-pong Transferable buffers ----
   const big = tilePly(plyBytes, 12);
@@ -1051,6 +1083,11 @@ async function veilLevel(page, back, name) {
     check("pointer drag stops sway at once; camera then comes to rest (no hidden oscillation)",
       stopped.swaying === false && drift < 1e-3, `swaying after drag ${stopped.swaying}, final drift ${drift.toExponential(1)} per 400 ms`);
 
+    const swayEvents = await p.evaluate("window.__out.filter(m => m.ks_host === 'sway')");
+    check("embed emits { ks_host: 'sway', ok: true, on: true/false } to ReactNativeWebView",
+      swayEvents.some((m) => m.ok === true && m.on === true) && swayEvents.some((m) => m.ok === true && m.on === false),
+      JSON.stringify(swayEvents));
+
     const again = await p.evaluate("window.__ksSetSway(true)");
     await sendHost("SET_MODE", { mode: "pin" });
     await sleep(150);
@@ -1264,7 +1301,21 @@ async function veilLevel(page, back, name) {
 // ---------------- 2b. Console against a fake Worker advertising gsplat (clean HUD + collapsible 技术详情 + engine labels) ----------------
 {
   const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakeworker`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
-  await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
+  await p.waitFor("document.querySelector('.ks-hud-info') && !document.querySelector('.ks-loading')", 20000);
+  let vaultReq = null;
+  for (let i = 0; i < 40 && !vaultReq; i++) {
+    vaultReq = p.requests.find((u) => u.includes(`/vault/${FAKE_SPACE_ID}/scene.ply`)) ?? null;
+    if (!vaultReq) await sleep(100);
+  }
+  let vaultSigOk = false;
+  if (vaultReq) {
+    const vu = new URL(vaultReq);
+    const exp = vu.searchParams.get("exp");
+    const sig = vu.searchParams.get("sig");
+    const expected = exp ? createHmac("sha256", "verify-token").update(`${FAKE_SPACE_ID}/scene.ply:${exp}`).digest("hex") : "";
+    vaultSigOk = Boolean(exp && sig && sig === expected);
+  }
+  check("console signs /vault/* splat URLs with matching HMAC-SHA256 ?exp=&sig=", vaultSigOk, vaultReq ?? "no request");
   const cleanDefault = await p.evaluate("({ techOpen: !!document.querySelector('.ks-hud-tech'), stats: !!document.querySelector('.ks-stats'), telOpen: !!document.querySelector('.ks-telemetry__details'), summary: document.querySelector('.ks-telemetry__summary')?.textContent?.trim() ?? '' })");
   check("default console hides raw PSNR / splats / stats / hardware meters (telemetry shows free disk)",
     !cleanDefault.techOpen && !cleanDefault.stats && !cleanDefault.telOpen && cleanDefault.summary.includes("剩余"), JSON.stringify(cleanDefault));
@@ -1352,6 +1403,46 @@ async function veilLevel(page, back, name) {
   await p.screenshot("r3-console-jobs.png");
   const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
   check("no page exceptions (console + fake jobs Worker)", exceptions.length === 0, exceptions.join(" | "));
+  await p.close();
+}
+
+// ---------------- 2d. Tauri desktop cold-start (ks:worker-state), restart button, pairing guard & hoisted UploadDialog ----------------
+{
+  const tauriPreload = `(() => {
+    try { localStorage.clear(); } catch {}
+    window.__tauriCalls = [];
+    window.__workerState = { status: "starting" };
+    window.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        window.__tauriCalls.push({ cmd, args });
+        if (cmd === "desktop_worker_state") return window.__workerState;
+        if (cmd === "desktop_worker_url") return "http://127.0.0.1:8787";
+        if (cmd === "desktop_restart_worker") return true;
+        return null;
+      },
+    };
+  })();`;
+  const p = await openPage(`${origin}/`, tauriPreload, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
+  const startingTitle = await p.waitFor("document.querySelector('.ks-offline h2')?.textContent", 10000);
+  await sleep(800); // stays in connecting while desktop reports starting (no offline flash)
+  const stillStarting = await p.evaluate("document.querySelector('.ks-offline h2')?.textContent ?? ''");
+  // Trigger ks:open-pairing before ready → must toast instead of latching pairingOpen
+  await p.evaluate("window.dispatchEvent(new CustomEvent('ks:open-pairing')); 0");
+  const pairingToast = await p.waitFor("[...document.querySelectorAll('.ks-toast')].map(e=>e.textContent).find(t=>t.includes('节点尚未就绪'))", 3000).catch(() => null);
+  // Emit error state → surfaces error message & 重启算力节点 button
+  await p.evaluate(`window.__workerState = { status: "error", message: "worker crashed (exit 1)" }; window.dispatchEvent(new CustomEvent("ks:worker-state", { detail: window.__workerState })); 0`);
+  const errState = await p.waitFor(`(() => {
+    const err = document.querySelector(".ks-offline__err")?.textContent ?? "";
+    const btn = [...document.querySelectorAll(".ks-offline__actions button")].find((b) => b.textContent.includes("重启算力节点"));
+    return err.includes("worker crashed") && btn ? err : null;
+  })()`, 4000).catch(() => null);
+  await p.evaluate(`[...document.querySelectorAll(".ks-offline__actions button")].find((b) => b.textContent.includes("重启算力节点")).click()`);
+  const restarted = await p.waitFor("window.__tauriCalls.some(c => c.cmd === 'desktop_restart_worker')", 3000).catch(() => false);
+  check("Tauri desktop cold-start: starting stays connecting, pairing guard toasts, error shows 重启算力节点",
+    startingTitle.includes("正在启动") && stillStarting.includes("正在启动") && !!pairingToast && !!errState && !!restarted,
+    JSON.stringify({ startingTitle, pairingToast, errState, restarted }));
+  const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
+  check("no page exceptions (desktop cold-start)", exceptions.length === 0, exceptions.join(" | "));
   await p.close();
 }
 

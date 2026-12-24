@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.config import EngineName
 
@@ -28,6 +29,20 @@ class ErrorResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 Vec3 = tuple[float, float, float]
+
+
+def _iso_timestamp(value: str) -> str:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("Expected an ISO-8601 date or timestamp") from exc
+    return value
+
+
+IsoTimestamp = Annotated[str, AfterValidator(_iso_timestamp)]
+PhotoPath = Annotated[str, StringConstraints(
+    max_length=255, pattern=r"^attachments/[\w-][\w .-]*\.(?i:jpg|jpeg|png|webp)$",
+)]
 
 
 class SpaceLocation(BaseModel):
@@ -56,7 +71,7 @@ class ReconstructionMeta(BaseModel):
     splat_count: int = Field(..., ge=0)
     psnr: float | None = None
     duration_sec: float = Field(..., ge=0.0)
-    created_at: str
+    created_at: IsoTimestamp
 
 
 class CameraPose(BaseModel):
@@ -75,8 +90,8 @@ class MemoryPin(BaseModel):
     position: list[float] = Field(..., min_length=3, max_length=3)
     title: str = Field(..., min_length=1, max_length=100)
     note: str = Field(default="", max_length=2000)
-    photos: list[str] = Field(default_factory=list, max_length=5)
-    created_at: str
+    photos: list[PhotoPath] = Field(default_factory=list, max_length=5)
+    created_at: IsoTimestamp
 
 
 class SpaceManifest(BaseModel):
@@ -85,7 +100,7 @@ class SpaceManifest(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     id: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     title: str = Field(..., min_length=1, max_length=60)
-    captured_at: str
+    captured_at: IsoTimestamp
     location: SpaceLocation | None = None
     assets: SpaceAssets
     reconstruction: ReconstructionMeta
@@ -169,7 +184,7 @@ class UploadInitRequest(BaseModel):
     chunk_size: int = Field(default=DEFAULT_CHUNK_SIZE, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE)
     sha256: str | None = Field(default=None, max_length=128)
     title: SpaceTitle | None = None
-    captured_at: str | None = None
+    captured_at: IsoTimestamp | None = None
     location: SpaceLocation | None = None
     extract_audio: bool = True
     preset: Literal["fast", "balanced", "high", "custom"] = "balanced"

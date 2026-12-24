@@ -73,6 +73,42 @@ function Find-Node20 {
     return $null
 }
 
+# Keep Settings precedence: process environment > worker .env > root .env.
+function Get-KeepSpacePort {
+    $value = "8787"
+    foreach ($file in @($EnvFile, (Join-Path $WorkerDir ".env"))) {
+        if (Test-Path -LiteralPath $file) {
+            foreach ($line in (Get-Content -LiteralPath $file -Encoding UTF8)) {
+                if ($line -match '^\s*(?:export\s+)?PORT\s*=\s*(["'']?)([0-9]{1,5})\1\s*(?:#.*)?$') {
+                    $value = $Matches[2]
+                }
+            }
+        }
+    }
+    if ($env:PORT) { $value = $env:PORT.Trim().Trim('"').Trim("'") }
+    if ($value -notmatch '^[0-9]{1,5}$' -or [int]$value -lt 1 -or [int]$value -gt 65535) {
+        throw "Invalid KeepSpace PORT"
+    }
+    return [int]$value
+}
+
+function Test-KeepSpaceHealth([string]$url) {
+    try {
+        $info = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+        return ($info.status -eq "ok" -and $info.version -is [string] -and
+                $info.engine -in @("mock", "brush", "gsplat") -and $info.mock_mode -is [bool])
+    } catch { return $false }
+}
+
+$port = Get-KeepSpacePort
+$localUrl = "http://127.0.0.1:$port"
+if (Test-KeepSpaceHealth $localUrl) {
+    Write-Host "KeepSpace is already running at $localUrl" -ForegroundColor Green
+    if (-not $NoBrowser) { Start-Process $localUrl }
+    exit 0
+}
+$env:PORT = "$port"
+
 # 1. Check Python 3.11+
 $py = Find-Python311
 if (-not $py) {
@@ -89,13 +125,6 @@ if (-not (Test-Path $EnvFile)) {
     Write-Host "[2/5] Created .env from .env.example (default MockEngine ready)." -ForegroundColor Green
 } else {
     Write-Host "[2/5] Using existing .env" -ForegroundColor Green
-}
-
-# Read configured PORT from .env (default 8787)
-$port = 8787
-Get-Content $EnvFile | ForEach-Object {
-    $line = $_.Trim()
-    if ($line -match '^PORT\s*=\s*(\d+)') { $port = [int]$Matches[1] }
 }
 
 # 3. Ensure Python .venv & dependencies
@@ -163,22 +192,23 @@ try {
     }
 } catch {}
 
-# Auto-open browser once /api/health responds
-$localUrl = "http://127.0.0.1:$port"
+# Recheck after bootstrap in case another launcher finished first.
+if (Test-KeepSpaceHealth $localUrl) {
+    if (-not $NoBrowser) { Start-Process $localUrl }
+    exit 0
+}
 if (-not $NoBrowser) {
     Start-Job -ScriptBlock {
-        param($url)
+        param($url, $probe)
+        $testHealth = [scriptblock]::Create($probe)
         for ($i = 0; $i -lt 40; $i++) {
             Start-Sleep -Milliseconds 500
-            try {
-                $r = Invoke-WebRequest -Uri "$url/api/health" -UseBasicParsing -TimeoutSec 2
-                if ($r.StatusCode -eq 200) {
-                    Start-Process $url
-                    break
-                }
-            } catch {}
+            if (& $testHealth $url) {
+                Start-Process $url
+                break
+            }
         }
-    } -ArgumentList $localUrl | Out-Null
+    } -ArgumentList $localUrl, (Get-Command Test-KeepSpaceHealth).Definition | Out-Null
 }
 
 Write-Host "[5/5] Starting KeepSpace Compute Node at $localUrl ..." -ForegroundColor Green
@@ -188,7 +218,9 @@ Write-Host ""
 Push-Location $WorkerDir
 try {
     & $VenvPython run.py
+    $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
 }
 Write-Host "Tip: Run .\scripts\install_desktop_shortcut.ps1 for a console-free KeepSpace desktop shortcut." -ForegroundColor DarkGray
+exit $exitCode

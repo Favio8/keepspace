@@ -42,6 +42,7 @@ export class AudioController {
   /** Pending "stop the source once the fade-out has finished" timer. */
   private stopTimer = 0;
   private loadToken = 0;
+  private loadAbort: AbortController | null = null;
   private _muted = true;
   private _volume = DEFAULT_VOLUME;
   private _available = false;
@@ -79,16 +80,18 @@ export class AudioController {
     if (!src) return false;
     const Ctor = audioContextCtor();
     if (Ctor) {
+      const abort = new AbortController();
+      this.loadAbort = abort;
       try {
         if (!this.ctx) {
           this.ctx = new Ctor();
           this.ctx.onstatechange = () => this.emitState();
         }
         // fetch() for http(s)/data/blob, XHR for file:// and content:// (Android WebView).
-        const data = await fetchArrayBuffer(src);
-        if (token !== this.loadToken) return false;
+        const data = await fetchArrayBuffer(src, undefined, abort.signal);
+        if (token !== this.loadToken || abort.signal.aborted) return false;
         const decoded = await this.ctx.decodeAudioData(data);
-        if (token !== this.loadToken || !this.ctx) return false;
+        if (token !== this.loadToken || abort.signal.aborted || !this.ctx) return false;
         this.buffer = decoded;
         this.gain = this.ctx.createGain();
         this.gain.gain.value = 0;
@@ -96,8 +99,10 @@ export class AudioController {
         this._available = true;
         return true;
       } catch (err) {
-        if (token !== this.loadToken) return false;
+        if (token !== this.loadToken || abort.signal.aborted) return false;
         console.warn("[audio] Web Audio path failed, falling back to <audio>", err);
+      } finally {
+        if (this.loadAbort === abort) this.loadAbort = null;
       }
     }
     if (token !== this.loadToken) return false;
@@ -220,6 +225,8 @@ export class AudioController {
   }
 
   private unload(): void {
+    this.loadAbort?.abort();
+    this.loadAbort = null;
     cancelAnimationFrame(this.rampRaf);
     window.clearTimeout(this.stopTimer);
     this.stopTimer = 0;

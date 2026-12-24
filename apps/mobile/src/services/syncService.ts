@@ -17,6 +17,7 @@
  * Also polls GET /api/jobs to drive the reconstruction queue cards.
  */
 import * as FileSystem from 'expo-file-system';
+import { AppState, type AppStateStatus } from 'react-native';
 
 import { createStore } from '../state/store';
 import {
@@ -56,9 +57,18 @@ import {
   type SpaceSummary,
 } from '../types/contracts';
 import type { GalleryItem, PendingSyncRow } from '../types/local';
+import { randomId } from '../utils/ids';
+import {
+  clearAttachmentRemaps,
+  recordAttachmentRemap,
+  resolveAttachmentRemap,
+  withSpaceLock,
+} from '../utils/spaceLock';
 import { toApiError, type ApiClient } from './apiClient';
-import { getClient, isCaptureActive, isOnline, onNodeOnline } from './nodeService';
+import { getClient, isCaptureActive, isOnline, onNodeOnline, onNodeUnpair } from './nodeService';
 import { releaseTasksForJob, uploadStore } from './uploadQueue';
+
+export { recordAttachmentRemap, resolveAttachmentRemap, withSpaceLock };
 
 /** Splats up to this size are mirrored automatically during pull (all real `.spz` files are 2–12 MB). */
 export const AUTO_SPLAT_MAX_BYTES = 35 * 1024 * 1024;
@@ -217,8 +227,9 @@ function changeMap(rows: PinChangeRow[]): Map<string, PinChangeOp> {
 // push
 // ---------------------------------------------------------------------------
 
-async function pushAttachments(client: ApiClient, spaceId: string): Promise<void> {
+async function pushAttachments(client: ApiClient, spaceId: string): Promise<number> {
   const rows = await listPendingAttachments(spaceId);
+  let renamedCount = 0;
   for (const row of rows) {
     const manifest = await readManifest(spaceId);
     const referenced = manifest?.pins.some((p) => p.photos.includes(row.localPath)) ?? false;
@@ -236,20 +247,32 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<void
     }
     const filename = row.localPath.split('/').pop() ?? 'photo.jpg';
     const res = await client.uploadAttachment(spaceId, uri, filename, mimeFor(filename));
-    if (res.path !== row.localPath && isSafeRelativePath(res.path)) {
-      // Align the local file name with the Worker's canonical path, then rewrite pin references.
-      await renameAttachment(spaceId, row.localPath, res.path);
-      await updateManifest(spaceId, (m) => ({
-        ...m,
-        pins: m.pins.map((p) => ({ ...p, photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)) })),
-      }));
-    }
-    await removePendingAttachment(spaceId, row.localPath);
+    await withSpaceLock(spaceId, async () => {
+      if (res.path !== row.localPath && isSafeRelativePath(res.path)) {
+        // Align the local file name with the Worker's canonical path, record the remap so any
+        // in-flight pin edit holding the old path does not delete or break it, then rewrite pins.
+        if (await fileExists(uri)) {
+          await renameAttachment(spaceId, row.localPath, res.path);
+        }
+        recordAttachmentRemap(spaceId, row.localPath, res.path);
+        await updateManifest(spaceId, (m) => ({
+          ...m,
+          pins: m.pins.map((p) => ({
+            ...p,
+            photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)),
+          })),
+        }));
+        renamedCount += 1;
+      }
+      await removePendingAttachment(spaceId, row.localPath);
+    });
   }
+  return renamedCount;
 }
 
-async function pushPins(client: ApiClient, manifest: Manifest, row: PendingSyncRow): Promise<void> {
-  const spaceId = manifest.id;
+async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<void> {
+  const manifest = await readManifest(spaceId);
+  if (!manifest) return;
   const logged = await listPinChanges(spaceId);
   // Dirty flags written by an older build have no change log: treat every local pin as edited,
   // which keeps both sides' pins (union) instead of dropping Desktop-added ones.
@@ -262,28 +285,31 @@ async function pushPins(client: ApiClient, manifest: Manifest, row: PendingSyncR
   const res = await client.patchPins(spaceId, { pins: merged });
 
   // Mirror what the node stored, re-applying only edits made while this push was in flight.
-  const later = (await listPinChanges(spaceId)).filter((c) => c.updatedAt > row.updatedAt);
-  await updateManifest(spaceId, (m) => ({ ...m, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
-  await clearPinChanges(spaceId, row.updatedAt);
+  await withSpaceLock(spaceId, async () => {
+    const later = (await listPinChanges(spaceId)).filter((c) => c.updatedAt > row.updatedAt);
+    await updateManifest(spaceId, (m) => ({ ...m, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
+    await clearPinChanges(spaceId, row.updatedAt);
+  });
 }
 
 /** Pushes one space. Throws on failure; the caller decides whether that is fatal. */
 async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRow[]): Promise<number> {
-  await pushAttachments(client, spaceId);
+  let pushed = await pushAttachments(client, spaceId);
   const manifest = await readManifest(spaceId);
   if (!manifest) {
     // The local copy is gone (cache cleared): nothing left to push, don't keep it dirty forever.
     await clearAllForSpace(spaceId);
-    return 0;
+    return pushed;
   }
-  let pushed = 0;
   for (const row of rows) {
     if (row.kind === 'pins') {
-      await pushPins(client, manifest, row);
+      await pushPins(client, spaceId, row);
     } else if (row.kind === 'camera') {
-      await client.patchSpace(spaceId, { initial_camera: manifest.initial_camera });
+      const latest = (await readManifest(spaceId)) ?? manifest;
+      await client.patchSpace(spaceId, { initial_camera: latest.initial_camera });
     } else {
-      await client.patchSpace(spaceId, { title: manifest.title, location: manifest.location });
+      const latest = (await readManifest(spaceId)) ?? manifest;
+      await client.patchSpace(spaceId, { title: latest.title, location: latest.location });
     }
     await clearDirty(spaceId, row.kind, row.updatedAt);
     pushed += 1;
@@ -337,6 +363,17 @@ export interface TransferProgress {
   total: number | null;
 }
 
+function parseContentLength(headers: Record<string, string> | undefined): number | null {
+  if (!headers) return null;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-length') {
+      const n = Number(String(v).trim());
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
 async function download(
   client: ApiClient,
   remotePath: string,
@@ -344,52 +381,67 @@ async function download(
   onProgress?: (p: TransferProgress) => void,
   cancel?: CancelToken,
 ): Promise<void> {
-  const tmp = `${destUri}.part`;
+  const tmp = `${destUri}.${randomId('dl')}.part`;
   const dir = destUri.slice(0, destUri.lastIndexOf('/') + 1);
   await ensureDir(dir);
   if (cancel?.cancelled) throw new DownloadCancelledError();
-  let res: FileSystem.FileSystemDownloadResult | undefined;
-  if (!onProgress && !cancel) {
-    res = await FileSystem.downloadAsync(client.resolve(remotePath), tmp, { headers: client.authHeaders() });
-  } else {
-    const task = FileSystem.createDownloadResumable(
-      client.resolve(remotePath),
-      tmp,
-      { headers: client.authHeaders() },
-      (d) => {
-        const total = d.totalBytesExpectedToWrite > 0 ? d.totalBytesExpectedToWrite : null;
-        onProgress?.({
-          fraction: total ? Math.min(1, d.totalBytesWritten / total) : null,
-          written: d.totalBytesWritten,
-          total,
-        });
-      },
-    );
-    const off = cancel?.onCancel(() => {
-      void task.cancelAsync().catch(() => undefined);
-    });
-    try {
-      res = await task.downloadAsync();
-    } catch (e) {
-      if (cancel?.cancelled) {
-        await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined);
-        throw new DownloadCancelledError();
+  let promoted = false;
+  try {
+    let res: FileSystem.FileSystemDownloadResult | undefined;
+    if (!onProgress && !cancel) {
+      res = await FileSystem.downloadAsync(client.resolve(remotePath), tmp, { headers: client.authHeaders() });
+    } else {
+      const task = FileSystem.createDownloadResumable(
+        client.resolve(remotePath),
+        tmp,
+        { headers: client.authHeaders() },
+        (d) => {
+          const total = d.totalBytesExpectedToWrite > 0 ? d.totalBytesExpectedToWrite : null;
+          onProgress?.({
+            fraction: total ? Math.min(1, d.totalBytesWritten / total) : null,
+            written: d.totalBytesWritten,
+            total,
+          });
+        },
+      );
+      const off = cancel?.onCancel(() => {
+        void task.cancelAsync().catch(() => undefined);
+      });
+      try {
+        res = await task.downloadAsync();
+      } catch (e) {
+        if (cancel?.cancelled) throw new DownloadCancelledError();
+        throw e;
+      } finally {
+        off?.();
       }
-      throw e;
-    } finally {
-      off?.();
+      if (cancel?.cancelled || !res) throw new DownloadCancelledError();
     }
-    if (cancel?.cancelled || !res) {
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`下载失败 HTTP ${res.status}: ${remotePath}`);
+    }
+    const stat = await FileSystem.getInfoAsync(tmp);
+    const actualSize = stat.exists && !stat.isDirectory ? stat.size : 0;
+    if (actualSize <= 0) {
+      throw new Error(`下载文件为空: ${remotePath}`);
+    }
+    const expectedLen = parseContentLength(res.headers);
+    if (expectedLen !== null && actualSize !== expectedLen) {
+      throw new Error(`下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`);
+    }
+    try {
+      // Android rename(2) atomically replaces destUri; fall back to delete+move where refused.
+      await FileSystem.moveAsync({ from: tmp, to: destUri });
+    } catch {
+      await FileSystem.deleteAsync(destUri, { idempotent: true });
+      await FileSystem.moveAsync({ from: tmp, to: destUri });
+    }
+    promoted = true;
+  } finally {
+    if (!promoted) {
       await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined);
-      throw new DownloadCancelledError();
     }
   }
-  if (res.status < 200 || res.status >= 300) {
-    await FileSystem.deleteAsync(tmp, { idempotent: true });
-    throw new Error(`下载失败 HTTP ${res.status}: ${remotePath}`);
-  }
-  await FileSystem.deleteAsync(destUri, { idempotent: true });
-  await FileSystem.moveAsync({ from: tmp, to: destUri });
 }
 
 /**
@@ -458,13 +510,49 @@ export interface DownloadOptions {
   cancel?: CancelToken;
 }
 
+// Per-space download serialization + deduplication for concurrent auto downloads.
+const spaceDownloadLocks = new Map<string, Promise<unknown>>();
+const inflightAutoDownloads = new Map<string, Promise<{ manifest: Manifest; changed: boolean }>>();
+
+function withSpaceDownloadLock<R>(spaceId: string, fn: () => Promise<R>): Promise<R> {
+  const prev = spaceDownloadLocks.get(spaceId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => undefined);
+  spaceDownloadLocks.set(spaceId, tail);
+  void tail.then(() => {
+    if (spaceDownloadLocks.get(spaceId) === tail) spaceDownloadLocks.delete(spaceId);
+  });
+  return run;
+}
+
 /** Downloads a space's metadata (+ splat when allowed) into the phone Vault. */
 export async function downloadSpace(client: ApiClient, spaceId: string, opts: DownloadOptions = {}): Promise<Manifest> {
   return (await downloadSpaceTracked(client, spaceId, opts)).manifest;
 }
 
 /** Same as downloadSpace, also reporting whether anything on disk changed (for a single bumpVault). */
-async function downloadSpaceTracked(
+function downloadSpaceTracked(
+  client: ApiClient,
+  spaceId: string,
+  opts: DownloadOptions = {},
+): Promise<{ manifest: Manifest; changed: boolean }> {
+  const isDedupableAuto = !opts.force && (opts.splat ?? 'auto') === 'auto' && !opts.onProgress && !opts.cancel;
+  if (isDedupableAuto) {
+    const existing = inflightAutoDownloads.get(spaceId);
+    if (existing) return existing;
+    const p = withSpaceDownloadLock(spaceId, () => downloadSpaceTrackedImpl(client, spaceId, opts)).finally(() => {
+      if (inflightAutoDownloads.get(spaceId) === p) inflightAutoDownloads.delete(spaceId);
+    });
+    inflightAutoDownloads.set(spaceId, p);
+    return p;
+  }
+  return withSpaceDownloadLock(spaceId, async () => {
+    if (opts.cancel?.cancelled) throw new DownloadCancelledError();
+    return downloadSpaceTrackedImpl(client, spaceId, opts);
+  });
+}
+
+async function downloadSpaceTrackedImpl(
   client: ApiClient,
   spaceId: string,
   opts: DownloadOptions = {},
@@ -554,15 +642,23 @@ async function downloadSpaceTracked(
       // A missing attachment must not block the whole space from being cached.
     }
   }
-  if (await writeManifestIfChanged(manifest)) changed = true;
-
-  try {
-    const pending = new Set((await listPendingAttachments(spaceId)).map((r) => r.localPath));
-    if ((await pruneAttachments(manifest, pending)) > 0) changed = true;
-  } catch {
-    // Pruning is housekeeping only.
-  }
-  return { manifest, changed };
+  let finalManifest = manifest;
+  await withSpaceLock(spaceId, async () => {
+    // Re-check dirty state under lock right before overwriting manifest.json so edits made
+    // while assets were downloading are never clobbered.
+    if ((await dirtySpaceIds()).has(spaceId)) {
+      finalManifest = (await readManifest(spaceId)) ?? manifest;
+      return;
+    }
+    if (await writeManifestIfChanged(manifest)) changed = true;
+    try {
+      const pending = new Set((await listPendingAttachments(spaceId)).map((r) => r.localPath));
+      if ((await pruneAttachments(manifest, pending)) > 0) changed = true;
+    } catch {
+      // Pruning is housekeeping only.
+    }
+  });
+  return { manifest: finalManifest, changed };
 }
 
 export interface PullResult {
@@ -593,6 +689,12 @@ export async function pullSpaces(client: ApiClient): Promise<PullResult> {
 }
 
 let syncing: Promise<void> | null = null;
+let resyncRequested = false;
+
+/** If a sync run is currently in flight, schedule one follow-up pass as soon as it finishes. */
+export function requestResyncIfBusy(): void {
+  if (syncing !== null) resyncRequested = true;
+}
 
 /** Push local edits first, then pull. Safe to call often; concurrent calls share one run. */
 export function syncAll(): Promise<void> {
@@ -617,7 +719,10 @@ export function syncAll(): Promise<void> {
       syncStore.set({ syncing: false });
       // One gallery reload per sync run (was one per space, an O(N²) disk walk).
       if (changed) bumpVault();
+      const followUp = resyncRequested;
+      resyncRequested = false;
       syncing = null;
+      if (followUp && isOnline()) void syncAll();
     }
   })();
   return syncing;
@@ -641,6 +746,7 @@ export async function deleteSpace(spaceId: string, opts: { remote: boolean }): P
   }
   await deleteSpaceCache(spaceId);
   await clearAllForSpace(spaceId);
+  clearAttachmentRemaps(spaceId);
   setDeferred(spaceId, null);
   bumpVault();
 }
@@ -748,13 +854,21 @@ export async function cancelJob(jobId: string): Promise<void> {
 }
 
 let jobTimer: ReturnType<typeof setTimeout> | null = null;
+let appActive = AppState.currentState === 'active';
+
+function stopJobs(): void {
+  if (jobTimer) clearTimeout(jobTimer);
+  jobTimer = null;
+}
 
 function scheduleJobs(): void {
-  if (jobTimer) clearTimeout(jobTimer);
+  stopJobs();
+  if (!appActive) return;
   const active = syncStore.get().jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status));
   const waiting = uploadStore.get().tasks.some((t) => t.status === 'completed');
   jobTimer = setTimeout(
     () => {
+      if (!appActive) return;
       // Recording: skip this tick (keeps CPU / radio for the camera); polling resumes right after.
       if (isCaptureActive()) {
         scheduleJobs();
@@ -774,6 +888,18 @@ export function initSyncService(): void {
   onNodeOnline(() => {
     void syncAll();
     void pollJobs();
+  });
+  onNodeUnpair(() => {
+    seenActive.clear();
+    syncStore.set({ remote: [], jobs: [], deferredSplatBytes: {}, lastError: null });
+  });
+  AppState.addEventListener('change', (s: AppStateStatus) => {
+    appActive = s === 'active';
+    if (appActive) {
+      void pollJobs().finally(scheduleJobs);
+    } else {
+      stopJobs();
+    }
   });
   scheduleJobs();
 }

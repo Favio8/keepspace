@@ -136,21 +136,30 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   /** Engine the job will actually run on (drives preset hints). */
   const effectiveEngine: EngineName | null = engine ?? defaultEngine;
   const [placeText, setPlaceText] = useState('');
+  const placeTextRef = useRef('');
   const placeTouchedRef = useRef(false);
   const placeInputRef = useRef<TextInput>(null);
   const [sizeBytes, setSizeBytes] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleTouchedRef = useRef(false);
+  /** Incremented per capture instance (and on close) so stale async GPS/stat callbacks are ignored. */
+  const captureTokenRef = useRef(0);
 
   useEffect(() => {
-    if (!capture) return;
+    const token = ++captureTokenRef.current;
+    if (!capture) {
+      setLocating(false);
+      return;
+    }
     setTitle(defaultCaptureTitle(null, capture.startedAt));
     setTitleTouched(false);
     titleTouchedRef.current = false;
     setLocation(null);
+    setLocating(false);
     setLocError(null);
     setPlaceText('');
+    placeTextRef.current = '';
     placeTouchedRef.current = false;
     setExtractAudio(!capture.muted);
     setPreset('balanced');
@@ -158,22 +167,32 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
     setError(null);
     setSaving(false);
     FileSystem.getInfoAsync(capture.uri)
-      .then((info) => setSizeBytes(info.exists && !info.isDirectory ? info.size : 0))
-      .catch(() => setSizeBytes(0));
+      .then((info) => {
+        if (captureTokenRef.current !== token) return;
+        setSizeBytes(info.exists && !info.isDirectory ? info.size : 0);
+      })
+      .catch(() => {
+        if (captureTokenRef.current !== token) return;
+        setSizeBytes(0);
+      });
   }, [capture]);
 
   const fetchLocation = async (): Promise<void> => {
     if (!capture) return;
+    const token = captureTokenRef.current;
+    const startedAt = capture.startedAt;
     setLocating(true);
     setLocError(null);
     try {
       const enabled = await Location.hasServicesEnabledAsync().catch(() => true);
+      if (captureTokenRef.current !== token) return;
       if (!enabled) {
         setLocError('系统定位未开启，请开启「位置信息」或直接在下方输入地点');
         placeInputRef.current?.focus();
         return;
       }
       const perm = await Location.requestForegroundPermissionsAsync();
+      if (captureTokenRef.current !== token) return;
       if (perm.status !== 'granted') {
         setLocError('未授予定位权限，可在下方手动输入地点');
         placeInputRef.current?.focus();
@@ -183,6 +202,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
       // 2) Try Lowest/network accuracy (fast indoors without GPS satellite lock);
       // 3) Fall back to any cached last-known position before failing gracefully.
       let pos = await Location.getLastKnownPositionAsync({ maxAge: 30 * 60 * 1000 }).catch(() => null);
+      if (captureTokenRef.current !== token) return;
       if (!pos) {
         try {
           pos = await withTimeout(
@@ -193,6 +213,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
           pos = await Location.getLastKnownPositionAsync().catch(() => null);
         }
       }
+      if (captureTokenRef.current !== token) return;
       if (!pos) {
         setLocError('当前室内暂无定位信号，可直接在下方手动输入地点');
         placeInputRef.current?.focus();
@@ -207,16 +228,21 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
       } catch {
         name = null;
       }
+      if (captureTokenRef.current !== token) return;
       setLocation({ name, lat, lng });
       // GPS only fills the place name if the user has not typed their own.
-      if (!placeTouchedRef.current && name) setPlaceText(name);
-      const shownName = placeTouchedRef.current ? placeText.trim() || null : name;
-      if (!titleTouchedRef.current) setTitle(defaultCaptureTitle(shownName, capture.startedAt));
+      if (!placeTouchedRef.current && name) {
+        setPlaceText(name);
+        placeTextRef.current = name;
+      }
+      const shownName = placeTouchedRef.current ? placeTextRef.current.trim() || null : name;
+      if (!titleTouchedRef.current) setTitle(defaultCaptureTitle(shownName, startedAt));
     } catch (e) {
+      if (captureTokenRef.current !== token) return;
       setLocError(e instanceof Error ? e.message : '定位失败，可在下方手动输入地点');
       placeInputRef.current?.focus();
     } finally {
-      setLocating(false);
+      if (captureTokenRef.current === token) setLocating(false);
     }
   };
 
@@ -353,6 +379,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               value={placeText}
               onChangeText={(v) => {
                 setPlaceText(v);
+                placeTextRef.current = v;
                 placeTouchedRef.current = true;
                 if (!titleTouchedRef.current && capture) setTitle(defaultCaptureTitle(v.trim() || null, capture.startedAt));
               }}

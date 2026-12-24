@@ -105,6 +105,8 @@ class BrushEngine(BaseReconstructionEngine):
 
         video_meta = probe_video_metadata(ffmpeg_bin, ctx.raw_video_path)
         duration = video_meta.duration or probe_video_duration(ffmpeg_bin, ctx.raw_video_path)
+        if duration is not None and duration > 180.0:
+            raise EngineError("ERR_VIDEO_TOO_LONG", "Video exceeds the 180 second limit")
         if video_meta.location is not None:
             if ctx.location is None:
                 ctx.location = dict(video_meta.location)
@@ -143,7 +145,8 @@ class BrushEngine(BaseReconstructionEngine):
                 "-q:v",
                 "1",
                 str(candidates_dir / "cand_%05d.jpg"),
-            ]
+            ],
+            timeout=ctx.settings.ffmpeg_timeout_sec,
         )
         if rc != 0:
             raise EngineError(
@@ -183,7 +186,8 @@ class BrushEngine(BaseReconstructionEngine):
             audio_cmd = build_ambient_audio_cmd(
                 ffmpeg_bin, ctx.raw_video_path, audio_dest, duration=duration
             )
-            if ctx.run_subprocess(audio_cmd) == 0 and audio_dest.is_file() and audio_dest.stat().st_size > 0:
+            rc = ctx.run_subprocess(audio_cmd, timeout=ctx.settings.ffmpeg_timeout_sec)
+            if rc == 0 and audio_dest.is_file() and audio_dest.stat().st_size > 0:
                 ambient_path = audio_dest
             else:
                 ctx.log("No extractable audio stream detected; proceeding with ambient_audio=null")
@@ -266,7 +270,7 @@ class BrushEngine(BaseReconstructionEngine):
                 "--output_path", str(output),
                 "--output_type", "COLMAP",
                 "--max_image_size", str(max_edge),
-            ])
+            ], timeout=ctx.settings.colmap_timeout_sec)
             if rc:
                 raise OSError(f"exit code {rc}")
             root = output / "sparse"
@@ -348,7 +352,7 @@ class BrushEngine(BaseReconstructionEngine):
         ]
 
         for step_name, stage_pct, cmd in pre_steps:
-            rc = ctx.run_subprocess(cmd)
+            rc = ctx.run_subprocess(cmd, timeout=ctx.settings.colmap_timeout_sec)
             if rc != 0:
                 raise EngineError(
                     code="ERR_RECONSTRUCTION_FAILED",
@@ -376,7 +380,7 @@ class BrushEngine(BaseReconstructionEngine):
             if global_mapper and self._supports_view_graph_calibrator(colmap_bin):
                 rc = ctx.run_subprocess([
                     colmap_bin, "view_graph_calibrator", "--database_path", str(db_path),
-                ])
+                ], timeout=ctx.settings.colmap_timeout_sec)
                 if rc:
                     ctx.log(f"WARNING: view_graph_calibrator exited {rc}, continuing with global_mapper")
 
@@ -391,7 +395,7 @@ class BrushEngine(BaseReconstructionEngine):
                     colmap_bin, mapper, "--database_path", str(db_path),
                     "--image_path", str(frames.frames_dir),
                     "--output_path", str(sparse_root), *options,
-                ])
+                ], timeout=ctx.settings.colmap_timeout_sec)
                 dest = output / mapper
                 if rc:
                     ctx.log(f"WARNING: COLMAP {mapper} exited {rc}")
@@ -418,10 +422,12 @@ class BrushEngine(BaseReconstructionEngine):
                     colmap_bin, "exhaustive_matcher", "--database_path", str(db_path),
                     f"--{match_prefix}.use_gpu", "0", f"--{match_prefix}.num_threads", threads,
                 ]
-                rc = ctx.run_subprocess([*matcher, f"--{match_prefix}.guided_matching", "1"])
+                rc = ctx.run_subprocess(
+                    [*matcher, f"--{match_prefix}.guided_matching", "1"], timeout=ctx.settings.colmap_timeout_sec,
+                )
                 if rc:
                     ctx.log("WARNING: Guided matching failed, retrying standard exhaustive matching")
-                    rc = ctx.run_subprocess(matcher)
+                    rc = ctx.run_subprocess(matcher, timeout=ctx.settings.colmap_timeout_sec)
                 if not rc:
                     rescue = Path(temp) / "exhaustive"
                     rescue.mkdir()
@@ -555,7 +561,7 @@ class BrushEngine(BaseReconstructionEngine):
         refine_every = max(80, min(150, frame_count or 100))
         preview = (
             ctx.settings.progressive_preview and iterations >= 5_000
-            and not ctx.is_reconstruct and frames is not None
+            and not ctx.is_reconstruct and not ctx.preview_published and frames is not None
         )
         # Brush 0.3.0 also writes the last step for non-divisible custom totals.
         export_every = min(2_000, iterations // 4) if preview else iterations
@@ -660,6 +666,7 @@ class BrushEngine(BaseReconstructionEngine):
                     "export_{iter}.ply",
                 ],
                 cwd=brush_cache_dir,
+                timeout=ctx.settings.brush_timeout_sec,
                 on_line=_on_line,
                 env=brush_env,
             )
