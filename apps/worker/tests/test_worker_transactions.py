@@ -15,6 +15,7 @@ from app.engines.base import FrameExtractionResult, PoseEstimationResult, Traini
 from app.errors import KeepSpaceError
 from app.main import create_app
 from app.schemas import UploadCompleteRequest, UploadInitRequest
+from app.services import job_runner, upload_service
 from tests.conftest import auth_headers, make_settings, poll_job, upload_payload, worker_client
 from tests.test_pipeline_resilience import context
 from tests.test_vault_recovery import _seed_space
@@ -59,7 +60,67 @@ def test_concurrent_put_complete_and_durable_replay(tmp_path):
         assert client.post(url + "/complete", json={}).json() == receipt
         assert client.post(url + "/complete", json={"sha256": "bad"}).status_code == 400
     assert not cfg.db_path.with_name("keepspace.db-wal").exists()
+    assert not (cfg.resolved_data_dir / "recordings" / receipt["job_id"]).exists()
+    assert (cfg.resolved_vault_dir / receipt["space_id"] / "raw/capture.mp4").read_bytes() == data
     cfg.db_path.unlink()
+
+
+def test_failed_job_keeps_verified_video_through_restart(tmp_path, monkeypatch):
+    cfg = make_settings(tmp_path)
+    app = create_app(cfg)
+    source = b"original recording"
+    inputs = []
+
+    def fail(ctx):
+        inputs.append(ctx.raw_video_path)
+        (ctx.work_dir / "scratch").write_bytes(b"partial")
+        raise job_runner.EngineError("ERR_RECONSTRUCTION_FAILED", "interrupted")
+
+    monkeypatch.setattr(job_runner, "get_engine", lambda _: Mock(run=fail))
+    with worker_client(app) as client:
+        result = upload_payload(client, auth_headers(), source, filename="clip.MOV")
+        job = result["job_id"]
+        recording = cfg.resolved_data_dir / "recordings" / job / "input.mov"
+        assert recording.read_bytes() == source
+        assert poll_job(client, auth_headers(), job)["status"] == "FAILED"
+        assert inputs == [recording]
+    assert not (cfg.resolved_data_dir / "jobs" / job).exists()
+    with worker_client(create_app(cfg)):
+        assert recording.read_bytes() == source
+
+
+def test_fully_received_sessions_still_reserve_merge_bytes(tmp_path, monkeypatch):
+    service = create_app(make_settings(tmp_path)).state.upload_service
+    req = UploadInitRequest(filename="a.mp4", total_size=100)
+    for _ in range(2):
+        uid = service.init_upload(req).upload_id
+        service.put_chunk(uid, 0, b"x" * 100)
+    monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 499)
+    with pytest.raises(KeepSpaceError) as exc:
+        service.init_upload(req)
+    assert exc.value.status_code == 507 and exc.value.details["free_bytes"] == 299
+    monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 500)
+    assert service.init_upload(req).upload_id
+
+
+def test_recording_survives_same_size_archive_mismatch(tmp_path, monkeypatch):
+    cfg = make_settings(tmp_path)
+    app = create_app(cfg)
+    engine = job_runner.get_engine("mock")
+    run = engine.run
+
+    def replace_archive(ctx):
+        result = run(ctx)
+        (ctx.vault_dir / ctx.space_id / result.manifest.assets.raw_video).write_bytes(b"other")
+        return result
+
+    monkeypatch.setattr(engine, "run", replace_archive)
+    monkeypatch.setattr(job_runner, "get_engine", lambda _: engine)
+    with worker_client(app) as client:
+        result = upload_payload(client, auth_headers(), b"video", extra_init={"extract_audio": False})
+        app.state.job_runner._queue.join()
+        assert (cfg.resolved_vault_dir / result["space_id"] / "raw/capture.mp4").read_bytes() == b"other"
+        assert (cfg.resolved_data_dir / "recordings" / result["job_id"] / "input.mp4").read_bytes() == b"video"
 
 
 def test_failed_submission_preserves_upload_and_init_checksum(tmp_path, monkeypatch):
@@ -182,6 +243,8 @@ def test_cancel_before_new_space_commit_and_late_progress(tmp_path, monkeypatch)
             release.set()
         app.state.job_runner._queue.join()
         assert app.state.db.get_job(job)["status"] == "CANCELLED"
+        assert (cfg.resolved_data_dir / "recordings" / job / "input.mp4").read_bytes() == b"video"
+        assert not (cfg.resolved_data_dir / "jobs" / job).exists()
         assert not (cfg.resolved_vault_dir / result["space_id"]).exists()
         assert not list(cfg.resolved_vault_dir.glob(".export-*"))
 

@@ -5,6 +5,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -161,7 +162,49 @@ def test_batch_cancel_kills_live_child(tmp_path):
             ctx.cancel()
         with pytest.raises(JobCancelledError):
             task.result(5)
+    # A terminated process can remain visible until Windows releases its handles.
+    deadline = time.monotonic() + 2
+    while psutil.pid_exists(pids[0]) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert not psutil.pid_exists(pids[0])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object")
+@pytest.mark.parametrize("cancel", [False, True])
+def test_exited_wrapper_leaves_inherited_stdout(tmp_path, cancel):
+    ctx = context(tmp_path)
+    # Use the base executable so the venv launcher cannot keep the wrapper alive.
+    wrapper = (
+        "import subprocess,sys,os; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)']); "
+        "print(p.pid, flush=True); os._exit(0)"
+    )
+    ready = threading.Event()
+    children = []
+
+    def observe(line):
+        children.append(psutil.Process(int(line)))
+        proc = next(iter(ctx._active_procs))
+        assert proc.wait(timeout=2) == 0 and proc.poll() == 0
+        assert children[0].is_running()
+        ready.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(ctx.run_subprocess, [sys._base_executable, "-c", wrapper],
+                           timeout=8 if cancel else 1.5, on_line=observe)
+        try:
+            assert ready.wait(3)
+            if cancel:
+                ctx.cancel()
+            with pytest.raises(JobCancelledError if cancel else EngineError,
+                               match="cancelled" if cancel else "time budget"):
+                task.result(timeout=4)
+            children[0].wait(timeout=2)
+            assert not children[0].is_running() and not ctx._active_procs
+        finally:
+            for child in children:
+                if child.is_running():
+                    child.kill()
 
 
 def test_brush_prefers_transformable_ply_and_reads_native_count(tmp_path, monkeypatch):

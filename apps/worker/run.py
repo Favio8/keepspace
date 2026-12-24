@@ -16,6 +16,7 @@ def main() -> None:
     config = uvicorn.Config(
         app,
         proxy_headers=False,  # Pairing and shutdown must see the actual TCP peer.
+        timeout_graceful_shutdown=5,
         host=settings.host,
         port=settings.port,
         log_level="info",

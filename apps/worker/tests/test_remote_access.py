@@ -328,6 +328,29 @@ def test_missing_and_serialized_atomic_install(tunnel, monkeypatch, system, head
     )
 
 
+@pytest.mark.parametrize("standalone", [True, False])
+def test_cloudflared_install_and_rediscovery(tmp_path, monkeypatch, standalone):
+    repo = tmp_path / "bundle"
+    monkeypatch.setattr(remote, "REPO_ROOT", repo)
+    monkeypatch.setattr(remote.shutil, "which", lambda _: None)
+    monkeypatch.setattr(remote.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("KEEPSPACE_STANDALONE", "1" if standalone else "0")
+    monkeypatch.setenv("KEEPSPACE_USER_DATA_DIR", str(tmp_path / "user"))
+    settings = make_settings(tmp_path, data_dir=tmp_path / "store", cloudflared_path="cloudflared")
+    expected = (settings.resolved_data_dir if standalone else repo) / "tools/cloudflared/cloudflared.exe"
+
+    def install(target):
+        assert target == expected
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"MZ")
+        target.chmod(0o755)
+
+    monkeypatch.setattr(remote, "_download_cloudflared", install)
+    assert remote.CloudflareTunnelManager(settings).install_cloudflared()["cloudflared_available"]
+    assert remote.CloudflareTunnelManager(settings).resolve_binary() == str(expected)
+    assert repo.exists() != standalone
+
+
 @pytest.mark.parametrize("payload,length", [(b"", "0"), (b"<html>" * 20, "120"), (b"MZ" + bytes(98), "200")])
 def test_bad_download_never_published(tunnel, monkeypatch, payload, length):
     monkeypatch.setattr(remote.platform, "system", lambda: "Windows")

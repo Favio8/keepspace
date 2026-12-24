@@ -237,7 +237,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     result
                 }
                 "restart" => desktop.worker.restart(),
-                "vault" => desktop.open_vault(),
+                "vault" => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let desktop = app.state::<Desktop>();
+                        if let Err(err) = desktop.open_vault() {
+                            desktop.worker.report(err);
+                        }
+                    });
+                    Ok(())
+                }
                 "logs" => desktop.open_logs(),
                 "quit" => {
                     desktop.worker.quit();

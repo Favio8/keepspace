@@ -30,6 +30,8 @@ def _standalone_root() -> Path | None:
 class Settings(BaseSettings):
     """Runtime settings read from repo-root .env, apps/worker/.env, and env vars."""
 
+    _standalone: bool = False
+
     model_config = SettingsConfigDict(
         env_file=(str(REPO_ROOT / ".env"), str(WORKER_ROOT / ".env")),
         env_file_encoding="utf-8-sig",
@@ -43,6 +45,7 @@ class Settings(BaseSettings):
             root.mkdir(parents=True, exist_ok=True)
             values.setdefault("_env_file", root / ".env")
         super().__init__(**values)
+        self._standalone = root is not None
         if os.getenv("KEEPSPACE_STANDALONE") != "1":
             self.keepspace_demo_dir = None
         if root is not None:
@@ -124,6 +127,10 @@ class Settings(BaseSettings):
     @property
     def resolved_vault_dir(self) -> Path:
         return _resolve_worker_path(self.vault_dir)
+
+    @property
+    def standalone(self) -> bool:
+        return self._standalone
 
     @property
     def resolved_data_dir(self) -> Path:

@@ -97,15 +97,19 @@ class UploadService:
         vault, data = self.settings.resolved_vault_dir, self.settings.resolved_data_dir
         vault.mkdir(parents=True, exist_ok=True)
         data.mkdir(parents=True, exist_ok=True)
-        multiplier = 3 if _same_filesystem(vault, data) else 2
+        shared = _same_filesystem(vault, data)
+        multiplier = 3 if shared else 2
         required_bytes = multiplier * req.total_size
         remaining = 0
         for active in self.db.list_uploads(status="uploading"):
             if not self._expired(active):
                 size, chunk = active["total_size"], active["chunk_size"]
                 received = sum(min(chunk, size - i * chunk) for i in active["received_chunks"])
-                remaining += max(0, size - received)
-        free_bytes = max(0, min(get_free_disk_bytes(vault), get_free_disk_bytes(data)) - remaining)
+                # Chunks stay on disk until the verified merge has been published.
+                remaining += max(0, size - received) + size
+        data_free = get_free_disk_bytes(data) - remaining
+        vault_free = get_free_disk_bytes(vault) - (remaining if shared else 0)
+        free_bytes = max(0, min(vault_free, data_free))
         if free_bytes < required_bytes:
             raise KeepSpaceError(
                 code="ERR_INSUFFICIENT_DISK",
@@ -320,18 +324,14 @@ class UploadService:
         raw_ext = Path(rec["filename"]).suffix.lower() or ".mp4"
         if not re.fullmatch(r"\.[a-z0-9]{1,9}", raw_ext):
             raw_ext = ".mp4"
-        # Lazy startup must sweep old jobs before creating this job's input.
-        self.job_runner.start()
-        staged_dir = (self.settings.resolved_data_dir / "jobs" / job_id / "input").resolve()
-        staged_dir.mkdir(parents=True, exist_ok=True)
-        merged_tmp = staged_dir / f"capture{raw_ext}.merging"
-        merged_final = staged_dir / f"capture{raw_ext}"
-
+        # Unverified bytes share the session's lifetime. Once published, only
+        # a successful vault export can retire the recording.
+        merged_tmp = self._upload_dir(upload_id) / f"{job_id}.merging{raw_ext}"
+        merged_final = self.settings.resolved_data_dir / "recordings" / job_id / f"input{raw_ext}"
         try:
             return self._merge_and_submit(rec, req, job_id, merged_tmp, merged_final)
-        except Exception:
-            shutil.rmtree(staged_dir, ignore_errors=True)
-            raise
+        finally:
+            merged_tmp.unlink(missing_ok=True)
 
     def _merge_and_submit(
         self, rec: dict[str, Any], req: UploadCompleteRequest, job_id: str,
@@ -340,28 +340,20 @@ class UploadService:
         upload_id = rec["upload_id"]
         hasher = hashlib.sha256()
         merged_size = 0
-        try:
-            with open(merged_tmp, "wb") as out:
-                for idx in range(rec["total_chunks"]):
-                    part_path = self._chunk_path(upload_id, idx)
-                    with open(part_path, "rb") as src:
-                        while True:
-                            buf = src.read(1024 * 1024)
-                            if not buf:
-                                break
-                            hasher.update(buf)
-                            out.write(buf)
-                            merged_size += len(buf)
-                out.flush()
-                os.fsync(out.fileno())
-        except Exception:
-            merged_tmp.unlink(missing_ok=True)
-            raise
+        with open(merged_tmp, "xb") as out:
+            for idx in range(rec["total_chunks"]):
+                part_path = self._chunk_path(upload_id, idx)
+                with open(part_path, "rb") as src:
+                    while buf := src.read(1024 * 1024):
+                        hasher.update(buf)
+                        out.write(buf)
+                        merged_size += len(buf)
+            out.flush()
+            os.fsync(out.fileno())
 
         actual_sha256 = hasher.hexdigest()
 
         if merged_size != rec["total_size"]:
-            merged_tmp.unlink(missing_ok=True)
             raise KeepSpaceError(
                 code="ERR_CHECKSUM_MISMATCH",
                 message=(
@@ -382,13 +374,11 @@ class UploadService:
                     details={"expected": expected, "actual": actual_sha256},
                 )
 
-        replace_file(merged_tmp, merged_final)
-
         location: dict[str, Any] | None = rec["location"]
         needs_gps = location is None or (
             location.get("lat") is None and location.get("lng") is None
         )
-        meta = probe_video_metadata(self.settings.ffmpeg_path, merged_final)
+        meta = probe_video_metadata(self.settings.ffmpeg_path, merged_tmp)
         if meta.duration is not None and meta.duration > MAX_VIDEO_DURATION_SEC:
             raise KeepSpaceError(
                 "ERR_VIDEO_TOO_LONG", "Video exceeds the 180 second limit", 400,
@@ -399,6 +389,8 @@ class UploadService:
 
         space_id = generate_space_id(rec["title"], rec["captured_at"])
         upload_dir = self._upload_dir(upload_id)
+        merged_final.parent.mkdir(parents=True, exist_ok=False)
+        replace_file(merged_tmp, merged_final)
         self.job_runner.submit_upload_job(
             job_id=job_id,
             space_id=space_id,

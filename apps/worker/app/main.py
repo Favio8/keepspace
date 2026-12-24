@@ -216,6 +216,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         ):
             raise KeepSpaceError("ERR_FORBIDDEN", "Shutdown denied", 403)
+        application.state.job_runner.cancel_active_for_shutdown()
         server = getattr(application.state, "uvicorn_server", None)
         if server is not None:
             server.should_exit = True

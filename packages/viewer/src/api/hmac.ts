@@ -85,3 +85,26 @@ export function signVaultRelativePath(path: string, token: string | null, exp?: 
   params.set("sig", signed.sig);
   return `${pathname}?${params.toString()}${hash}`;
 }
+
+/**
+ * Strips ONLY the volatile HMAC `exp` and `sig` query parameters from a URL (relative or
+ * absolute), preserving paths, hash fragments, and cache-busting parameters like `v=`.
+ * Used for asset identity comparisons so 15-minute signature rotations never trigger reloads.
+ */
+export function stripVaultSig(url: string | null | undefined): string {
+  if (!url) return "";
+  const hashIdx = url.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const queryIdx = withoutHash.indexOf("?");
+  if (queryIdx < 0) return url;
+  const base = withoutHash.slice(0, queryIdx);
+  const query = withoutHash.slice(queryIdx + 1);
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
+  const kept = query.split("&").filter((part) => {
+    if (!part) return false;
+    const eqIdx = part.indexOf("=");
+    const key = safeDecode(eqIdx >= 0 ? part.slice(0, eqIdx) : part);
+    return key !== "exp" && key !== "sig";
+  });
+  return kept.length > 0 ? `${base}?${kept.join("&")}${hash}` : `${base}${hash}`;
+}

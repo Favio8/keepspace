@@ -370,7 +370,11 @@ class VaultService:
         sample_manifest = sample_dir / "manifest.json"
         sample_ply = sample_dir / "scene.ply"
         target_dir = self.resolve_space_dir("demo_scene", must_exist=False)
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            # A missing or unreadable manifest does not make user files disposable.
+            return False
         if sample_manifest.is_file():
             manifest = SpaceManifest.model_validate_json(sample_manifest.read_bytes())
         else:

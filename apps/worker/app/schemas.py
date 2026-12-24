@@ -39,10 +39,20 @@ def _iso_timestamp(value: str) -> str:
     return value
 
 
+def _photo_path(value: str) -> str:
+    folder, _, name = value.partition("/")
+    stem, _, extension = name.rpartition(".")
+    if (
+        folder != "attachments" or not stem.strip() or name.startswith(".") or ".." in name
+        or any(char in '/\\:*?"<>|' for char in name)
+        or extension.lower() not in {"jpg", "jpeg", "png", "webp"}
+    ):
+        raise ValueError("Expected a single image filename under attachments/")
+    return value
+
+
 IsoTimestamp = Annotated[str, AfterValidator(_iso_timestamp)]
-PhotoPath = Annotated[str, StringConstraints(
-    max_length=255, pattern=r"^attachments/[\w-][\w .-]*\.(?i:jpg|jpeg|png|webp)$",
-)]
+PhotoPath = Annotated[str, StringConstraints(max_length=255, pattern=r"^[^\p{Cc}]+$"), AfterValidator(_photo_path)]
 
 
 class SpaceLocation(BaseModel):

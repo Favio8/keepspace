@@ -22,6 +22,9 @@ import psutil
 from app.config import Settings
 from app.schemas import CameraPose, SpaceManifest
 
+if os.name == "nt":
+    from app.engines.windows_job import CREATE_SUSPENDED, WindowsJob
+
 STAGE_WEIGHTS: dict[str, tuple[float, float]] = {
     "QUEUED": (0.0, 0.0),
     "EXTRACTING": (0.0, 10.0),
@@ -202,7 +205,7 @@ class JobContext:
         self._cancel_event = threading.Event()
         self._publish_lock = threading.Lock()
         self._published = False
-        self._active_procs: set[subprocess.Popen[Any]] = set()
+        self._active_procs: dict[subprocess.Popen[Any], Callable[[], None]] = {}
         self._current_stage = "QUEUED"
         self._current_progress = 0.0
         self._current_stage_progress = 0.0
@@ -211,6 +214,10 @@ class JobContext:
     @property
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
+
+    @property
+    def final_published(self) -> bool:
+        return self._published
 
     def check_cancelled(self) -> None:
         if self._cancel_event.is_set():
@@ -234,9 +241,9 @@ class JobContext:
                 return False
             self._cancel_event.set()
         with self._lock:
-            procs = list(self._active_procs)
-        for proc in procs:
-            kill_process_tree(proc)
+            terminators = list(self._active_procs.values())
+        for terminate in terminators:
+            terminate()
         return True
 
     def log(self, message: str, *, stream: TextIO | None = None) -> None:
@@ -322,6 +329,7 @@ class JobContext:
             env=env,
             stdin=subprocess.DEVNULL,
             start_new_session=os.name != "nt",
+            creationflags=CREATE_SUSPENDED if os.name == "nt" else 0,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -329,19 +337,28 @@ class JobContext:
             errors="replace",
             bufsize=1,
         )
+        job = None
         expired = threading.Event()
 
-        def expire() -> None:
-            # A POSIX wrapper may have exited while its child still owns stdout.
-            if os.name != "nt" or proc.poll() is None:
-                expired.set()
+        def terminate() -> None:
+            if job is not None:
+                job.terminate()
+            else:
                 kill_process_tree(proc)
 
-        timer = threading.Timer(timeout, expire) if timeout is not None else None
-        with self._lock:
-            self._active_procs.add(proc)
+        def expire() -> None:
+            # A wrapper may have exited while a descendant still owns stdout.
+            expired.set()
+            terminate()
+
+        timer = None
         try:
-            if timer is not None:
+            if os.name == "nt":
+                job = WindowsJob(proc)
+            with self._lock:
+                self._active_procs[proc] = terminate
+            if timeout is not None:
+                timer = threading.Timer(timeout, expire)
                 timer.start()
             self.check_cancelled()  # cancellation during Popen/registration
             assert proc.stdout is not None
@@ -364,8 +381,13 @@ class JobContext:
                 timer.cancel()
                 timer.join()
             with self._lock:
-                self._active_procs.discard(proc)
-            if proc.poll() is None:
+                self._active_procs.pop(proc, None)
+            if job is not None:
+                job.close(terminate=self.is_cancelled or proc.poll() is None)
+            elif os.name == "nt":
+                # Assignment failed. The suspended process cannot have children.
+                proc.kill()
+            elif proc.poll() is None:
                 kill_process_tree(proc)
             if proc.stdout is not None:
                 proc.stdout.close()

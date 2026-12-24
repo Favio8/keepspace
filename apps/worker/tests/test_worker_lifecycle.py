@@ -109,6 +109,9 @@ def test_startup_recovers_all_stages_and_sweeps_orphans(tmp_path):
     active = ("QUEUED", "EXTRACTING", "SFM", "TRAINING", "EXPORTING")
     terminal = ("COMPLETED", "FAILED", "CANCELLED")
     jobs = cfg.resolved_data_dir / "jobs"
+    recording = cfg.resolved_data_dir / "recordings/QUEUED/input.mov"
+    recording.parent.mkdir(parents=True)
+    recording.write_bytes(b"interrupted recording")
     for status in active + terminal:
         db.create_job(dict(job_id=status, space_id="room", title="room", engine="mock",
                            preset="fast", status=status, eta_sec=123, log_tail=["last line"]))
@@ -117,6 +120,7 @@ def test_startup_recovers_all_stages_and_sweeps_orphans(tmp_path):
         (jobs / job_id / "input").write_bytes(b"orphan")
     with worker_client(app):
         assert list(jobs.iterdir()) == [] and folder.exists()
+        assert recording.read_bytes() == b"interrupted recording"
         for status in active:
             row = db.get_job(status)
             assert row["status"] == "FAILED" and row["eta_sec"] is None
@@ -129,6 +133,20 @@ def test_startup_recovers_all_stages_and_sweeps_orphans(tmp_path):
         db.create_job(dict(job_id="new", space_id="room", title="room", engine="mock", preset="fast"))
         app.state.job_runner.start()
         assert db.get_job("new")["status"] == "QUEUED"
+
+
+def test_upgrade_rescues_previous_worker_input_before_sweep(tmp_path):
+    cfg = make_settings(tmp_path)
+    scratch = cfg.resolved_data_dir / "jobs/job_123456789abc"
+    inputs = scratch / "input"
+    inputs.mkdir(parents=True)
+    (inputs / "capture.mov").write_bytes(b"only copy")
+    (inputs / "capture.mp4.merging").write_bytes(b"incomplete")
+    (scratch / "log").write_bytes(b"scratch")
+    with worker_client(create_app(cfg)):
+        saved = cfg.resolved_data_dir / "recordings" / scratch.name
+        assert {p.name: p.read_bytes() for p in saved.iterdir()} == {"input.mov": b"only copy"}
+        assert not scratch.exists()
 
 
 def test_subprocess_log_throttle_and_immediate_progress(tmp_path, monkeypatch):
@@ -240,15 +258,28 @@ def test_periodic_upload_cleanup_and_data_disk_guard(tmp_path, monkeypatch):
         res = client.post("/api/uploads/init", json=request)
         assert cleanup.call_count == 2 and res.status_code == 507
         assert res.json()["error"]["details"]["required_bytes"] == 300
-        assert res.json()["error"]["details"]["free_bytes"] == 199
+        assert res.json()["error"]["details"]["free_bytes"] == 99
         monkeypatch.setattr(upload_service, "_same_filesystem", lambda *_: False)
         assert client.post("/api/uploads/init", json=request).status_code == 507
-        monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 300)
+        monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 400)
         assert client.post("/api/uploads/init", json=request).status_code == 201
         monkeypatch.setattr(upload_service, "get_free_disk_bytes",
                             lambda path: 199 if path == cfg.resolved_vault_dir else 10000)
         res = client.post("/api/uploads/init", json=request)
         assert res.status_code == 507 and res.json()["error"]["details"]["required_bytes"] == 200
+
+
+@pytest.mark.parametrize("with_manifest", [True, False])
+def test_existing_demo_is_never_seeded(tmp_path, with_manifest):
+    cfg = make_settings(tmp_path)
+    folder = cfg.resolved_vault_dir / "demo_scene"
+    folder.mkdir(parents=True)
+    (folder / "scene.ply").write_bytes(b"original")
+    if with_manifest:
+        (folder / "manifest.json").write_bytes(b"{broken")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    assert not create_app(cfg).state.vault.seed_demo_if_empty()
+    assert before == {p.name: p.read_bytes() for p in folder.iterdir()}
 
 
 @pytest.mark.parametrize("with_manifest", [True, False])

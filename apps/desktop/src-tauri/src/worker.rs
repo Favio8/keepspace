@@ -122,8 +122,15 @@ impl Runtime {
     }
 
     fn vault(&self, os: Option<&str>) -> PathBuf {
-        self.setting("VAULT_DIR", os, |value| Some(self.worker.join(value)))
-            .unwrap_or_else(|| self.user_data.as_ref().unwrap_or(&self.root).join("vault"))
+        self.setting("VAULT_DIR", os, |value| {
+            let vars = regex::Regex::new(r"\$\{([^{}]+)\}|%([^%]+)%").unwrap();
+            let expanded = vars.replace_all(value, |caps: &regex::Captures<'_>| {
+                let key = caps.get(1).or_else(|| caps.get(2)).unwrap().as_str();
+                env::var(key).unwrap_or_else(|_| caps[0].to_owned())
+            });
+            Some(self.worker.join(expanded.as_ref()))
+        })
+        .unwrap_or_else(|| self.user_data.as_ref().unwrap_or(&self.root).join("vault"))
     }
 
     fn spawn(&self, port: u16, log: File) -> io::Result<Child> {
@@ -159,36 +166,41 @@ fn unquote(value: &str) -> Option<&str> {
     let inner = match value.chars().next()? {
         quote @ ('\'' | '"') => {
             let (inner, tail) = value[1..].split_once(quote)?;
-            if !tail.trim().is_empty() && !tail.trim().starts_with('#') {
+            if !tail.trim().is_empty()
+                && !(tail.starts_with(char::is_whitespace) && tail.trim_start().starts_with('#'))
+            {
                 return None;
             }
             inner
         }
-        _ => value.split('#').next()?.trim(),
+        _ => value
+            .match_indices('#')
+            .find(|(i, _)| value[..*i].ends_with(char::is_whitespace))
+            .map_or(value, |(i, _)| value[..i].trim_end()),
     };
     (!inner.is_empty()).then_some(inner)
 }
 
-fn parse_health_response(response: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(response) else {
-        return false;
-    };
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return false;
-    };
+fn response_json(response: &[u8]) -> Option<serde_json::Value> {
+    let (head, body) = std::str::from_utf8(response).ok()?.split_once("\r\n\r\n")?;
     let mut status = head
         .lines()
         .next()
         .unwrap_or_default()
         .split_ascii_whitespace();
-    matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-        && status.next() == Some("200")
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|data| {
-            data["status"] == "ok"
-                && data["version"].is_string()
-                && data["engine"].is_string()
-                && data["mock_mode"].is_boolean()
-        })
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+fn parse_health_response(response: &[u8]) -> bool {
+    response_json(response).is_some_and(|data| {
+        data["status"] == "ok"
+            && data["version"].is_string()
+            && data["engine"].is_string()
+            && data["mock_mode"].is_boolean()
+    })
 }
 
 fn connect(port: u16, timeout: Duration) -> io::Result<TcpStream> {
@@ -339,6 +351,22 @@ impl WorkerSupervisor {
     }
 
     pub fn vault(&self) -> io::Result<PathBuf> {
+        if healthy(self.port, PROBE_TIMEOUT) {
+            // Pairing may run cold hardware probes. Never log its token or cookie.
+            let response = request(
+                self.port,
+                "GET /api/pairing/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                Duration::from_secs(15),
+            );
+            if let Some(path) = response
+                .ok()
+                .and_then(|bytes| response_json(&bytes))
+                .and_then(|data| data["vault_path"].as_str().map(PathBuf::from))
+                .filter(|path| path.is_absolute())
+            {
+                return Ok(path);
+            }
+        }
         Ok(self.runtime()?.vault(env::var("VAULT_DIR").ok().as_deref()))
     }
 
@@ -614,6 +642,53 @@ mod tests {
         assert_eq!(standalone.vault(None), Path::new("D:/空间"));
         let (supervisor, _) = WorkerSupervisor::from_runtime(Some(standalone), f.0.clone());
         assert_eq!(supervisor.log_path, data.join("launcher.log"));
+    }
+
+    #[test]
+    fn offline_vault_keeps_hashes_and_expands_environment() {
+        let f = Fixture::new();
+        let r = Runtime::repo(&f.repo("repo")).unwrap();
+        let settings = r.worker.join(".env");
+        fs::write(&settings, "VAULT_DIR=C:/Photos#2026 # comment").unwrap();
+        assert_eq!(r.vault(None), Path::new("C:/Photos#2026"));
+        fs::write(
+            &settings,
+            "VAULT_DIR=${TEMP}/相册/%USERNAME%#2026\t# comment",
+        )
+        .unwrap();
+        assert_eq!(
+            r.vault(None),
+            PathBuf::from(env::var("TEMP").unwrap())
+                .join("相册")
+                .join(format!("{}#2026", env::var("USERNAME").unwrap()))
+        );
+    }
+
+    #[test]
+    fn live_vault_uses_pairing_path_before_local_settings() {
+        let f = Fixture::new();
+        let (mut s, _) = WorkerSupervisor::from_runtime(Some(f.standalone()), f.0.clone());
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        s.port = server.local_addr().unwrap().port();
+        let responder = thread::spawn(move || {
+            for (path, response) in [
+                ("/api/health", HEALTH),
+                (
+                    "/api/pairing/info",
+                    "HTTP/1.1 200 OK\r\n\r\n{\"vault_path\":\"D:/实际目录 #1\"}",
+                ),
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                let expected =
+                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                let mut request = vec![0; expected.len()];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(request, expected.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(s.vault().unwrap(), Path::new("D:/实际目录 #1"));
+        responder.join().unwrap();
     }
 
     #[test]

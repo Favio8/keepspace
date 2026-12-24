@@ -88,7 +88,12 @@ def finalize_space_export(
             if ctx.raw_video_path.is_file():
                 assets.raw_video = "raw/capture" + (ctx.raw_video_path.suffix.lower() or ".mp4")
                 (stage / "raw").mkdir()
-                shutil.copy2(ctx.raw_video_path, stage / assets.raw_video)
+                # Flush the archive before publishing the manifest. After a
+                # successful final export this may be the only remaining copy.
+                with ctx.raw_video_path.open("rb") as source, (stage / assets.raw_video).open("xb") as raw:
+                    shutil.copyfileobj(source, raw, length=1024 * 1024)
+                    raw.flush()
+                    os.fsync(raw.fileno())
             manifest = SpaceManifest(
                 id=ctx.space_id, title=ctx.title, captured_at=ctx.captured_at,
                 location=SpaceLocation.model_validate(ctx.location) if ctx.location else None,

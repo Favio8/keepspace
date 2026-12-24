@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import queue
+import re
 import secrets
 import shutil
 import threading
@@ -48,6 +50,44 @@ class _QueuedTask:
     raw_video_path: Path
     work_dir: Path
     params: dict[str, int]
+    sha256: str | None = None
+
+
+def _recover_legacy_input(work_dir: Path) -> None:
+    """Rescue completed merges left in the pre-upgrade scratch layout."""
+    inputs = work_dir / "input"
+    if not inputs.is_dir() or inputs.resolve() != inputs:
+        return
+    for source in inputs.iterdir():
+        if not re.fullmatch(r"capture\.[a-z0-9]{1,9}", source.name):
+            continue
+        if not source.is_file() or source.resolve() != source:
+            continue
+        recording = work_dir.parent.parent / "recordings" / work_dir.name
+        # Fail closed on a conflicting destination. The caller skips the sweep
+        # for this job on any error, keeping both originals for manual recovery.
+        recording.mkdir(parents=True, exist_ok=False)
+        source.rename(recording / f"input{source.suffix}")
+
+
+def _retire_recording(task: _QueuedTask, ctx: JobContext, raw: str | None) -> None:
+    """Retire only this upload, after confirming its archived bytes."""
+    recording = ctx.settings.resolved_data_dir / "recordings" / task.job_id
+    if (ctx.is_cancelled or task.raw_video_path.parent != recording
+            or not task.sha256 or not raw or Path(raw).parent != Path("raw")):
+        return
+    archive = ctx.vault_dir / task.space_id / raw
+    try:
+        if recording.resolve() != recording or archive.resolve() != archive or not archive.is_file():
+            return
+        with archive.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != task.sha256:
+                logger.warning("Archived video mismatch. Keeping %s", recording)
+                return
+        task.raw_video_path.unlink()
+        recording.rmdir()
+    except OSError as exc:
+        logger.warning("Unable to retire recording %s: %s", recording, exc)
 
 
 class JobRunner:
@@ -85,8 +125,10 @@ class JobRunner:
                 )
         ctx.check_cancelled()
 
-    def start(self) -> None:
+    def start(self, *, lazy: bool = False) -> None:
         with self._lock:
+            if lazy and self._stop_event.is_set():
+                raise KeepSpaceError("ERR_SPACE_BUSY", "Worker is shutting down", 503)
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 return
             if self._recovery_thread is None or not self._recovery_thread.is_alive():
@@ -106,6 +148,7 @@ class JobRunner:
                 for child in jobs_dir.iterdir():
                     try:
                         if child.is_dir() and child.resolve() == child:
+                            _recover_legacy_input(child)
                             shutil.rmtree(child)
                     except (OSError, RuntimeError) as exc:
                         logger.warning("Unable to clean orphaned job %s: %s", child, exc)
@@ -117,15 +160,23 @@ class JobRunner:
             )
             self._worker_thread.start()
 
+    def cancel_active_for_shutdown(self) -> None:
+        """Start cancellation before Uvicorn drains HTTP, without joining the worker."""
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._stop_event.set()
+            self._queue.put(None)
+            # cancel() may wait for an atomic publish or a process group to exit.
+            for ctx in self._active_contexts.values():
+                threading.Thread(target=ctx.cancel, name="keepspace-cancel", daemon=True).start()
+
     def shutdown(self, timeout: float | None = None) -> None:
-        self._stop_event.set()
         with self._lock:
             contexts = list(self._active_contexts.values())
         if timeout is None:
             timeout = 30.0 if any(ctx.engine_name == "gsplat" for ctx in contexts) else 5.0
-        for ctx in contexts:
-            ctx.cancel()
-        self._queue.put(None)
+        self.cancel_active_for_shutdown()
         thread = self._worker_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
@@ -150,7 +201,7 @@ class JobRunner:
     ) -> dict[str, Any]:
         params = self.settings.resolve_preset_params(preset, engine=engine_name)
         work_dir = self._job_work_dir(job_id)
-        self.start()
+        self.start(lazy=True)
         job = self.db.create_job(
             {
                 "job_id": job_id,
@@ -182,6 +233,7 @@ class JobRunner:
             raw_video_path=raw_video_path,
             work_dir=work_dir,
             params=params,
+            sha256=sha256,
         )
         self._queue.put(task)
         return job
@@ -202,7 +254,7 @@ class JobRunner:
     def submit_reconstruct_job(
         self, space_id: str, req: ReconstructRequest
     ) -> ReconstructResponse:
-        self.start()
+        self.start(lazy=True)
         with self.idle_space(space_id) as space_dir:
             return self._enqueue_reconstruction(space_dir, req)
 
@@ -383,6 +435,7 @@ class JobRunner:
                 shutil.rmtree(task.work_dir, ignore_errors=True)
                 return
             if self._stop_event.is_set():
+                shutil.rmtree(task.work_dir, ignore_errors=True)
                 return
             self._active_contexts[task.job_id] = ctx
 
@@ -390,7 +443,7 @@ class JobRunner:
             if task.engine_name == "gsplat":
                 self._wait_for_colab(ctx)
             engine = get_engine(task.engine_name)
-            engine.run(ctx)
+            result = engine.run(ctx)
         except JobCancelledError:
             ctx.log("Job cancelled by user")
             self.db.update_job(
@@ -423,6 +476,9 @@ class JobRunner:
                 error_message=str(exc),
                 log_tail=ctx.log_tail(),
             )
+        else:
+            if ctx.final_published and not task.is_reconstruct:
+                _retire_recording(task, ctx, result.manifest.assets.raw_video)
         finally:
             with self._lock:
                 self._active_contexts.pop(task.job_id, None)

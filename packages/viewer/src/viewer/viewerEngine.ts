@@ -14,6 +14,7 @@
  * 查看器内核：桌面控制台与嵌入式 WebView 共用同一套渲染/拾取/图钉/音频逻辑。
  */
 import * as THREE from "three";
+import { stripVaultSig } from "../api/hmac";
 import type { CameraPose, LoadSpacePayload, MemoryPin, Vec3, ViewerErrorCode, ViewerMode } from "../bridge/protocol";
 import { AudioController } from "./audioController";
 import { CameraRig, poseIsUsable } from "./cameraRig";
@@ -250,12 +251,13 @@ export class ViewerEngine {
    */
   async loadSpace(p: LoadSpaceRequest, opts: { keepView?: boolean; rethrow?: boolean } = {}): Promise<void> {
     const freshBinary = Boolean(p.splatBase64) || Boolean(p.splatBytes);
-    const sameLoaded = this.mesh !== null && this.loaded?.spaceId === p.spaceId && this.loaded.splatUrl === p.splatUrl && !freshBinary;
-    const sameInFlight = this.inFlightTarget !== null && this.inFlightTarget.spaceId === p.spaceId && this.inFlightTarget.splatUrl === p.splatUrl && !freshBinary && !this.inFlightTarget.freshBinary;
+    const splatKey = stripVaultSig(p.splatUrl);
+    const sameLoaded = this.mesh !== null && this.loaded?.spaceId === p.spaceId && stripVaultSig(this.loaded.splatUrl) === splatKey && !freshBinary;
+    const sameInFlight = this.inFlightTarget !== null && this.inFlightTarget.spaceId === p.spaceId && stripVaultSig(this.inFlightTarget.splatUrl) === splatKey && !freshBinary && !this.inFlightTarget.freshBinary;
     this.initialCamera = p.initialCamera;
     this.setPins(p.pins);
     this.pins.setDraft(null);
-    const audioKey = `${p.spaceId}|${p.ambientAudioUrl ?? ""}|${p.ambientAudioBase64 ? p.ambientAudioBase64.length : 0}`;
+    const audioKey = `${p.spaceId}|${stripVaultSig(p.ambientAudioUrl)}|${p.ambientAudioBase64 ? p.ambientAudioBase64.length : 0}`;
     if (audioKey !== this.audioKey) {
       this.audioKey = audioKey;
       void this.loadAudio(p, audioKey);
@@ -279,7 +281,7 @@ export class ViewerEngine {
     const abort = new AbortController();
     this.loadAbort = abort;
     const started = performance.now();
-    this.inFlightTarget = { spaceId: p.spaceId, splatUrl: p.splatUrl, freshBinary };
+    this.inFlightTarget = { spaceId: p.spaceId, splatUrl: splatKey, freshBinary };
     if (!hotSwap) {
       this.disposeMesh();
       this.loaded = null;
@@ -306,7 +308,7 @@ export class ViewerEngine {
       mesh.onSortApplied = () => this.invalidate();
       mesh.opacity = hotSwap ? 1 : 0;
       this.mesh = mesh;
-      this.loaded = { spaceId: p.spaceId, splatUrl: p.splatUrl };
+      this.loaded = { spaceId: p.spaceId, splatUrl: splatKey };
       this.scene.add(mesh);
       const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
         ? this.initialCamera

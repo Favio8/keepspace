@@ -433,6 +433,7 @@ export function App(): JSX.Element {
       />
       {uploadFile && (
         <UploadDialog
+          key={`${uploadFile.name}:${uploadFile.size}:${uploadFile.lastModified}`}
           file={uploadFile}
           engines={online ? worker.engines : []}
           defaultEngine={worker.pairing?.engine ?? null}

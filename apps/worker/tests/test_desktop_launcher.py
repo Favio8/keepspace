@@ -388,6 +388,21 @@ def test_bootstrap_port_health_and_installer_escaping(tmp_path, monkeypatch):
     if (Test-KeepSpaceHealth 'http://test.invalid') { throw 'wrong service' }
     $mockResponse = @{status='ok'; version='1'; engine='mock'; mock_mode=$true}
     if (-not (Test-KeepSpaceHealth 'http://test.invalid')) { throw 'valid service' }
+    $bootstrap = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $env:KS_SCRIPT_DIR 'start.ps1'), [ref]$null, [ref]$parseErrors)
+    $checks = @($bootstrap.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+        $_.Clauses[0].Item1.Extent.Text -match 'Test-KeepSpaceHealth'
+    })
+    if ($checks.Count -ne 2) { throw 'expected early and late health checks' }
+    $early = [scriptblock]::Create($checks[0].Clauses[0].Item1.Extent.Text)
+    $late = [scriptblock]::Create($checks[1].Clauses[0].Item1.Extent.Text)
+    foreach ($RebuildViewer in $true,$false) {
+        foreach ($ReinstallDeps in $true,$false) {
+            if ((& $early) -ne (-not ($RebuildViewer -or $ReinstallDeps))) { throw 'early exit' }
+            if (-not (& $late)) { throw 'duplicate worker' }
+        }
+    }
     """)
 
 

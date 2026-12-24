@@ -7,6 +7,7 @@
 import type { ComponentChildren, JSX } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { CameraPose, MemoryPin, Vec3, ViewerMode } from "../../bridge/protocol";
+import { stripVaultSig } from "../../api/hmac";
 import type { EngineName, ReconstructRequest, SpaceDetail } from "../../api/types";
 import { toast } from "../toast";
 import { useViewerEngine } from "../useViewerEngine";
@@ -109,21 +110,31 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     },
   });
 
+  const splatUrlRef = useRef(p.splatUrl);
+  splatUrlRef.current = p.splatUrl;
+  const audioUrlRef = useRef(p.audioUrl);
+  audioUrlRef.current = p.audioUrl;
+  const splatUrlKey = stripVaultSig(p.splatUrl);
+  const audioUrlKey = stripVaultSig(p.audioUrl);
+
   // Load / update space. Same spaceId + splatUrl ⇒ in-place pin & camera update (no reload).
   // Same spaceId + new splatUrl (HD export replacing the training preview, re-reconstruction)
   // ⇒ hot swap: the old model and camera stay on screen until the new one is decoded.
-  // `reloadKey` forces a fresh download after a failed load ("重新加载").
+  // Keyed on signature-stripped URLs so 15-min HMAC bucket rotations never re-run `loadSpace`
+  // (preserving playing audio & draft pins), while `reloadKey` ("重新加载") fetches with the
+  // latest signed URLs from refs.
   useEffect(() => {
     const e = engine.current;
-    if (!e || !space || !p.splatUrl) return;
+    const splatUrl = splatUrlRef.current;
+    if (!e || !space || !splatUrl) return;
     void e.loadSpace({
       spaceId: space.id,
-      splatUrl: p.splatUrl,
-      ambientAudioUrl: p.audioUrl,
+      splatUrl,
+      ambientAudioUrl: audioUrlRef.current,
       initialCamera: space.initial_camera,
       pins: space.pins,
     }, { keepView: true });
-  }, [engine, space, p.splatUrl, p.audioUrl, reloadKey]);
+  }, [engine, space, splatUrlKey, audioUrlKey, reloadKey]);
 
   // Nothing selected (and nothing on its way): unload geometry, pins and audio.
   const nothingSelected = !space && !p.loadingSpaceId;

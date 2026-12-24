@@ -242,5 +242,5 @@ export function streamStepScript(token: string, seq: number, expr: string): stri
  */
 export function swayScript(on: boolean): string {
   const v = on ? 'true' : 'false';
-  return `(function(){var post=${POST_FN};var ok=false;try{if(typeof window.__ksSetSway==='function'){window.__ksSetSway(${v});ok=true;}}catch(e){ok=false;}post({ks_host:'sway',ok:ok,on:${v}});})();true;`;
+  return `(function(){var post=${POST_FN};var ok=false;var actual=${v};try{if(typeof window.__ksSetSway==='function'){actual=Boolean(window.__ksSetSway(${v}));ok=true;}}catch(e){ok=false;}post({ks_host:'sway',ok:ok,on:actual});})();true;`;
 }

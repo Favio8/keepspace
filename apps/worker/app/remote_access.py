@@ -217,7 +217,8 @@ class CloudflareTunnelManager:
     @property
     def _bundled(self) -> Path:
         filename = "cloudflared.exe" if platform.system() == "Windows" else "cloudflared"
-        return REPO_ROOT / "tools" / "cloudflared" / filename
+        root = self.settings.resolved_data_dir if self.settings.standalone else REPO_ROOT
+        return root / "tools" / "cloudflared" / filename
 
     def resolve_binary(self) -> str | None:
         configured = self.settings.cloudflared_path.strip()

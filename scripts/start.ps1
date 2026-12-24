@@ -102,7 +102,7 @@ function Test-KeepSpaceHealth([string]$url) {
 
 $port = Get-KeepSpacePort
 $localUrl = "http://127.0.0.1:$port"
-if (Test-KeepSpaceHealth $localUrl) {
+if (-not $RebuildViewer -and -not $ReinstallDeps -and (Test-KeepSpaceHealth $localUrl)) {
     Write-Host "KeepSpace is already running at $localUrl" -ForegroundColor Green
     if (-not $NoBrowser) { Start-Process $localUrl }
     exit 0

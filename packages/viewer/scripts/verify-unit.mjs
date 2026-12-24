@@ -54,7 +54,7 @@ async function loadTsModule(relPath, plugins = []) {
 try {
   // ---------------- 1. HMAC /vault/* URL signing parity + ApiClient.discover() ----------------
   {
-    const { signVaultPath, signVaultRelativePath, quantizedVaultExpiry } = await loadTsModule("src/api/hmac.ts");
+    const { signVaultPath, signVaultRelativePath, quantizedVaultExpiry, stripVaultSig } = await loadTsModule("src/api/hmac.ts");
     const token = "ks_test_secret_token_9f2a1c";
     const pySign = (spaceId, relPath, exp) => {
       const relative = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -98,6 +98,31 @@ try {
       "signVaultRelativePath decodes percent-encoded segments and preserves existing query",
       parsed.searchParams.get("v") === "42" && parsed.searchParams.get("exp") === "1770000900" && parsed.searchParams.get("sig") === wantSig,
       parsed.search,
+    );
+
+    // stripVaultSig strips ONLY exp/sig, preserves v= cache-busters, paths, hashes, and handles relative & absolute URLs
+    const relBucket1 = signVaultRelativePath("/vault/sp_01/scene.ply?v=2026-01-01~50000", token, aligned);
+    const relBucket2 = signVaultRelativePath("/vault/sp_01/scene.ply?v=2026-01-01~50000", token, aligned + 900);
+    const absBucket1 = `http://127.0.0.1:8787/vault/sp_01/scene.ply?exp=${aligned}&sig=aaa111&v=2026-01-01~50000#cam`;
+    const absBucket2 = `http://127.0.0.1:8787/vault/sp_01/scene.ply?exp=${aligned + 900}&sig=bbb222&v=2026-01-01~50000#cam`;
+    check(
+      "stripVaultSig strips exp/sig from relative URLs while preserving v= across 15-min rotations",
+      stripVaultSig("/vault/sp_01/scene.ply?exp=1770000900&sig=deadbeef") === "/vault/sp_01/scene.ply"
+        && stripVaultSig(relBucket1) === stripVaultSig(relBucket2)
+        && stripVaultSig("/vault/sp_01/scene.ply?v=2026~500&exp=1&sig=a") === "/vault/sp_01/scene.ply?v=2026~500"
+        && stripVaultSig("./demo/scene.ply?v=1") === "./demo/scene.ply?v=1",
+      stripVaultSig(relBucket1),
+    );
+    check(
+      "stripVaultSig strips exp/sig from absolute URLs and preserves non-sig params, hashes & empties",
+      stripVaultSig(absBucket1) === "http://127.0.0.1:8787/vault/sp_01/scene.ply?v=2026-01-01~50000#cam"
+        && stripVaultSig(absBucket1) === stripVaultSig(absBucket2)
+        && stripVaultSig("https://node.example.com/vault/sp_01/ambient.m4a?exp=1&sig=ff") === "https://node.example.com/vault/sp_01/ambient.m4a"
+        && stripVaultSig("/vault/sp_01/scene.ply?v=1&expired=0&signature=keep&exp=1&sig=2") === "/vault/sp_01/scene.ply?v=1&expired=0&signature=keep"
+        && stripVaultSig(null) === ""
+        && stripVaultSig(undefined) === ""
+        && stripVaultSig("") === "",
+      stripVaultSig(absBucket1),
     );
 
     // ApiClient.url() / vaultFile() / discover() without clobbering baseUrl

@@ -172,6 +172,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   /** Volumetric sway showcase (viewer-side gentle camera drift); off on tap, Pin mode and remount. */
   const [sway, setSway] = useState(false);
   const swayRef = useRef(false);
+  const swayTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const swayUnsupportedShown = useRef(false);
   const swayHintShown = useRef(false);
   const { width: winW } = useWindowDimensions();
@@ -222,6 +223,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     return () => {
       mountedRef.current = false;
       if (tapTimer.current) clearTimeout(tapTimer.current);
+      if (swayTimer.current) clearTimeout(swayTimer.current);
       if (loadFallbackTimer.current) clearTimeout(loadFallbackTimer.current);
       if (loadIdleTimer.current) clearTimeout(loadIdleTimer.current);
       if (loadStallTimer.current) clearTimeout(loadStallTimer.current);
@@ -289,6 +291,10 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
 
   /** Host-only sway toggle (not a bridge message): a no-op on viewers without `__ksSetSway`. */
   const applySway = useCallback((next: boolean) => {
+    if (swayTimer.current) {
+      clearTimeout(swayTimer.current);
+      swayTimer.current = null;
+    }
     if (swayRef.current === next) return;
     swayRef.current = next;
     setSway(next);
@@ -617,6 +623,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     }
     if (loadFallbackTimer.current) clearTimeout(loadFallbackTimer.current);
     loadFallbackTimer.current = null;
+    if (swayTimer.current) clearTimeout(swayTimer.current);
+    swayTimer.current = null;
     rejectWaiters('remount');
     clearLoadTimers();
     swayRef.current = false;
@@ -986,7 +994,17 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
                 active={sway}
                 onPress={() => {
                   const next = !swayRef.current;
-                  if (next && mode === 'pin') setViewerMode('orbit');
+                  if (next && mode === 'pin') {
+                    setViewerMode('orbit');
+                    const gen = genRef.current;
+                    if (swayTimer.current) clearTimeout(swayTimer.current);
+                    swayTimer.current = setTimeout(() => {
+                      swayTimer.current = null;
+                      if (!mountedRef.current || genRef.current !== gen || modeRef.current === 'pin') return;
+                      applySway(true);
+                    }, 40);
+                    return;
+                  }
                   applySway(next);
                 }}
               />

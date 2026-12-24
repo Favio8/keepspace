@@ -34,12 +34,25 @@ import { isoWithOffset } from '../utils/format';
 import { uuid } from '../utils/ids';
 import { Sha256 } from '../utils/sha256';
 import { toApiError, type ApiClient } from './apiClient';
-import { checkNode, getClient, isOnHomeNetwork, isOnline, onNodeHealthy, onNodeOnline, prefsStore } from './nodeService';
+import {
+  checkNode,
+  getClient,
+  isOnHomeNetwork,
+  isOnline,
+  onNodeHealthy,
+  onNodeOnline,
+  onNodeUnpair,
+  prefsStore,
+} from './nodeService';
 
 const CAPTURE_DIR = `${FileSystem.documentDirectory ?? 'file:///'}captures/`;
 /** Read granularity: small enough that one slice (decode + hash) never blocks a frame for long. */
 const READ_SLICE_BYTES = 512 * 1024;
 const RETRIABLE_HTTP = new Set([502, 503, 504]);
+const EXPIRED_SESSION_CODES = new Set(['ERR_NOT_FOUND', 'ERR_UPLOAD_EXPIRED']);
+function isSessionExpiredError(err: { code: string; status: number }): boolean {
+  return EXPIRED_SESSION_CODES.has(err.code) || err.status === 410;
+}
 /** Bounded exponential backoff for transient network / 502-504 pauses (3s -> 10s -> 30s). */
 const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
 
@@ -216,6 +229,7 @@ class RetryError extends Error {}
 /** The node already finished this session (e.g. app died right after /complete). */
 class AlreadyCompletedError extends Error {}
 const missingRetries = new Map<string, number>();
+const expiredRetries = new Map<string, number>();
 
 let retryAttempt = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -237,11 +251,12 @@ function hasAutoRetryablePausedTask(): boolean {
 }
 
 function scheduleTransientRetry(): void {
-  if (retryTimer) return;
+  if (retryTimer || !getClient()) return;
   const delay = RETRY_BACKOFF_MS[Math.min(retryAttempt, RETRY_BACKOFF_MS.length - 1)];
   retryAttempt = Math.min(retryAttempt + 1, RETRY_BACKOFF_MS.length - 1);
   retryTimer = setTimeout(() => {
     retryTimer = null;
+    if (!getClient()) return;
     void checkNode().then(() => {
       if (isOnline()) void pump();
       else if (hasAutoRetryablePausedTask()) scheduleTransientRetry();
@@ -335,6 +350,25 @@ async function runTask(id: string): Promise<boolean> {
       return false;
     }
     const err = toApiError(e);
+    if (isSessionExpiredError(err)) {
+      await patchTask(id, {
+        uploadId: null,
+        receivedChunks: [],
+        sha256: null,
+        hashedBytes: 0,
+        status: 'pending',
+        error: null,
+      });
+      const attempts = (expiredRetries.get(id) ?? 0) + 1;
+      if (attempts <= 2) {
+        expiredRetries.set(id, attempts);
+        return true;
+      }
+      expiredRetries.delete(id);
+      console.warn('[upload] session expired repeatedly', err.code, err.status, err.message);
+      await patchTask(id, { status: 'failed', error: err.message || '上传会话已过期，请稍后重试' });
+      return true;
+    }
     if (err.isNetwork || RETRIABLE_HTTP.has(err.status)) {
       await patchTask(id, {
         status: 'paused',
@@ -380,12 +414,14 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
         });
         return;
       }
-      // 'expired': fall through and start a fresh session.
+      // 'expired': clear stale session state and fall through to start a fresh session.
+      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0, error: null });
     } catch (e) {
       if (e instanceof AlreadyCompletedError) throw e;
       const err = toApiError(e);
-      if (err.code !== 'ERR_NOT_FOUND') throw err;
-      // Session expired on the Worker: start a fresh one below.
+      if (!isSessionExpiredError(err)) throw err;
+      // Session expired or gone on the Worker: clear stale state and start a fresh one below.
+      await patchTask(id, { uploadId: null, receivedChunks: [], sha256: null, hashedBytes: 0, error: null });
     }
   }
   const res = await client.initUpload({
@@ -407,6 +443,8 @@ async function ensureSession(id: string, client: ApiClient): Promise<void> {
     chunkSize: res.chunk_size,
     totalChunks: res.total_chunks,
     receivedChunks: res.received_chunks,
+    sha256: null,
+    hashedBytes: 0,
     status: 'uploading',
     error: res.warnings.includes('VIDEO_TOO_SHORT') ? '视频短于 10 秒，生成效果可能受影响' : null,
   });
@@ -461,6 +499,7 @@ async function complete(id: string): Promise<void> {
     const res = await liveClient.completeUpload(task.uploadId, task.sha256);
     await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
     missingRetries.delete(id);
+    expiredRetries.delete(id);
     // The Worker has verified the SHA-256 and owns the raw video now.
     await deleteCapture(task);
   } catch (e) {
@@ -514,6 +553,8 @@ async function recoverCompleted(id: string): Promise<void> {
 
 async function markCancelled(id: string): Promise<void> {
   const task = current(id);
+  missingRetries.delete(id);
+  expiredRetries.delete(id);
   await patchTask(id, { status: 'cancelled', error: null });
   if (task) await deleteCapture(task);
 }
@@ -542,9 +583,11 @@ export async function resumeTask(id: string): Promise<void> {
   const task = current(id);
   if (!task || task.status === 'cancelled') return; // cancelled = discarded, the video is gone
   pauseRequested.delete(id);
+  missingRetries.delete(id);
+  expiredRetries.delete(id);
   if (task.status === 'failed' || task.status === 'paused') {
     // Keep uploadId + receivedChunks: ensureSession() probes GET /api/uploads/{id} and continues
-    // from the node's received set (or opens a fresh session if it expired).
+    // from the node's received set (or clears session state & opens a fresh session if expired).
     await patchTask(id, { status: 'pending', error: null });
   }
   await checkNode();
@@ -556,6 +599,8 @@ export async function uploadNowRemote(id: string): Promise<void> {
   const task = current(id);
   if (!task || task.status === 'cancelled' || task.status === 'completed') return;
   pauseRequested.delete(id);
+  missingRetries.delete(id);
+  expiredRetries.delete(id);
   allowRemoteOnce.add(id);
   if (task.status === 'paused' || task.status === 'failed') {
     await patchTask(id, { status: 'pending', error: null });
@@ -578,6 +623,8 @@ export async function cancelTask(id: string): Promise<void> {
 export async function removeTask(id: string): Promise<void> {
   const task = current(id);
   allowRemoteOnce.delete(id);
+  missingRetries.delete(id);
+  expiredRetries.delete(id);
   if (uploadStore.get().activeId === id) cancelled.add(id);
   await deleteUploadTask(id);
   if (task) await deleteCapture(task);
@@ -626,6 +673,9 @@ export async function initUploadQueue(): Promise<void> {
   onNodeOnline(() => {
     resetRetryBackoff();
     void pump();
+  });
+  onNodeUnpair(() => {
+    resetRetryBackoff();
   });
   onNodeHealthy(({ becameOnline, endpointChanged }) => {
     if (!hasAutoRetryablePausedTask()) return;

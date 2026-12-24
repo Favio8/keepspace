@@ -109,6 +109,59 @@ def test_shutdown_disabled_and_signal_fallback(tmp_path, monkeypatch):
     send.assert_called_once_with(signal.SIGINT)
 
 
+def test_shutdown_signals_colab_before_http_drain(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEEPSPACE_SHUTDOWN_SECRET", "control")
+    app = create_app(make_settings(tmp_path))
+    runner = app.state.job_runner
+    started, cleaning, release = (threading.Event() for _ in range(3))
+
+    def run(ctx):
+        started.set()
+        try:
+            ctx.sleep_cancellable(10)
+        finally:
+            cleaning.set()
+            release.wait(5)
+
+    monkeypatch.setattr(job_runner, "get_engine", lambda _: SimpleNamespace(run=run))
+    server = app.state.uvicorn_server = SimpleNamespace(should_exit=False)
+    with worker_client(app, client_host="127.0.0.1") as client:
+        runner.submit_upload_job(job_id="job_test", space_id="room", title="Room", captured_at="2026-12-01",
+                                 location=None, engine_name="gsplat", preset="fast", extract_audio=False,
+                                 raw_video_path=tmp_path / "test.mp4")
+        try:
+            assert started.wait(2)
+            before = time.monotonic()
+            res = client.post("/api/internal/shutdown", headers={"X-KeepSpace-Shutdown-Secret": "control"})
+            assert res.status_code == 202 and server.should_exit and runner._stop_event.is_set()
+            assert cleaning.wait(1) and time.monotonic() - before < 2
+        finally:
+            release.set()
+    assert runner.get_job("job_test").status == "CANCELLED"
+
+
+def test_http_drain_timeout(monkeypatch, tmp_path):
+    import run
+
+    monkeypatch.setattr(run, "app", create_app(make_settings(tmp_path)))
+    server = Mock()
+    monkeypatch.setattr(run.uvicorn, "Server", server)
+    monkeypatch.setenv("KEEPSPACE_SHUTDOWN_SECRET", "control")
+    run.main()
+    assert server.call_args.args[0].timeout_graceful_shutdown == 5
+
+
+def test_loopback_pairing_reports_exact_vault_path(tmp_path, monkeypatch):
+    cfg = make_settings(tmp_path, vault_dir=tmp_path / "旅行 #2026" / ".." / "Photos#2026")
+    app = create_app(cfg)
+    monkeypatch.setattr(app.state.pairing, "available_engines", lambda: ["mock"])
+    monkeypatch.setattr(pairing, "detect_gpu_info", lambda: "CPU")
+    with worker_client(app, client_host="127.0.0.1") as client:
+        res = client.get("/api/pairing/info", headers={"Host": "127.0.0.1"})
+        assert res.status_code == 200
+        assert res.json()["vault_path"] == (tmp_path / "Photos#2026").as_posix()
+
+
 def test_standalone_dotenv_paths_and_demo(tmp_path, monkeypatch):
     root = tmp_path / "user data"
     demo = tmp_path / "bundle"
@@ -251,7 +304,7 @@ def test_probe_duration_even_with_gps_and_remaining_bytes(tmp_path, monkeypatch)
         assert client.put(url + "/chunk/1", content=b"a" * 76).status_code == 200
         monkeypatch.setattr(upload_service, "get_free_disk_bytes", lambda _: 4323)
         res = client.post("/api/uploads/init", json=body)
-        assert res.status_code == 507 and res.json()["error"]["details"]["free_bytes"] == 3299
+        assert res.status_code == 507 and res.json()["error"]["details"]["free_bytes"] == 2199
         assert client.put(url + "/chunk/0", content=b"a" * 1024).status_code == 200
         res = client.post(url + "/complete")
         assert res.status_code == 400 and res.json()["error"]["code"] == "ERR_VIDEO_TOO_LONG"
@@ -268,6 +321,11 @@ def test_photo_content_paths_and_dates(tmp_path):
         assert not (space / "attachments").exists()
     pin = dict(id="p", title="Desk", position=[0, 1, 2], created_at="2026-12-23T13:00:00Z")
     assert MemoryPin(**pin, photos=["attachments/照片.jpg"])
+    assert MemoryPin(**pin, photos=["attachments/IMG (1).jpg", "attachments/旅行 #2 (相机).WEBP"])
+    for name in ("", ".jpg", "  .png", "a..b.jpg", "a/b.jpeg", "a\\b.png", "a:b.jpg",
+                 "x\x00.jpg", "x\n.jpg", "x\x1f.jpg", "x\x7f.jpg", "x\x85.jpg", "x.svg", "x.jpg.exe"):
+        with pytest.raises(ValidationError):
+            MemoryPin(**pin, photos=["attachments/" + name])
     for photos in (["../photo.jpg"], ["attachments/../a.jpg"], ["attachments\\x.jpg"], ["https://x.test/p.jpg"],
                    ["attachments/" + "a" * 256 + ".jpg"], ["attachments/x.jpg"] * 6):
         with pytest.raises(ValidationError):
