@@ -68,26 +68,64 @@ def _command(distro: str, *args: str) -> list[str]:
 
 
 class _ColabProbe:
-    """Coalesce concurrent WSL probes and allow configuration changes without restart."""
+    """Coalesce concurrent WSL probes and support stale-while-revalidate refresh."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, bool]] = {}
+        self._refreshing: set[str] = set()
 
     def cache_clear(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._refreshing.clear()
+
+    @staticmethod
+    def _run_probe(distro: str) -> bool:
+        try:
+            result = subprocess.run(_command(distro, "version"), capture_output=True, timeout=8)
+            return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _store(self, distro: str, available: bool) -> None:
+        with self._lock:
+            if len(self._cache) >= 8 and distro not in self._cache:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[distro] = (time.monotonic() + (60 if available else 15), available)
+            self._refreshing.discard(distro)
+
+    def _refresh_background(self, distro: str) -> None:
+        available = False
+        try:
+            available = self._run_probe(distro)
+        finally:
+            self._store(distro, available)
+
+    def get_cached(self, distro: str) -> bool:
+        """Stale-while-revalidate lookup for latency-sensitive endpoints like /api/pairing/info."""
+        with self._lock:
+            cached = self._cache.get(distro)
+            if cached is not None:
+                if time.monotonic() < cached[0]:
+                    return cached[1]
+                if distro not in self._refreshing:
+                    self._refreshing.add(distro)
+                    threading.Thread(
+                        target=self._refresh_background,
+                        args=(distro,),
+                        name="colab-probe",
+                        daemon=True,
+                    ).start()
+                return cached[1]
+        return self(distro)
 
     def __call__(self, distro: str) -> bool:
         with self._lock:
             cached = self._cache.get(distro)
             if cached and time.monotonic() < cached[0]:
                 return cached[1]
-            try:
-                result = subprocess.run(_command(distro, "version"), capture_output=True, timeout=8)
-                available = result.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                available = False
+            available = self._run_probe(distro)
             if len(self._cache) >= 8 and distro not in self._cache:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[distro] = (time.monotonic() + (60 if available else 15), available)
@@ -257,8 +295,10 @@ _GPU_SM = {"T4": "sm75", "L4": "sm89", "A100": "sm80", "H100": "sm90", "G4": "sm
 
 
 def _poll_training(ctx: JobContext, fetch: Callable[[], Path], deadline: float) -> float | None:
-    started = time.monotonic()
+    first_step_time: float | None = None
+    first_step_num = 0
     failures = last_step = 0
+    last_phase: str | None = None
     while True:
         ctx.check_cancelled()
         if time.monotonic() >= deadline:
@@ -268,11 +308,27 @@ def _poll_training(ctx: JobContext, fetch: Callable[[], Path], deadline: float) 
             if not isinstance(status, dict) or status.get("state") not in ("running", "done", "failed"):
                 raise ValueError("Invalid Colab status")
             step, total = int(status.get("step", 0)), int(status.get("total", 0))
+            phase = status.get("phase")
+            if step == 0 and isinstance(phase, str) and phase and phase != last_phase:
+                ctx.log(f"Colab setup phase: {phase}")
+                last_phase = phase
             if step > last_step and step <= total and status.get("loss") is not None:
                 ctx.log(f"STEP {step}/{total} splats={int(status['splats'])} "
                         f"loss={float(status['loss']):.6f} psnr={float(status['psnr']):.3f}")
-                eta = (time.monotonic() - started) * (total - step) / step
-                ctx.report_stage("TRAINING", 5 + 90 * step / total, max(1, round(eta)))
+                raw_elapsed = status.get("train_elapsed")
+                eta: int | None
+                if isinstance(raw_elapsed, (int, float)) and math.isfinite(raw_elapsed) and raw_elapsed > 0:
+                    eta = max(1, round(float(raw_elapsed) * (total - step) / step))
+                else:
+                    now = time.monotonic()
+                    if first_step_time is None:
+                        first_step_time = now
+                        first_step_num = step
+                        eta = None
+                    else:
+                        step_delta = max(1, step - first_step_num)
+                        eta = max(1, round(max(0.1, now - first_step_time) * (total - step) / step_delta))
+                ctx.report_stage("TRAINING", 5 + 90 * step / total, eta)
                 last_step = step
         except (EngineError, OSError, EOFError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
             failures += 1
@@ -396,21 +452,25 @@ class ColabEngine(BrushEngine):
                 raise EngineError(_FAILED, f"Colab {action} failed (exit {rc}){detail}. Check WSL Colab CLI logs.")
             return rc == 0
 
-        def transfer(action: str, *args: str, attempt_timeout: float = 90.) -> None:
+        def transfer(
+            action: str, *args: str, attempt_timeout: float = 90., abort: threading.Event | None = None
+        ) -> None:
             for attempt in range(3):
+                if abort is not None and abort.is_set():
+                    raise EngineError(_FAILED, f"Colab {action} aborted")
                 try:
                     command(action, *args, attempt_timeout=attempt_timeout)
                     return
                 except (EngineError, OSError, EOFError, subprocess.TimeoutExpired):
-                    if attempt == 2 or time.monotonic() >= deadline:
+                    if attempt == 2 or time.monotonic() >= deadline or (abort is not None and abort.is_set()):
                         raise
                     ctx.check_cancelled()
                     ctx.log(f"Retrying Colab {action} (attempt {attempt + 2}/3)")
                     ctx.sleep_cancellable(2 * (attempt + 1))
 
-        def download(filename: str) -> Path:
+        def download(filename: str, *, abort: threading.Event | None = None) -> Path:
             dest = ctx.work_dir / filename
-            transfer("download", "content/" + filename, wsl_path(dest))
+            transfer("download", "content/" + filename, wsl_path(dest), abort=abort)
             return dest
 
         def fetch_once(filename: str) -> Path:
@@ -465,16 +525,30 @@ class ColabEngine(BrushEngine):
 
             def upload_parts(source: Path, *, cache: bool = False) -> None:
                 pieces = _split_for_upload(source)
+                abort = threading.Event()
+
+                def _upload_one(piece: Path) -> None:
+                    if abort.is_set():
+                        return
+                    try:
+                        transfer(
+                            "upload", wsl_path(piece), "content/" + piece.name,
+                            attempt_timeout=25. if cache else 90., abort=abort,
+                        )
+                    except BaseException:
+                        abort.set()
+                        raise
+
+                pool = ThreadPoolExecutor(max_workers=min(4, len(pieces)))
                 try:
-                    with ThreadPoolExecutor(max_workers=min(4, len(pieces))) as pool:
-                        futures = [
-                            pool.submit(transfer, "upload", wsl_path(piece), "content/" + piece.name,
-                                        attempt_timeout=25. if cache else 90.)
-                            for piece, _ in pieces
-                        ]
-                        for future in futures:
-                            future.result()
+                    futures = [pool.submit(_upload_one, piece) for piece, _ in pieces]
+                    for future in futures:
+                        future.result()
+                except BaseException:
+                    abort.set()
+                    raise
                 finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
                     for piece, temporary in pieces:
                         if temporary:
                             piece.unlink(missing_ok=True)
@@ -532,8 +606,26 @@ class ColabEngine(BrushEngine):
             if parts:
                 part_names = [f"{remote_base}.{i:04d}" for i in range(parts)]
                 if parts > 1:
-                    with ThreadPoolExecutor(max_workers=min(4, parts)) as pool:
-                        downloaded = list(pool.map(download, part_names))
+                    abort = threading.Event()
+
+                    def _download_one(part_name: str) -> Path:
+                        if abort.is_set():
+                            raise EngineError(_FAILED, "Colab download aborted")
+                        try:
+                            return download(part_name, abort=abort)
+                        except BaseException:
+                            abort.set()
+                            raise
+
+                    pool = ThreadPoolExecutor(max_workers=min(4, parts))
+                    try:
+                        futures = [pool.submit(_download_one, part_name) for part_name in part_names]
+                        downloaded = [future.result() for future in futures]
+                    except BaseException:
+                        abort.set()
+                        raise
+                    finally:
+                        pool.shutdown(wait=True, cancel_futures=True)
                 else:
                     downloaded = [download(part_names[0])]
                 assembled = ctx.work_dir / remote_base
@@ -544,28 +636,34 @@ class ColabEngine(BrushEngine):
             else:
                 assembled = download(remote_base)
             if fmt == "npz":
-                ply = ctx.work_dir / "scene.ply"
-                _write_ply_from_npz(assembled, ply)
-                assembled.unlink(missing_ok=True)
+                # Keep compact scene.npz directly; compress_export converts NPZ -> SPZ without intermediate PLY.
+                splat_output = assembled
             elif gz:
-                ply = ctx.work_dir / "scene.ply"
-                with gzip.open(assembled, "rb") as src, ply.open("wb") as dst:
+                splat_output = ctx.work_dir / "scene.ply"
+                with gzip.open(assembled, "rb") as src, splat_output.open("wb") as dst:
                     while chunk := src.read(1024 * 1024):
                         dst.write(chunk)
                 assembled.unlink(missing_ok=True)
             else:
-                ply = assembled
+                splat_output = assembled
             _save_cuda_cache(ctx, metrics, fetch_once)
         finally:
             if not _stop(path, name, distro):
                 ctx.log(f"WARNING: Unable to verify Colab shutdown of {name}. Lease retained.")
 
         ctx.check_cancelled()
-        count = count_ply_vertices(ply)
+        if splat_output.suffix.lower() == ".npz":
+            try:
+                with np.load(splat_output) as data:
+                    count = int(data["means"].shape[0])
+            except (OSError, ValueError, KeyError) as exc:
+                raise EngineError(_FAILED, f"Invalid Colab NPZ payload: {exc}") from exc
+        else:
+            count = count_ply_vertices(splat_output)
         psnr = metrics.get("psnr", eval_psnr)
         if type(psnr) not in (float, int):
             raise EngineError(_FAILED, "Missing held-out Colab PSNR")
         if not math.isfinite(psnr) or count <= 0 or count != metrics.get("splats"):
             raise EngineError(_FAILED, "Invalid Colab metrics or incomplete PLY")
         ctx.report_stage("TRAINING", 100.)
-        return TrainingResult(ply, count, psnr)
+        return TrainingResult(splat_output, count, psnr)

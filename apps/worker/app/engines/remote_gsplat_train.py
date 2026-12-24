@@ -24,6 +24,23 @@ def write_status(root, status):
     tmp.replace(root / "status.json")
 
 
+def update_status_phase(root, phase, *, steps=None):
+    path = root / "status.json"
+    try:
+        status = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(status, dict):
+            raise ValueError("Invalid status")
+    except (OSError, ValueError):
+        total = int(steps if steps is not None else os.environ.get("KS_STEPS", "0"))
+        status = dict(
+            state="running", phase=phase, step=0, total=total,
+            splats=0, loss=None, psnr=None, eval_psnr=None, error=None, train_elapsed=0.0,
+        )
+    else:
+        status["phase"] = phase
+    write_status(root, status)
+
+
 def supervise(root):
     """One supervisor per fresh VM, even if the launch acknowledgement is lost."""
     import fcntl
@@ -36,8 +53,8 @@ def supervise(root):
         path = root / "status.json"
         if path.exists():
             return
-        status = dict(state="running", step=0, total=int(os.environ["KS_STEPS"]),
-                      splats=0, loss=None, psnr=None, eval_psnr=None, error=None)
+        status = dict(state="running", phase="setup", step=0, total=int(os.environ["KS_STEPS"]),
+                      splats=0, loss=None, psnr=None, eval_psnr=None, error=None, train_elapsed=0.0)
         write_status(root, status)
         try:
             # A separate child lets us report OOM/SIGKILL as a terminal state.
@@ -49,10 +66,10 @@ def supervise(root):
                     tail = log.read().decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"Training exited {result.returncode}: {tail[-500:]}")
             metrics = json.loads((root / "metrics.json").read_text(encoding="utf-8"))
-            status.update(state="done", eval_psnr=metrics["psnr"], splats=metrics["splats"])
+            status.update(state="done", phase="done", eval_psnr=metrics["psnr"], splats=metrics["splats"])
         except Exception as exc:
             traceback.print_exc()
-            status.update(state="failed", error=str(exc))
+            status.update(state="failed", phase="failed", error=str(exc))
         write_status(root, status)
 
 
@@ -128,8 +145,11 @@ def read_model(root):
 
 
 def split_views(count):
-    validation = list(range(0, count, 12))
-    return [i for i in range(count) if i % 12], validation
+    if count < 2:
+        return list(range(count)), []
+    validation = list(range(min(6, count - 1), count, 12))
+    val_set = set(validation)
+    return [i for i in range(count) if i not in val_set], validation
 
 
 def write_ply(path, values):
@@ -239,6 +259,7 @@ def train(root, steps, cap, degree, device="cuda"):
     state = strategy.initialize_state()
     # Residual affine about identity. Held-out images never receive appearance corrections.
     affine = nn.Parameter(torch.zeros(len(frames), 3, 4, device=device))
+    train_idx = torch.as_tensor(train_ids, device=device, dtype=torch.long)
     exposure = torch.optim.Adam([affine], lr=1e-3)
     ssim = make_ssim(device)
 
@@ -256,6 +277,7 @@ def train(root, steps, cap, degree, device="cuda"):
     def psnr(a, b):
         return -10 * (a.clamp(0, 1) - b).square().mean().clamp_min(1e-12).log10()
 
+    update_status_phase(root, "initializing_model", steps=steps)
     start = time.monotonic()
     for step in range(steps):
         if step % len(train_ids) == 0:
@@ -272,6 +294,7 @@ def train(root, steps, cap, degree, device="cuda"):
         loss = (0.8 * (corrected - gt).abs().mean() + 0.2 * (1 - ssim(corrected, gt))
                 + 0.01 * params["opacities"].sigmoid().mean()
                 + 0.01 * scales.mean() + 0.01 * delta.square().mean()
+                + 0.01 * affine.index_select(0, train_idx).mean(dim=0).square().mean()
                 + 1e-3 * nn.functional.relu(ratio - 10.).mean())
         loss.backward()
         for optimizer in [*optimizers.values(), exposure]:
@@ -285,12 +308,14 @@ def train(root, steps, cap, degree, device="cuda"):
             if not math.isfinite(value):
                 raise ValueError("Training diverged")
             quality = psnr(corrected.detach(), gt).item()
-            write_status(root, dict(state="running", step=step+1, total=steps,
+            train_elapsed = round(time.monotonic() - start, 3)
+            write_status(root, dict(state="running", phase="training", step=step+1, total=steps,
                                     splats=len(params["means"]), loss=value, psnr=quality,
-                                    eval_psnr=None, error=None))
+                                    eval_psnr=None, error=None, train_elapsed=train_elapsed))
             print(f"STEP {step+1}/{steps} splats={len(params['means'])} loss={value:.6f} "
                   f"psnr={quality:.3f}", flush=True)
 
+    update_status_phase(root, "evaluating_and_exporting", steps=steps)
     with torch.no_grad():
         scores = []
         for i in test_ids:
@@ -303,16 +328,32 @@ def train(root, steps, cap, degree, device="cuda"):
         values["means"] = values["means"] * radius + center
         values["scales"] = values["scales"] + math.log(radius)
         values["quats"] = nn.functional.normalize(params["quats"], dim=-1).cpu().numpy()
-    # Prune ultra-faint splats (<0.008) before transfer and pack compact float16/int8 NPZ (~10x smaller than PLY).
+    # Prune ultra-faint splats (<0.008) and any non-finite tensors across all 6 arrays before transfer.
     opac = values["opacities"]
     alpha = 1.0 / (1.0 + np.exp(-np.clip(opac.astype(np.float64), -40.0, 40.0)))
-    keep = (alpha >= 0.008) & np.all(np.isfinite(values["means"]), axis=1)
+    finite = (
+        np.all(np.isfinite(values["means"]), axis=1)
+        & np.all(np.isfinite(values["sh0"]), axis=(1, 2))
+        & np.isfinite(opac)
+        & np.all(np.isfinite(values["scales"]), axis=1)
+        & np.all(np.isfinite(values["quats"]), axis=1)
+    )
+    if values["shN"].size:
+        finite &= np.all(np.isfinite(values["shN"]), axis=(1, 2))
+    keep = (alpha >= 0.008) & finite
     if not np.any(keep):
-        keep = np.ones(len(opac), dtype=bool)
+        keep = finite
+    if not np.any(keep):
+        raise ValueError("No finite trained Gaussians")
     shn = values["shN"][keep]
-    # SPZ v3 clips SH to [-1, 1] and quantizes to 4-5 bits; int8 over [-1, 1] preserves 7+ bits with 4x smaller size.
-    shn_scale = 1.0 / 127.0
-    shn_q = np.clip(np.rint(np.clip(shn, -1.0, 1.0) * 127.0), -127, 127).astype(np.int8)
+    # Scale shN dynamically so SO(3) rotation runs cleanly before SPZ [-1, 1] quantization.
+    if shn.size:
+        shn_max = max(float(np.percentile(np.abs(shn), 99.9)), 1.0)
+        shn_scale = shn_max / 127.0
+        shn_q = np.clip(np.rint(shn / shn_scale), -127, 127).astype(np.int8)
+    else:
+        shn_scale = 1.0 / 127.0
+        shn_q = np.zeros(shn.shape, dtype=np.int8)
     npz_path = root / "scene.npz"
     np.savez_compressed(
         npz_path,
@@ -402,9 +443,11 @@ def main():
     # PyPI gsplat provides JIT kernels where no compatible binary wheel exists.
     os.environ.setdefault("MAX_JOBS", str(max(2, min(os.cpu_count() or 4, 4))))
     os.environ.setdefault("FAST_COMPILE", "1")
+    root = Path("/content")
+    update_status_phase(root, "installing_deps")
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                     "gsplat==1.5.3", "ninja", "scipy"], check=True)
-    root = Path("/content")
+    update_status_phase(root, "preparing_cuda_and_dataset")
     restored = False
     try:
         restored = restore_cuda_cache(root, major, minor)

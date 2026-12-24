@@ -200,7 +200,7 @@ def test_all_stages_upload_allowlist_progress_publication(job, monkeypatch, fall
             assert len(views) == 13 and xyz.shape == rgb.shape == (4, 3)
             assert views[-1][1][0, 3] == pytest.approx(-0.12)
             train, held = remote.split_views(len(views))
-            assert held == [0, 12] and set(train) == set(range(1, 12))
+            assert held == [6] and set(train) == set(range(13)) - {6}
             remote.write_ply(vm / "scene.ply", ply_values(25, 15))
             parts = remote.split_ply(vm / "scene.ply", 2048 if chunked else 1_000_000)
             cache = remote.package_cuda_cache(vm, kernel, cache_name)

@@ -283,7 +283,6 @@ class PairingManager:
         self._telemetry: _Telemetry | None = None
         self._refresh_at = 0.0
         psutil.cpu_percent(interval=None)
-        self._cpu_thread = threading.get_ident()
 
     @property
     def token(self) -> str:
@@ -320,7 +319,8 @@ class PairingManager:
             if cfg.colab_enabled:
                 from app.engines.colab_engine import colab_available
 
-                if colab_available(cfg.colab_wsl_distro):
+                probe = getattr(colab_available, "get_cached", colab_available)
+                if probe(cfg.colab_wsl_distro):
                     engines.append("gsplat")
         return engines
 
@@ -331,10 +331,7 @@ class PairingManager:
                 vault = self.settings.resolved_vault_dir
                 probe = vault if vault.exists() else vault.parent
                 disk = shutil.disk_usage(probe if probe.exists() else Path.cwd())
-                # psutil's nonblocking baseline belongs to the thread that primed it.
-                thread = threading.get_ident()
-                cpu = psutil.cpu_percent(interval=None if thread == self._cpu_thread else 0.1)
-                self._cpu_thread = thread
+                cpu = psutil.cpu_percent(interval=None)
                 self._telemetry = _Telemetry(
                     detect_lan_ip(), round(float(cpu), 1),
                     round(float(psutil.virtual_memory().percent), 1), disk.free, disk.total,
@@ -394,6 +391,7 @@ class PairingManager:
         )
 
     def print_startup_banner(self) -> None:
+        self.remote_access.tailscale.wait_initial_probe(timeout=2.5)
         info = self.build_pairing_info()
         tailscale_ip = info.remote.tailscale_ip
         banner = [
@@ -478,6 +476,8 @@ def is_direct_localhost_request(request: Request) -> bool:
         )
         if not is_tauri_origin and (scheme not in ("http", "https") or not LOOPBACK_HOST.fullmatch(authority)):
             return False
+    elif headers.get("sec-fetch-site", "").lower() == "cross-site":
+        return False
     return True
 
 

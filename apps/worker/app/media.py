@@ -11,6 +11,8 @@ import secrets
 import shutil
 import struct
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -143,12 +145,19 @@ _TOOL_PATHS = {
     "brush": ("brush/brush_app.exe", "brush/brush"),
     "ffmpeg": ("ffmpeg/bin/ffmpeg.exe", "ffmpeg/bin/ffmpeg"),
 }
+_BINARY_CACHE_LOCK = threading.Lock()
+_BINARY_CACHE: dict[tuple[str, str, str, tuple[int, ...]], tuple[float, str | None]] = {}
+_BINARY_CACHE_TTL_SEC = 15.0
 
 
-def resolve_binary(binary: str) -> str | None:
-    """Honor explicit paths, probing bundled tools for bare defaults before PATH."""
-    if not binary:
-        return None
+def _dir_mtime_ns(path: Path) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _resolve_binary_uncached(binary: str) -> str | None:
     for relative in _TOOL_PATHS.get(binary, ()):
         bundled = REPO_ROOT / "tools" / relative
         if bundled.is_file() and os.access(bundled, os.X_OK):
@@ -164,6 +173,40 @@ def resolve_binary(binary: str) -> str | None:
         if native.is_file():
             candidate = native
     return str(candidate.resolve()) if os.access(candidate, os.X_OK) else None
+
+
+def resolve_binary(binary: str) -> str | None:
+    """Honor explicit paths, probing bundled tools for bare defaults before PATH (TTL-cached)."""
+    if not binary:
+        return None
+    tools_root = REPO_ROOT / "tools"
+    if binary in _TOOL_PATHS:
+        sig: tuple[int, ...] = (
+            _dir_mtime_ns(tools_root),
+            _dir_mtime_ns(tools_root / binary),
+            _dir_mtime_ns(tools_root / binary / "bin"),
+        )
+    else:
+        sig = (_dir_mtime_ns(Path(binary).parent),)
+    key = (binary, str(REPO_ROOT), os.environ.get("PATH", ""), sig)
+    now = time.monotonic()
+    with _BINARY_CACHE_LOCK:
+        cached = _BINARY_CACHE.get(key)
+        if cached is not None and now < cached[0]:
+            result = cached[1]
+            if result is None or os.path.isfile(result):
+                return result
+    resolved = _resolve_binary_uncached(binary)
+    with _BINARY_CACHE_LOCK:
+        if len(_BINARY_CACHE) >= 64:
+            _BINARY_CACHE.clear()
+        _BINARY_CACHE[key] = (time.monotonic() + _BINARY_CACHE_TTL_SEC, resolved)
+    return resolved
+
+
+def clear_binary_cache() -> None:
+    with _BINARY_CACHE_LOCK:
+        _BINARY_CACHE.clear()
 
 
 def probe_video_duration(ffmpeg_bin: str, video_path: Path) -> float | None:

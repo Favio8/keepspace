@@ -189,14 +189,27 @@ class Settings(BaseSettings):
                 "sh_degree": self.sh_degree,
             },
         }
-        if (engine or self.reconstruction_engine) == "gsplat" and chosen != "custom":
+        if (engine or self.reconstruction_engine) == "gsplat":
             keys = ("target_frames", "max_image_edge", "max_splats", "iterations", "sh_degree")
             budgets = {
                 "fast": (60, 1280, 350_000, 5_000, 2),
                 "balanced": (100, 1600, 600_000, 10_000, 3),
                 "high": (150, 1920, 1_000_000, 18_000, 3),
             }
-            params = dict(zip(keys, budgets.get(chosen, budgets["balanced"]), strict=True))
+            if chosen == "custom":
+                params = dict(zip(keys, budgets["balanced"], strict=True))
+                field_map = {
+                    "target_frames": "target_frames",
+                    "max_image_edge": "max_image_edge",
+                    "max_splats": "max_splats",
+                    "iterations": "brush_iterations",
+                    "sh_degree": "sh_degree",
+                }
+                for param_key, field_name in field_map.items():
+                    if field_name in self.model_fields_set:
+                        params[param_key] = getattr(self, field_name)
+            else:
+                params = dict(zip(keys, budgets.get(chosen, budgets["balanced"]), strict=True))
         else:
             params = dict(presets.get(chosen, presets["balanced"]))
         if target_frames is not None:

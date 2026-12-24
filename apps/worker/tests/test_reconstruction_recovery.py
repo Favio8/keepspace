@@ -81,6 +81,7 @@ def cascade(tmp_path, monkeypatch):
             if cmd[1] == "sequential_matcher":
                 assert cmd[cmd.index("--SequentialMatching.overlap") + 1] == "15"
             if cmd[1] == "exhaustive_matcher":
+                assert cmd[cmd.index("--ExhaustiveMatching.block_size") + 1] == "50"
                 if commands.count("exhaustive_matcher") == 1:
                     assert cmd[-2:] == ["--FeatureMatching.guided_matching", "1"]
                     return 0 if guided else 1
@@ -116,7 +117,7 @@ def test_exhaustive_rescues_even_at_120_frames(cascade, guided):
     assert commands.count("view_graph_calibrator") == commands.count("global_mapper") == 2
 
 
-@pytest.mark.parametrize("total,reg", [(100, 70), (121, 78)])
+@pytest.mark.parametrize("total,reg", [(100, 70), (201, 130)])
 def test_exhaustive_budget_limits(cascade, total, reg):
     _, simulate, commands = cascade
     assert simulate(total, [(reg, 4500)]) == (reg, 4500)

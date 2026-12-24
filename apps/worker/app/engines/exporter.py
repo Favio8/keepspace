@@ -24,13 +24,23 @@ from app.vault import atomic_write_manifest, load_manifest, safe_asset_path
 logger = logging.getLogger("keepspace.export")
 
 
-def _snapshot(source: Path, copy: Path) -> None:
+def _snapshot(source: Path, copy: Path, *, ctx: JobContext | None = None, sync: bool = False) -> None:
     # All swaps replace directory entries. A hard link retains the previous
     # bytes without copying an entire scene on filesystems that support it.
     try:
         os.link(source, copy)
     except OSError:
-        shutil.copy2(source, copy)
+        if not sync and ctx is None:
+            shutil.copy2(source, copy)
+            return
+        with source.open("rb") as src, copy.open("xb") as dst:
+            while buf := src.read(1024 * 1024):
+                if ctx is not None:
+                    ctx.check_cancelled()
+                dst.write(buf)
+            dst.flush()
+            if sync:
+                os.fsync(dst.fileno())
 
 
 def _swap(stage: Path, target: Path, undo: ExitStack) -> None:
@@ -88,12 +98,10 @@ def finalize_space_export(
             if ctx.raw_video_path.is_file():
                 assets.raw_video = "raw/capture" + (ctx.raw_video_path.suffix.lower() or ".mp4")
                 (stage / "raw").mkdir()
-                # Flush the archive before publishing the manifest. After a
-                # successful final export this may be the only remaining copy.
-                with ctx.raw_video_path.open("rb") as source, (stage / assets.raw_video).open("xb") as raw:
-                    shutil.copyfileobj(source, raw, length=1024 * 1024)
-                    raw.flush()
-                    os.fsync(raw.fileno())
+                # Prefer a zero-copy hard link on the same filesystem (the source
+                # recording was already fsynced on merge); fall back to chunked
+                # cancellable copy + fsync across devices.
+                _snapshot(ctx.raw_video_path, stage / assets.raw_video, ctx=ctx, sync=True)
             manifest = SpaceManifest(
                 id=ctx.space_id, title=ctx.title, captured_at=ctx.captured_at,
                 location=SpaceLocation.model_validate(ctx.location) if ctx.location else None,
@@ -112,10 +120,16 @@ def finalize_space_export(
                 if old.suffix.lower() not in {".spz", ".ply", ".splat"}:
                     raise ValueError("Invalid previous splat extension")
                 target = safe_asset_path(space_dir, name)
-                upgrade = manifest.reconstruction.engine != ctx.engine_name
+                # Re-reconstruction creates a brand new COLMAP coordinate frame
+                # for both same-engine and cross-engine runs (except mock->mock
+                # which reuses the identical demo frame). Progressive preview ->
+                # final keeps the preview frame and any user camera edits.
+                refresh_view = ctx.is_reconstruct and (
+                    manifest.reconstruction.engine != ctx.engine_name or ctx.engine_name != "mock"
+                )
                 manifest.assets.splat = name
                 manifest.reconstruction = meta
-                if upgrade:
+                if refresh_view:
                     manifest.initial_camera = poses.initial_camera
                 if ctx.is_reconstruct and old.is_file():
                     _snapshot(old, stage / "backup")
@@ -123,7 +137,7 @@ def finalize_space_export(
                     if (stage / "backup").exists():
                         _swap(stage / "backup", old.with_name(old.name + ".bak"), undo)
                     _swap(stage / name, target, undo)
-                    if upgrade and (stage / "cover.jpg").is_file():
+                    if refresh_view and (stage / "cover.jpg").is_file():
                         _swap(stage / "cover.jpg", safe_asset_path(space_dir, "cover.jpg"), undo)
                         manifest.assets.cover = "cover.jpg"
                     if (stage / "job.log").is_file():

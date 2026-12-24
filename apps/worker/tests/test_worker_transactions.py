@@ -111,7 +111,9 @@ def test_recording_survives_same_size_archive_mismatch(tmp_path, monkeypatch):
 
     def replace_archive(ctx):
         result = run(ctx)
-        (ctx.vault_dir / ctx.space_id / result.manifest.assets.raw_video).write_bytes(b"other")
+        archive = ctx.vault_dir / ctx.space_id / result.manifest.assets.raw_video
+        archive.unlink()
+        archive.write_bytes(b"other")
         return result
 
     monkeypatch.setattr(engine, "run", replace_archive)
@@ -243,7 +245,7 @@ def test_cancel_before_new_space_commit_and_late_progress(tmp_path, monkeypatch)
             release.set()
         app.state.job_runner._queue.join()
         assert app.state.db.get_job(job)["status"] == "CANCELLED"
-        assert (cfg.resolved_data_dir / "recordings" / job / "input.mp4").read_bytes() == b"video"
+        assert not (cfg.resolved_data_dir / "recordings" / job).exists()
         assert not (cfg.resolved_data_dir / "jobs" / job).exists()
         assert not (cfg.resolved_vault_dir / result["space_id"]).exists()
         assert not list(cfg.resolved_vault_dir.glob(".export-*"))

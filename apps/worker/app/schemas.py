@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.config import EngineName
 
@@ -185,6 +186,7 @@ DEFAULT_CHUNK_SIZE = 5_242_880
 MIN_CHUNK_SIZE = 1_024
 MAX_CHUNK_SIZE = 20_971_520
 MAX_UPLOAD_TOTAL_SIZE = 2_147_483_648
+MAX_TOTAL_CHUNKS = 2_048
 SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 
 
@@ -201,6 +203,15 @@ class UploadInitRequest(BaseModel):
     engine: EngineName | None = None
     # Checked explicitly in service so > 180 raises 400 ERR_VIDEO_TOO_LONG per CONTRACTS.md
     duration_sec: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_chunk_count(self) -> UploadInitRequest:
+        total_chunks = math.ceil(self.total_size / self.chunk_size)
+        if total_chunks > MAX_TOTAL_CHUNKS:
+            raise ValueError(
+                f"Upload requires {total_chunks} chunks, exceeding maximum of {MAX_TOTAL_CHUNKS}"
+            )
+        return self
 
 
 class UploadInitResponse(BaseModel):

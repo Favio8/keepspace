@@ -113,7 +113,8 @@ def select_sharp_frames(
     # of sharp frames they may all come from just one end of the pan.
     floor = min(blur_threshold, max(12.0, blur_threshold * 0.35))
     eligible = [item for item in scored if item[2] >= floor]
-    if dedup_mad_threshold > 0 and len(eligible) > target_frames:
+    dedup_min = min(target_frames, min_sharp_frames)
+    if dedup_mad_threshold > 0 and len(eligible) > dedup_min:
         distinct = [eligible[0]]
         previous = scores[eligible[0][0]][1]
         for item in eligible[1:]:
@@ -124,7 +125,7 @@ def select_sharp_frames(
                 previous = scores[item[0]][1]
             elif item[2] > distinct[-1][2]:
                 distinct[-1] = item
-        if len(distinct) >= target_frames:
+        if len(distinct) >= dedup_min:
             eligible = distinct
 
     # Use original timestamps, not the rank among survivors. Split crowded

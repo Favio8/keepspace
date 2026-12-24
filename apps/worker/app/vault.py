@@ -12,9 +12,11 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 
@@ -117,6 +119,7 @@ def atomic_write_manifest(space_dir: Path, manifest: SpaceManifest) -> Path:
 class _CachedSpace:
     mtime_ns: int
     size: int
+    ino: int
     manifest: SpaceManifest
     has_raw_video: bool
 
@@ -131,6 +134,7 @@ class VaultService:
         self.vault_dir = vault_dir.resolve()
         self.samples_dir = samples_dir.resolve()
         self.ffmpeg_path = ffmpeg_path
+        self._cache_lock = threading.Lock()
         self._cache: dict[str, _CachedSpace] = {}
 
     def validate_space_id(self, space_id: str) -> str:
@@ -227,9 +231,11 @@ class VaultService:
     def _scan_spaces(self) -> list[_CachedSpace]:
         """Refresh the snapshot from disk, retaining no deleted or invalid entries."""
         if not self.vault_dir.is_dir():
-            self._cache = {}
+            with self._cache_lock:
+                self._cache = {}
             return []
-        previous = self._cache
+        with self._cache_lock:
+            previous = dict(self._cache)
         current: dict[str, _CachedSpace] = {}
         with os.scandir(self.vault_dir) as entries:
             for entry in entries:
@@ -238,24 +244,36 @@ class VaultService:
                 try:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    folder = self.resolve_space_dir(entry.name, must_exist=False)
-                    stat = safe_asset_path(folder, "manifest.json").stat()
-                    cached = previous.get(entry.name)
+                    safe_id = self.validate_space_id(entry.name)
+                    folder = self.vault_dir / safe_id
+                    manifest_path = folder / "manifest.json"
+                    if manifest_path.is_symlink():
+                        manifest_path = safe_asset_path(folder, "manifest.json")
+                    stat = manifest_path.stat()
+                    cached = previous.get(safe_id)
                     if (
-                        cached and cached.mtime_ns == stat.st_mtime_ns and cached.size == stat.st_size
+                        cached
+                        and cached.mtime_ns == stat.st_mtime_ns
+                        and cached.size == stat.st_size
+                        and cached.ino == stat.st_ino
                         and cached.has_raw_video == self._has_raw_video(folder, cached.manifest)
                     ):
-                        current[entry.name] = cached
+                        current[safe_id] = cached
                         continue
                     manifest = load_manifest(folder)
-                    current[entry.name] = _CachedSpace(
-                        stat.st_mtime_ns, stat.st_size, manifest, self._has_raw_video(folder, manifest)
+                    current[safe_id] = _CachedSpace(
+                        stat.st_mtime_ns,
+                        stat.st_size,
+                        stat.st_ino,
+                        manifest,
+                        self._has_raw_video(folder, manifest),
                     )
                 except FileNotFoundError:
                     continue
                 except (KeepSpaceError, ValueError, OSError, RuntimeError) as exc:
                     logger.warning("Skipping invalid vault entry %s: %s", entry.path, exc)
-        self._cache = current
+        with self._cache_lock:
+            self._cache = current
         return sorted(current.values(), key=lambda item: _sort_key_captured_at(item.manifest), reverse=True)
 
     def scan_manifests(self) -> list[tuple[Path, SpaceManifest]]:
@@ -280,8 +298,17 @@ class VaultService:
     def _has_raw_video(self, space_dir: Path, manifest: SpaceManifest) -> bool:
         if not manifest.assets.raw_video:
             return False
-        candidate = (space_dir / manifest.assets.raw_video).resolve()
-        return candidate.is_relative_to(space_dir.resolve()) and candidate.is_file()
+        raw_rel = manifest.assets.raw_video
+        if ".." in raw_rel or raw_rel.startswith(("/", "\\")):
+            return False
+        candidate = space_dir / raw_rel
+        try:
+            if candidate.is_symlink():
+                resolved = candidate.resolve()
+                return resolved.is_relative_to(space_dir.resolve()) and resolved.is_file()
+            return candidate.is_file()
+        except OSError:
+            return False
 
     def to_summary(self, manifest: SpaceManifest, has_raw_video: bool) -> SpaceSummary:
         sid = manifest.id
@@ -360,7 +387,7 @@ class VaultService:
         )
 
     def seed_demo_if_empty(self) -> bool:
-        """Seed vault/demo_scene/ from samples/demo_scene/ when vault is empty."""
+        """Atomically seed vault/demo_scene/ from samples/demo_scene/ when vault is empty."""
         if self.scan_manifests():
             return False
 
@@ -370,11 +397,11 @@ class VaultService:
         sample_manifest = sample_dir / "manifest.json"
         sample_ply = sample_dir / "scene.ply"
         target_dir = self.resolve_space_dir("demo_scene", must_exist=False)
-        try:
-            target_dir.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
+        if target_dir.exists():
             # A missing or unreadable manifest does not make user files disposable.
             return False
+
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
         if sample_manifest.is_file():
             manifest = SpaceManifest.model_validate_json(sample_manifest.read_bytes())
         else:
@@ -387,23 +414,38 @@ class VaultService:
                 "initial_camera": {"position": [0, 0.2, 2], "target": [0, 0.2, 0],
                                    "up": [0, 1, 0], "fov": 50},
             })
-        ply_path = safe_asset_path(target_dir, "scene.ply")
-        if sample_ply.is_file():
-            shutil.copy2(sample_ply, ply_path)
-        else:
-            manifest.reconstruction.splat_count = write_fallback_ply(ply_path)
-            manifest.assets.splat = "scene.ply"
-        cover_path = target_dir / "cover.jpg"
-        if not cover_path.is_file():
+
+        with TemporaryDirectory(
+            dir=self.vault_dir, prefix=".export-", ignore_cleanup_errors=True
+        ) as folder:
+            stage = Path(folder)
+            ply_path = safe_asset_path(stage, "scene.ply")
+            if sample_ply.is_file():
+                shutil.copy2(sample_ply, ply_path)
+            else:
+                manifest.reconstruction.splat_count = write_fallback_ply(ply_path)
+                manifest.assets.splat = "scene.ply"
+
+            cover_path = stage / "cover.jpg"
             generate_warm_cover(cover_path)
-        manifest.assets.cover = "cover.jpg"
+            manifest.assets.cover = "cover.jpg"
 
-        ambient_path = target_dir / "ambient.m4a"
-        if ambient_path.is_file() or generate_demo_ambient_audio(ambient_path, self.ffmpeg_path):
-            manifest.assets.ambient_audio = "ambient.m4a"
-        else:
-            manifest.assets.ambient_audio = None
+            ambient_path = stage / "ambient.m4a"
+            if generate_demo_ambient_audio(ambient_path, self.ffmpeg_path):
+                manifest.assets.ambient_audio = "ambient.m4a"
+            else:
+                manifest.assets.ambient_audio = None
 
-        atomic_write_manifest(target_dir, manifest)
+            atomic_write_manifest(stage, manifest)
+            with storage_lock(target_dir):
+                if target_dir.exists():
+                    return False
+                try:
+                    retry_locked(lambda: stage.rename(target_dir))
+                except (FileExistsError, OSError):
+                    if target_dir.exists():
+                        return False
+                    raise
+
         logger.info("Seeded demo space at %s", target_dir)
         return True

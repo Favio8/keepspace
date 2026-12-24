@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import queue
 import re
 import secrets
@@ -70,6 +71,63 @@ def _recover_legacy_input(work_dir: Path) -> None:
         source.rename(recording / f"input{source.suffix}")
 
 
+def _delete_recording_dir(data_dir: Path, job_id: str) -> None:
+    """Safely remove data/recordings/{job_id} without following symlinks."""
+    recordings_root = data_dir.resolve() / "recordings"
+    recording = recordings_root / job_id
+    try:
+        if (
+            recordings_root.is_dir()
+            and recordings_root.resolve() == recordings_root
+            and recording.is_dir()
+            and recording.parent == recordings_root
+            and recording.resolve() == recording
+        ):
+            shutil.rmtree(recording, ignore_errors=True)
+    except OSError as exc:
+        logger.warning("Unable to clean recording %s: %s", recording, exc)
+
+
+def _recording_matches_vault_archive(recording_dir: Path, raw_dir: Path) -> bool:
+    """Confirm every file in recordings/{job_id} is archived intact in vault/{space_id}/raw."""
+    if not raw_dir.is_dir() or raw_dir.resolve() != raw_dir:
+        return False
+    archives = [p for p in raw_dir.iterdir() if p.is_file() and p.resolve() == p]
+    if not archives:
+        return False
+    entries = list(recording_dir.iterdir())
+    if not entries:
+        return True
+    raw_files = [p for p in entries if p.is_file() and p.resolve() == p]
+    if len(raw_files) != len(entries):
+        return False
+    archive_hashes: dict[Path, str] = {}
+    for raw_file in raw_files:
+        matched = False
+        raw_digest: str | None = None
+        for archive in archives:
+            try:
+                if os.path.samefile(raw_file, archive):
+                    matched = True
+                    break
+            except OSError:
+                pass
+            if raw_file.stat().st_size != archive.stat().st_size:
+                continue
+            if raw_digest is None:
+                with raw_file.open("rb") as handle:
+                    raw_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            if archive not in archive_hashes:
+                with archive.open("rb") as handle:
+                    archive_hashes[archive] = hashlib.file_digest(handle, "sha256").hexdigest()
+            if archive_hashes[archive] == raw_digest:
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
 def _retire_recording(task: _QueuedTask, ctx: JobContext, raw: str | None) -> None:
     """Retire only this upload, after confirming its archived bytes."""
     recording = ctx.settings.resolved_data_dir / "recordings" / task.job_id
@@ -80,10 +138,15 @@ def _retire_recording(task: _QueuedTask, ctx: JobContext, raw: str | None) -> No
     try:
         if recording.resolve() != recording or archive.resolve() != archive or not archive.is_file():
             return
-        with archive.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != task.sha256:
-                logger.warning("Archived video mismatch. Keeping %s", recording)
-                return
+        try:
+            same_inode = os.path.samefile(archive, task.raw_video_path)
+        except OSError:
+            same_inode = False
+        if not same_inode:
+            with archive.open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != task.sha256:
+                    logger.warning("Archived video mismatch. Keeping %s", recording)
+                    return
         task.raw_video_path.unlink()
         recording.rmdir()
     except OSError as exc:
@@ -143,6 +206,32 @@ class JobRunner:
             # A stopped runner may still have queued tasks and a shutdown sentinel.
             self._queue = queue.Queue()
             self._cancelled_queued.clear()
+            # Sweep cancelled and verified-archived recordings only on explicit startup (not lazy start).
+            if not lazy:
+                recordings_dir = self.settings.resolved_data_dir.resolve() / "recordings"
+                vault_root = self.settings.resolved_vault_dir.resolve()
+                if recordings_dir.is_dir() and recordings_dir.resolve() == recordings_dir:
+                    for child in recordings_dir.iterdir():
+                        try:
+                            if not child.is_dir() or child.resolve() != child:
+                                continue
+                            row = self.db.get_job(child.name)
+                            if row is None:
+                                continue
+                            should_remove = False
+                            if row["status"] == "CANCELLED":
+                                should_remove = True
+                            elif row["status"] == "COMPLETED":
+                                raw_dir = (vault_root / row["space_id"] / "raw").resolve()
+                                if (
+                                    raw_dir.is_relative_to(vault_root)
+                                    and _recording_matches_vault_archive(child, raw_dir)
+                                ):
+                                    should_remove = True
+                            if should_remove:
+                                shutil.rmtree(child, ignore_errors=True)
+                        except (OSError, RuntimeError) as exc:
+                            logger.warning("Unable to sweep recording %s: %s", child, exc)
             jobs_dir = self.settings.resolved_data_dir.resolve() / "jobs"
             if jobs_dir.is_dir() and jobs_dir.resolve() == jobs_dir:
                 for child in jobs_dir.iterdir():
@@ -201,45 +290,50 @@ class JobRunner:
     ) -> dict[str, Any]:
         params = self.settings.resolve_preset_params(preset, engine=engine_name)
         work_dir = self._job_work_dir(job_id)
-        self.start(lazy=True)
-        job = self.db.create_job(
-            {
-                "job_id": job_id,
-                "space_id": space_id,
-                "title": title,
-                "engine": engine_name,
-                "preset": preset,
-                "status": "QUEUED",
-                "stage_label": STAGE_LABELS["QUEUED"],
-                "progress": 0.0,
-                "stage_progress": 0.0,
-                "eta_sec": None,
-                "params": params,
-                "is_reconstruct": False,
-            },
-            upload_id=upload_id,
-            sha256=sha256,
-        )
-        task = _QueuedTask(
-            job_id=job_id,
-            space_id=space_id,
-            title=title,
-            captured_at=captured_at,
-            location=location,
-            engine_name=engine_name,
-            preset=preset,
-            extract_audio=extract_audio,
-            is_reconstruct=False,
-            raw_video_path=raw_video_path,
-            work_dir=work_dir,
-            params=params,
-            sha256=sha256,
-        )
-        self._queue.put(task)
+        with self._lock:
+            self.start(lazy=True)
+            if self._stop_event.is_set():
+                raise KeepSpaceError("ERR_SPACE_BUSY", "Worker is shutting down", 503)
+            job = self.db.create_job(
+                {
+                    "job_id": job_id,
+                    "space_id": space_id,
+                    "title": title,
+                    "engine": engine_name,
+                    "preset": preset,
+                    "status": "QUEUED",
+                    "stage_label": STAGE_LABELS["QUEUED"],
+                    "progress": 0.0,
+                    "stage_progress": 0.0,
+                    "eta_sec": None,
+                    "params": params,
+                    "is_reconstruct": False,
+                },
+                upload_id=upload_id,
+                sha256=sha256,
+            )
+            task = _QueuedTask(
+                job_id=job_id,
+                space_id=space_id,
+                title=title,
+                captured_at=captured_at,
+                location=location,
+                engine_name=engine_name,
+                preset=preset,
+                extract_audio=extract_audio,
+                is_reconstruct=False,
+                raw_video_path=raw_video_path,
+                work_dir=work_dir,
+                params=params,
+                sha256=sha256,
+            )
+            self._queue.put(task)
         return job
 
     def _ensure_space_idle(self, space_id: str) -> None:
-        if self.db.has_active_job(space_id):
+        with self._lock:
+            active_in_mem = any(ctx.space_id == space_id for ctx in self._active_contexts.values())
+        if active_in_mem or self.db.has_active_job(space_id):
             raise KeepSpaceError("ERR_SPACE_BUSY", f"Space '{space_id}' has an active job", 409)
 
     @contextmanager
@@ -290,37 +384,40 @@ class JobRunner:
 
         job_id = f"job_{secrets.token_hex(6)}"
         work_dir = self._job_work_dir(job_id)
-        self.db.create_job(
-            {
-                "job_id": job_id,
-                "space_id": space_id,
-                "title": manifest.title,
-                "engine": engine_name,
-                "preset": preset,
-                "status": "QUEUED",
-                "stage_label": STAGE_LABELS["QUEUED"],
-                "progress": 0.0,
-                "stage_progress": 0.0,
-                "eta_sec": None,
-                "params": params,
-                "is_reconstruct": True,
-            }
-        )
-        task = _QueuedTask(
-            job_id=job_id,
-            space_id=space_id,
-            title=manifest.title,
-            captured_at=manifest.captured_at,
-            location=manifest.location.model_dump() if manifest.location else None,
-            engine_name=engine_name,
-            preset=preset,
-            extract_audio=False,
-            is_reconstruct=True,
-            raw_video_path=raw_path,
-            work_dir=work_dir,
-            params=params,
-        )
-        self._queue.put(task)
+        with self._lock:
+            if self._stop_event.is_set():
+                raise KeepSpaceError("ERR_SPACE_BUSY", "Worker is shutting down", 503)
+            self.db.create_job(
+                {
+                    "job_id": job_id,
+                    "space_id": space_id,
+                    "title": manifest.title,
+                    "engine": engine_name,
+                    "preset": preset,
+                    "status": "QUEUED",
+                    "stage_label": STAGE_LABELS["QUEUED"],
+                    "progress": 0.0,
+                    "stage_progress": 0.0,
+                    "eta_sec": None,
+                    "params": params,
+                    "is_reconstruct": True,
+                }
+            )
+            task = _QueuedTask(
+                job_id=job_id,
+                space_id=space_id,
+                title=manifest.title,
+                captured_at=manifest.captured_at,
+                location=manifest.location.model_dump() if manifest.location else None,
+                engine_name=engine_name,
+                preset=preset,
+                extract_audio=False,
+                is_reconstruct=True,
+                raw_video_path=raw_path,
+                work_dir=work_dir,
+                params=params,
+            )
+            self._queue.put(task)
         return ReconstructResponse(job_id=job_id, space_id=space_id, status="QUEUED")
 
     def list_jobs(self, status: str | None = None, limit: int = 50) -> list[JobStatus]:
@@ -344,21 +441,34 @@ class JobRunner:
                 raise KeepSpaceError("ERR_NOT_FOUND", f"Job '{job_id}' not found", 404)
             if row["status"] == "CANCELLED":
                 return JobCancelResponse(job_id=job_id, status="CANCELLED", message="Job cancelled")
+            if row["status"] in {"COMPLETED", "FAILED"}:
+                raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
             ctx = self._active_contexts.get(job_id)
-            if row["status"] in {"COMPLETED", "FAILED"} or (ctx and not ctx.cancel()):
+            if ctx is None:
+                updated = self.db.update_job(
+                    job_id, return_row=True, status="CANCELLED", stage_label=STAGE_LABELS["CANCELLED"],
+                    eta_sec=None, log_tail=row["log_tail"],
+                )
+                if not updated or updated["status"] != "CANCELLED":
+                    raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
+                self._cancelled_queued.add(job_id)
+
+        if ctx is not None:
+            # Never hold JobRunner._lock while waiting on atomic publish or terminating subprocesses.
+            if not ctx.request_cancel():
                 raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
             updated = self.db.update_job(
                 job_id, return_row=True, status="CANCELLED", stage_label=STAGE_LABELS["CANCELLED"],
-                eta_sec=None, log_tail=ctx.log_tail() if ctx else row["log_tail"],
+                eta_sec=None, log_tail=ctx.log_tail(),
             )
             if not updated or updated["status"] != "CANCELLED":
                 raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
-            if ctx is None:
-                self._cancelled_queued.add(job_id)
-
-        # Clean up staged temp artifacts when not actively running
-        if ctx is None:
+            ctx.terminate_active_processes()
+        else:
+            # Clean up staged temp artifacts and raw recording when not actively running.
             shutil.rmtree(self._job_work_dir(job_id), ignore_errors=True)
+            if not row["is_reconstruct"]:
+                _delete_recording_dir(self.settings.resolved_data_dir, job_id)
 
         return JobCancelResponse(job_id=job_id, status="CANCELLED", message="Job cancelled")
 
@@ -382,11 +492,16 @@ class JobRunner:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
                 shutil.rmtree(task.work_dir, ignore_errors=True)
+                if not task.is_reconstruct:
+                    _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
                 return
 
         flush_lock = threading.Lock()
-        last_state = None
+        last_stage: str | None = None
+        last_progress: tuple[float, float, int | None] | None = None
         last_flush = 0.0
+        last_progress_flush = 0.0
+        terminal_stages = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
         def on_progress(
             stage: str,
@@ -396,19 +511,33 @@ class JobRunner:
             eta_sec: int | None,
             log_tail: list[str],
         ) -> None:
-            nonlocal last_state, last_flush
-            state = (stage, label, progress, stage_progress, eta_sec)
+            nonlocal last_stage, last_progress, last_flush, last_progress_flush
             with flush_lock:
                 if ctx.is_cancelled:
                     return
                 now = monotonic()
-                if state == last_state and now - last_flush < 0.5:
-                    return
+                current_progress = (progress, stage_progress, eta_sec)
+                progress_changed = current_progress != last_progress
+                immediate = (
+                    stage != last_stage
+                    or stage in terminal_stages
+                    or (stage_progress >= 100.0 and progress_changed)
+                )
+                if not immediate:
+                    if progress_changed:
+                        if now - last_progress_flush < 0.5:
+                            return
+                    elif now - last_flush < 0.5:
+                        return
                 self.db.update_job(
                     task.job_id, status=stage, stage_label=label, progress=progress,
                     stage_progress=stage_progress, eta_sec=eta_sec, log_tail=log_tail,
                 )
-                last_state, last_flush = state, now
+                last_stage = stage
+                last_flush = now
+                if immediate or progress_changed:
+                    last_progress = current_progress
+                    last_progress_flush = now
 
         ctx = JobContext(
             job_id=task.job_id,
@@ -433,6 +562,8 @@ class JobRunner:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
                 shutil.rmtree(task.work_dir, ignore_errors=True)
+                if not task.is_reconstruct:
+                    _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
                 return
             if self._stop_event.is_set():
                 shutil.rmtree(task.work_dir, ignore_errors=True)
@@ -453,6 +584,8 @@ class JobRunner:
                 eta_sec=None,
                 log_tail=ctx.log_tail(),
             )
+            if not task.is_reconstruct and not self._stop_event.is_set():
+                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
         except EngineError as err:
             ctx.log(f"ERROR [{err.code}]: {err.message}")
             self.db.update_job(
@@ -464,6 +597,8 @@ class JobRunner:
                 error_message=err.message,
                 log_tail=ctx.log_tail(),
             )
+            if ctx.is_cancelled and not task.is_reconstruct and not self._stop_event.is_set():
+                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
         except Exception as exc:
             logger.exception("Job %s failed unexpectedly: %s", task.job_id, exc)
             ctx.log(f"ERROR [ERR_RECONSTRUCTION_FAILED]: {exc}")
@@ -476,6 +611,8 @@ class JobRunner:
                 error_message=str(exc),
                 log_tail=ctx.log_tail(),
             )
+            if ctx.is_cancelled and not task.is_reconstruct and not self._stop_event.is_set():
+                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
         else:
             if ctx.final_published and not task.is_reconstruct:
                 _retire_recording(task, ctx, result.manifest.assets.raw_video)

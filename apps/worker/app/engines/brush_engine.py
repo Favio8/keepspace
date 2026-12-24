@@ -16,6 +16,8 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
+from PIL import Image, UnidentifiedImageError
+
 from app.engines.base import (
     DEFAULT_CAMERA,
     BaseReconstructionEngine,
@@ -39,7 +41,7 @@ from app.engines.filters import (
     validate_colmap_registration,
 )
 from app.engines.geometry import compute_colmap_canonical_alignment
-from app.engines.spz import SPZ_MAGIC, convert_ply_to_spz
+from app.engines.spz import SPZ_MAGIC, convert_npz_to_spz, convert_ply_to_spz
 from app.media import (
     build_ambient_audio_cmd,
     probe_video_duration,
@@ -63,6 +65,36 @@ __all__ = [
 def _export_iteration(path: Path) -> int:
     match = re.fullmatch(r"export_(\d+)", path.stem)
     return int(match[1]) if match else -1
+
+
+def _prune_superseded_plys(export_dir: Path, *, keep_preview_step: int | None = None) -> None:
+    """Remove older intermediate Brush export_*.ply checkpoints once a newer one appears."""
+    plys = sorted(
+        (p for p in export_dir.glob("export_*.ply") if _export_iteration(p) >= 0),
+        key=_export_iteration,
+        reverse=True,
+    )
+    if len(plys) <= 1:
+        return
+    for old_ply in plys[1:]:
+        if keep_preview_step is not None and _export_iteration(old_ply) == keep_preview_step:
+            continue
+        try:
+            old_ply.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _save_cover_thumbnail(source: Path, dest: Path, *, max_edge: int = 900, quality: int = 85) -> None:
+    """Downscale cover frame to max 900px JPEG q85 (fallback to direct copy on non-image mocks)."""
+    try:
+        with Image.open(source) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            rgb.save(dest, format="JPEG", quality=quality, optimize=True)
+            return
+    except (OSError, UnidentifiedImageError):
+        shutil.copy2(source, dest)
 
 
 class BrushEngine(BaseReconstructionEngine):
@@ -171,7 +203,7 @@ class BrushEngine(BaseReconstructionEngine):
 
         cover_path = ctx.work_dir / "cover.jpg"
         best_frame = max(scored_selected, key=lambda pair: pair[1])[0]
-        shutil.copy2(best_frame, cover_path)
+        _save_cover_thumbnail(best_frame, cover_path)
         final_frames = []
         for idx, src in enumerate(selected):
             dest = images_dir / f"frame_{idx:04d}.jpg"
@@ -416,11 +448,12 @@ class BrushEngine(BaseReconstructionEngine):
             first.mkdir()
             solve(first)
             registered = max((reg for reg, _, _ in models), default=0)
-            if 0 < total <= 120 and registered / total < 0.70:
+            if 0 < total <= 200 and registered / total < 0.70:
                 ctx.log(f"Sequential matching registered {registered}/{total}, retrying with exhaustive_matcher")
                 matcher = [
                     colmap_bin, "exhaustive_matcher", "--database_path", str(db_path),
                     f"--{match_prefix}.use_gpu", "0", f"--{match_prefix}.num_threads", threads,
+                    "--ExhaustiveMatching.block_size", "50",
                 ]
                 rc = ctx.run_subprocess(
                     [*matcher, f"--{match_prefix}.guided_matching", "1"], timeout=ctx.settings.colmap_timeout_sec,
@@ -575,6 +608,17 @@ class BrushEngine(BaseReconstructionEngine):
         expected_sec = max(60.0, float(iterations) * 0.08)
         stop_training_helpers = threading.Event()
 
+        last_prune_at = 0.0
+
+        def _maybe_prune_exports() -> None:
+            nonlocal last_prune_at
+            now = time.monotonic()
+            if now - last_prune_at < 1.0:
+                return
+            last_prune_at = now
+            keep_step = export_every if (preview and not ctx.preview_published) else None
+            _prune_superseded_plys(export_dir, keep_preview_step=keep_step)
+
         def _on_line(line: str) -> None:
             nonlocal last_psnr, eval_psnr
             pct, psnr = parse_brush_progress_line(line, iterations)
@@ -588,12 +632,14 @@ class BrushEngine(BaseReconstructionEngine):
                 with progress_lock:
                     has_real_progress[0] = True
                     best_pct[0] = max(best_pct[0], pct)
-                    ctx.report_stage("TRAINING", pct, eta_sec=eta_sec)
+                    ctx.report_stage("TRAINING", best_pct[0], eta_sec=eta_sec)
+            _maybe_prune_exports()
 
         def _heartbeat() -> None:
             while not stop_training_helpers.wait(timeout=3.0):
                 if ctx.is_cancelled:
                     return
+                _maybe_prune_exports()
                 with progress_lock:
                     if has_real_progress[0]:
                         continue
@@ -695,6 +741,11 @@ class BrushEngine(BaseReconstructionEngine):
             )
         splat_path = candidates[0]
         if splat_path.suffix.lower() == ".ply":
+            for old_ply in candidates[1:]:
+                try:
+                    old_ply.unlink(missing_ok=True)
+                except OSError:
+                    pass
             splat_count = count_ply_vertices(splat_path)
         else:
             if poses.alignment is not None:
@@ -734,11 +785,13 @@ class BrushEngine(BaseReconstructionEngine):
             )
 
         effective_training = training
-        if training.splat_path.suffix.lower() == ".ply":
+        suffix = training.splat_path.suffix.lower()
+        if suffix in {".ply", ".npz"}:
             ctx.report_stage("EXPORTING", 40.0)
             max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
             spz_dest = training.splat_path.with_name("scene.spz")
-            stats, updated_alignment = convert_ply_to_spz(
+            converter = convert_npz_to_spz if suffix == ".npz" else convert_ply_to_spz
+            stats, updated_alignment = converter(
                 training.splat_path,
                 spz_dest,
                 alignment=poses.alignment,

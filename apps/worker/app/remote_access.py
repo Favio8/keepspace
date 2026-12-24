@@ -22,9 +22,13 @@ from urllib.request import urlopen
 
 from pydantic import AnyHttpUrl
 
-from app.config import REPO_ROOT, Settings
+from app.config import REPO_ROOT, WORKER_ROOT, Settings
 from app.schemas import RemoteAccessStatus
+from app.storage import replace_file
 from app.vault import atomic_write_bytes
+
+if os.name == "nt":
+    from app.engines.windows_job import CREATE_SUSPENDED, WindowsJob
 
 
 class SleepGuard:
@@ -58,16 +62,69 @@ class SleepGuard:
 class TailscaleDetector:
     """Cache both positive and negative probes to avoid spawning a CLI per request."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, async_refresh: bool = False) -> None:
         self._lock = threading.Lock()
         self._expires = 0.0
         self._ip: str | None = None
+        self._has_value = False
+        self._refreshing = False
+        self._async_refresh = async_refresh
+        self._initial_probe_started = False
+        self._initial_probe_done = threading.Event()
+
+    def _refresh_background(self) -> None:
+        ip: str | None = self._ip
+        try:
+            ip = self._probe()
+        finally:
+            with self._lock:
+                self._ip = ip
+                self._has_value = True
+                self._expires = time.monotonic() + 10
+                self._refreshing = False
+            self._initial_probe_done.set()
+
+    def trigger_refresh(self) -> None:
+        """Start a non-blocking background probe if none is currently running."""
+        with self._lock:
+            if self._refreshing:
+                return
+            self._refreshing = True
+            self._initial_probe_started = True
+        threading.Thread(
+            target=self._refresh_background,
+            name="tailscale-probe",
+            daemon=True,
+        ).start()
+
+    def wait_initial_probe(self, timeout: float = 2.5) -> bool:
+        """Wait up to `timeout` seconds for an in-flight initial background probe."""
+        with self._lock:
+            started = self._initial_probe_started
+        if not started:
+            return False
+        return self._initial_probe_done.wait(timeout=timeout)
 
     def detect(self) -> str | None:
         with self._lock:
-            if time.monotonic() >= self._expires:
-                self._ip = self._probe()
-                self._expires = time.monotonic() + 10
+            now = time.monotonic()
+            if self._has_value and now < self._expires:
+                return self._ip
+            if self._async_refresh:
+                if self._has_value or self._refreshing:
+                    if not self._refreshing:
+                        self._refreshing = True
+                        threading.Thread(
+                            target=self._refresh_background,
+                            name="tailscale-probe",
+                            daemon=True,
+                        ).start()
+                    return self._ip
+            ip = self._probe()
+            self._ip = ip
+            self._has_value = True
+            self._expires = time.monotonic() + 10
+            self._initial_probe_done.set()
             return self._ip
 
     @staticmethod
@@ -139,11 +196,18 @@ def _download_cloudflared(target: Path) -> None:
         with urlopen(url, timeout=60) as response, staged.open("wb") as output:
             if system == "Darwin":
                 with tarfile.open(fileobj=response, mode="r|gz") as archive:
+                    found_entry = False
                     for entry in archive:
                         if entry.isfile() and Path(entry.name).name == "cloudflared":
-                            with archive.extractfile(entry) as source:
+                            extracted = archive.extractfile(entry)
+                            if extracted is None:
+                                raise ValueError("Unable to extract cloudflared binary")
+                            with extracted as source:
                                 shutil.copyfileobj(source, output)
+                            found_entry = True
                             break
+                    if not found_entry:
+                        raise ValueError("cloudflared binary not found in archive")
             else:
                 shutil.copyfileobj(response, output)
                 length = response.headers.get("Content-Length")
@@ -159,7 +223,7 @@ def _download_cloudflared(target: Path) -> None:
             raise ValueError("Invalid executable")
         if os.name == "posix":
             staged.chmod(0o755)
-        os.replace(staged, target)
+        replace_file(staged, target)
 
 
 def _terminate_tree(proc: subprocess.Popen) -> None:
@@ -222,9 +286,17 @@ class CloudflareTunnelManager:
 
     def resolve_binary(self) -> str | None:
         configured = self.settings.cloudflared_path.strip()
-        path = Path(configured)
-        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
-            return str(path)
+        if configured:
+            path = Path(configured)
+            candidates: list[Path] = []
+            if path.is_absolute():
+                candidates.append(path)
+            elif len(path.parts) > 1 or path.drive:
+                candidates.append(path)
+                candidates.append(WORKER_ROOT / path)
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate.resolve())
         for name in dict.fromkeys((configured, "cloudflared")):
             if name and (found := shutil.which(name)):
                 return found
@@ -321,8 +393,23 @@ class CloudflareTunnelManager:
             [binary, "tunnel", "--no-autoupdate", *args],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, env=env,
-            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
+            text=True, encoding="utf-8", errors="replace",
+            start_new_session=os.name != "nt",
+            creationflags=CREATE_SUSPENDED if os.name == "nt" else 0,
         )
+        win_job = None
+        if os.name == "nt" and isinstance(getattr(proc, "_handle", None), int):
+            try:
+                win_job = WindowsJob(proc)
+            except BaseException:
+                proc.kill()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise
         found = threading.Event()
         url = self.custom_url if named else None
         fatal_reason: str | None = None
@@ -364,9 +451,18 @@ class CloudflareTunnelManager:
                     break
                 found.wait(0.05)
         finally:
-            _terminate_tree(proc)
+            if win_job is not None:
+                win_job.close(terminate=True)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                _terminate_tree(proc)
             if reader.ident is not None:
                 reader.join(timeout=1)
+            elif proc.stderr is not None:
+                proc.stderr.close()
         return fatal_reason
 
 
@@ -402,7 +498,7 @@ class RemoteAccessManager:
         self.settings = settings
         self.store = RemoteSettingsStore(settings)
         self.sleep_guard = SleepGuard()
-        self.tailscale = TailscaleDetector()
+        self.tailscale = TailscaleDetector(async_refresh=True)
         self.tunnel = CloudflareTunnelManager(settings)
         self._lock = threading.Lock()
 
@@ -420,6 +516,7 @@ class RemoteAccessManager:
         with self._lock:
             self.store.load()
             self.sleep_guard.set_enabled(self.settings.keep_awake)
+            self.tailscale.trigger_refresh()
             if self.settings.auto_start_tunnel:
                 self.tunnel.start(wait=False)
 

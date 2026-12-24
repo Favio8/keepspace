@@ -234,16 +234,29 @@ class JobContext:
             else:
                 self._published = True
 
-    def cancel(self) -> bool:
-        """Return False if the export has already committed."""
+    def request_cancel(self) -> bool:
+        """Mark the job cancelled without blocking on subprocess termination.
+
+        Returns False if the final export has already committed.
+        """
         with self._publish_lock:
             if self._published:
                 return False
             self._cancel_event.set()
+        return True
+
+    def terminate_active_processes(self) -> None:
+        """Terminate any active subprocess trees outside JobRunner's global lock."""
         with self._lock:
             terminators = list(self._active_procs.values())
         for terminate in terminators:
             terminate()
+
+    def cancel(self) -> bool:
+        """Return False if the export has already committed."""
+        if not self.request_cancel():
+            return False
+        self.terminate_active_processes()
         return True
 
     def log(self, message: str, *, stream: TextIO | None = None) -> None:

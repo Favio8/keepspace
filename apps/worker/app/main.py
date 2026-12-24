@@ -152,10 +152,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             try:
-                application.state.remote_access.shutdown()
+                await asyncio.to_thread(application.state.remote_access.shutdown)
             finally:
-                application.state.job_runner.shutdown()
+                await asyncio.to_thread(application.state.job_runner.shutdown)
                 await wait_for_demo()
+                application.state.db.close()
 
     application = FastAPI(
         title="KeepSpace Worker API",
@@ -169,7 +170,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["*"],
-        allow_headers=["*"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-KeepSpace-Token",
+            "X-Chunk-SHA256",
+            "Range",
+        ],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
 

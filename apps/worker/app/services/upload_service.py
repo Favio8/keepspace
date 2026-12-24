@@ -20,6 +20,7 @@ from app.db import WorkerDB, utc_iso_now
 from app.errors import KeepSpaceError
 from app.media import probe_video_metadata
 from app.schemas import (
+    MAX_TOTAL_CHUNKS,
     ChunkUploadResponse,
     UploadCompleteRequest,
     UploadCompleteResponse,
@@ -29,10 +30,11 @@ from app.schemas import (
 )
 from app.services.job_runner import JobRunner
 from app.storage import replace_file, storage_lock
-from app.vault import atomic_write_bytes, generate_space_id
+from app.vault import generate_space_id
 
 MAX_VIDEO_DURATION_SEC = 180.0
 MIN_RECOMMENDED_DURATION_SEC = 10.0
+MAX_MISSING_CHUNKS_DETAIL = 64
 
 logger = logging.getLogger("keepspace.uploads")
 
@@ -141,6 +143,13 @@ class UploadService:
                 warnings.append("VIDEO_TOO_SHORT")
 
         total_chunks = math.ceil(req.total_size / req.chunk_size)
+        if total_chunks > MAX_TOTAL_CHUNKS:
+            raise KeepSpaceError(
+                code="ERR_INVALID_PAYLOAD",
+                message=f"Upload requires {total_chunks} chunks, exceeding maximum of {MAX_TOTAL_CHUNKS}",
+                status_code=422,
+                details={"total_chunks": total_chunks, "max_total_chunks": MAX_TOTAL_CHUNKS},
+            )
         captured_at = req.captured_at or utc_iso_now()
         title = (req.title or "").strip()
         if not title:
@@ -199,7 +208,7 @@ class UploadService:
                 message=f"Upload session '{upload_id}' not found",
                 status_code=404,
             )
-        if rec["status"] == "expired" or self._expired(rec):
+        if rec["status"] == "expired" or (rec["status"] == "uploading" and self._expired(rec)):
             raise KeepSpaceError("ERR_UPLOAD_EXPIRED", "Upload session expired. Start a new upload.", 410)
         return rec
 
@@ -226,6 +235,89 @@ class UploadService:
             received_chunks=received,
             received_bytes=received_bytes,
         )
+
+    def prepare_chunk_temp(self, upload_id: str, index: int) -> tuple[Path, int]:
+        """Validate session/index and allocate a staging temp file for streaming writes."""
+        with storage_lock(self._upload_dir(upload_id)):
+            rec = self._require_upload(upload_id)
+            if rec["status"] != "uploading":
+                raise KeepSpaceError(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Upload session '{upload_id}' is in status '{rec['status']}'",
+                    status_code=422,
+                )
+            if index < 0 or index >= rec["total_chunks"]:
+                raise KeepSpaceError(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Chunk index {index} out of range [0, {rec['total_chunks'] - 1}]",
+                    status_code=422,
+                )
+            expected = min(rec["chunk_size"], rec["total_size"] - index * rec["chunk_size"])
+            cdir = self._chunks_dir(upload_id)
+            cdir.mkdir(parents=True, exist_ok=True)
+            tmp_path = cdir / f"{index:06d}.part.{secrets.token_hex(4)}.tmp"
+            return tmp_path, expected
+
+    def commit_chunk_file(
+        self,
+        upload_id: str,
+        index: int,
+        tmp_path: Path,
+        size: int,
+        actual_sha256: str,
+        chunk_sha256: str | None = None,
+    ) -> ChunkUploadResponse:
+        """Verify streamed chunk size/hash and atomically promote into chunks/{index}.part."""
+        with storage_lock(self._upload_dir(upload_id)):
+            rec = self._require_upload(upload_id)
+            if rec["status"] != "uploading":
+                raise KeepSpaceError(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Upload session '{upload_id}' is in status '{rec['status']}'",
+                    status_code=422,
+                )
+            if index < 0 or index >= rec["total_chunks"]:
+                raise KeepSpaceError(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Chunk index {index} out of range [0, {rec['total_chunks'] - 1}]",
+                    status_code=422,
+                )
+            expected = min(rec["chunk_size"], rec["total_size"] - index * rec["chunk_size"])
+            if size != expected:
+                raise KeepSpaceError(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Chunk {index} requires {expected} bytes, got {size}",
+                    status_code=422,
+                )
+            if chunk_sha256 is not None and chunk_sha256.strip():
+                expected_hash = chunk_sha256.strip().lower()
+                if actual_sha256.lower() != expected_hash:
+                    raise KeepSpaceError(
+                        code="ERR_CHECKSUM_MISMATCH",
+                        message=f"Chunk {index} SHA-256 checksum mismatch",
+                        status_code=400,
+                        details={
+                            "index": index,
+                            "expected": expected_hash,
+                            "actual": actual_sha256,
+                        },
+                    )
+            target = self._chunk_path(upload_id, index)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            replace_file(tmp_path, target)
+            received_set = set(rec["received_chunks"])
+            is_new = index not in received_set
+            received_set.add(index)
+            received = sorted(received_set)
+            if is_new:
+                self.db.update_upload_chunks(upload_id, received)
+            return ChunkUploadResponse(
+                upload_id=upload_id,
+                index=index,
+                size=size,
+                received_chunks=received,
+                total_chunks=rec["total_chunks"],
+            )
 
     def put_chunk(
         self,
@@ -275,9 +367,21 @@ class UploadService:
                     },
                 )
 
-        atomic_write_bytes(self._chunk_path(upload_id, index), data)
-        received, _ = self._scan_received_chunks(upload_id)
-        self.db.update_upload_chunks(upload_id, received)
+        target = self._chunk_path(upload_id, index)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(f"{target.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp_path.write_bytes(data)
+            replace_file(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        received_set = set(rec["received_chunks"])
+        is_new = index not in received_set
+        received_set.add(index)
+        received = sorted(received_set)
+        if is_new:
+            self.db.update_upload_chunks(upload_id, received)
         return ChunkUploadResponse(
             upload_id=upload_id,
             index=index,
@@ -313,11 +417,15 @@ class UploadService:
         received_set = set(received)
         missing = [i for i in range(rec["total_chunks"]) if i not in received_set]
         if missing:
+            details: dict[str, Any] = {"missing_chunks": missing[:MAX_MISSING_CHUNKS_DETAIL]}
+            if len(missing) > MAX_MISSING_CHUNKS_DETAIL:
+                details["missing_count"] = len(missing)
+                details["truncated"] = True
             raise KeepSpaceError(
                 code="ERR_MISSING_CHUNKS",
                 message=f"Upload incomplete: missing {len(missing)} chunk(s)",
                 status_code=400,
-                details={"missing_chunks": missing},
+                details=details,
             )
 
         job_id = f"job_{secrets.token_hex(6)}"
@@ -390,20 +498,24 @@ class UploadService:
         space_id = generate_space_id(rec["title"], rec["captured_at"])
         upload_dir = self._upload_dir(upload_id)
         merged_final.parent.mkdir(parents=True, exist_ok=False)
-        replace_file(merged_tmp, merged_final)
-        self.job_runner.submit_upload_job(
-            job_id=job_id,
-            space_id=space_id,
-            title=rec["title"],
-            captured_at=rec["captured_at"],
-            location=location,
-            engine_name=rec["engine"],
-            preset=rec["preset"],
-            extract_audio=rec["extract_audio"],
-            raw_video_path=merged_final,
-            upload_id=upload_id,
-            sha256=actual_sha256,
-        )
+        try:
+            replace_file(merged_tmp, merged_final)
+            self.job_runner.submit_upload_job(
+                job_id=job_id,
+                space_id=space_id,
+                title=rec["title"],
+                captured_at=rec["captured_at"],
+                location=location,
+                engine_name=rec["engine"],
+                preset=rec["preset"],
+                extract_audio=rec["extract_audio"],
+                raw_video_path=merged_final,
+                upload_id=upload_id,
+                sha256=actual_sha256,
+            )
+        except BaseException:
+            shutil.rmtree(merged_final.parent, ignore_errors=True)
+            raise
         shutil.rmtree(upload_dir, ignore_errors=True)
         return UploadCompleteResponse(
             upload_id=upload_id,

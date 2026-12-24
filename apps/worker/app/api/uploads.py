@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from fastapi import APIRouter, Body, Depends, Header, Request, status
 
 from starlette.concurrency import run_in_threadpool
@@ -46,12 +48,36 @@ async def upload_chunk(
     x_chunk_sha256: str | None = Header(default=None, alias="X-Chunk-SHA256"),
 ) -> ChunkUploadResponse:
     service: UploadService = request.app.state.upload_service
-    body = bytearray()
-    async for block in request.stream():
-        if len(body) + len(block) > MAX_CHUNK_SIZE:
-            raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Chunk too large", 422)
-        body.extend(block)
-    return await run_in_threadpool(service.put_chunk, upload_id, index, bytes(body), x_chunk_sha256)
+    tmp_path, expected = await run_in_threadpool(service.prepare_chunk_temp, upload_id, index)
+    max_bytes = min(expected, MAX_CHUNK_SIZE)
+    hasher = hashlib.sha256()
+    size = 0
+    try:
+        try:
+            handle = open(tmp_path, "wb", buffering=256 * 1024)
+        except FileNotFoundError as exc:
+            raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Upload session is no longer active", 422) from exc
+        with handle:
+            async for block in request.stream():
+                if not block:
+                    continue
+                size += len(block)
+                if size > max_bytes:
+                    raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Chunk too large", 422)
+                hasher.update(block)
+                await run_in_threadpool(handle.write, block)
+        return await run_in_threadpool(
+            service.commit_chunk_file,
+            upload_id,
+            index,
+            tmp_path,
+            size,
+            hasher.hexdigest(),
+            x_chunk_sha256,
+        )
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @router.post("/{upload_id}/complete", response_model=UploadCompleteResponse)
