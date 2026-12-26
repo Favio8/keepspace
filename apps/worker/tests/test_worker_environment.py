@@ -168,7 +168,7 @@ def test_colmap_help_cached_and_brush_cwd_isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(ctx, "run_subprocess", run)
     engine = BrushEngine()
     with pytest.raises(EngineError, match="feature_extractor"):
-        engine.estimate_poses(ctx, SimpleNamespace(frames_dir=tmp_path))
+        engine.estimate_poses(ctx, SimpleNamespace(frames_dir=tmp_path, selected_frames=[]))
     cmd = run.call_args.args[0]
     assert cmd[cmd.index("--SiftExtraction.max_num_features") + 1] == "6144"
     with pytest.raises(EngineError, match="Brush training"):

@@ -48,10 +48,6 @@ else
   echo "[2/5] Using existing .env"
 fi
 
-PORT="$(grep -E '^PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -dc '0-9' || true)"
-PORT="${PORT:-8787}"
-
-# 3. Ensure .venv & Python dependencies
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   echo "[3/5] Creating Python virtual environment in apps/worker/.venv ..."
   "$PYTHON_BIN" -m venv "$VENV_DIR"
@@ -72,23 +68,14 @@ fi
 echo "[3/5] Worker Python environment ready."
 
 # 4. Ensure Desktop Web Console is built
-if [ "$REBUILD_VIEWER" = "1" ] || [ ! -f "$VIEWER_DIR/dist/index.html" ]; then
-  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    echo "[4/5] Building Desktop 3D Web Console (packages/viewer)..."
-    (
-      cd "$VIEWER_DIR"
-      [ -d node_modules ] || npm install
-      npm run build
-    )
-    echo "[4/5] Desktop 3D Web Console built."
-  else
-    echo "[WARN] Node.js 20+ not found; skipping Desktop Console build."
-  fi
+PORT="$("$VENV_DIR/bin/python" "$REPO_ROOT/scripts/viewer_build.py" --port)"
+export PORT
+if [ "$REBUILD_VIEWER" = "1" ]; then
+  "$VENV_DIR/bin/python" "$REPO_ROOT/scripts/viewer_build.py" --force
 else
-  echo "[4/5] Desktop 3D Web Console already built (--rebuild-viewer to force)."
+  "$VENV_DIR/bin/python" "$REPO_ROOT/scripts/viewer_build.py"
 fi
 
-# 5. Open browser once healthy
 LOCAL_URL="http://127.0.0.1:$PORT"
 if [ "$NO_BROWSER" = "0" ]; then
   (

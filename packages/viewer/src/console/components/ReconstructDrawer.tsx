@@ -10,13 +10,17 @@ import { engineLabel, formatCount, formatPsnr, visibleEngines } from "../format"
 import { Icon } from "./Icon";
 
 // Mirrors the Worker's preset table (apps/worker/app/config.py `resolve_preset_params`).
-const PRESETS: Record<Exclude<PresetName, "custom">, { label: string; frames: number; splats: number; iters: number }> = {
+const DEFAULTS: Record<Exclude<PresetName, "custom">, { label: string; frames: number; splats: number; iters: number }> = {
   fast: { label: "快速", frames: 45, splats: 250_000, iters: 3500 },
   balanced: { label: "标准", frames: 80, splats: 500_000, iters: 7000 },
-  high: { label: "超清", frames: 130, splats: 800_000, iters: 12_000 },
+  high: { label: "超清", frames: 120, splats: 800_000, iters: 12_000 },
 };
 
+type ModelVersion = import("../../api/types").ModelVersion;
 interface Props {
+  presets?: import("../../api/types").PairingInfo["presets"];
+  api: import("../../api/client").ApiClient;
+  onRestore(updated: SpaceDetail): void;
   space: SpaceDetail;
   engines: EngineName[];
   defaultEngine: EngineName | null;
@@ -32,7 +36,19 @@ const clampIters = (raw: string, fallback: number): number => {
   return Number.isFinite(v) && raw.trim() !== "" ? Math.max(ITER_MIN, Math.min(ITER_MAX, v)) : fallback;
 };
 
-export function ReconstructDrawer({ space, engines, defaultEngine, disabledReason, onSubmit, onClose }: Props): JSX.Element {
+export function ReconstructDrawer({ space, presets, api, onRestore, engines, defaultEngine, disabledReason, onSubmit, onClose }: Props): JSX.Element {
+  const [history, setHistory] = useState<ModelVersion[]>([]);
+  const [historyError, setHistoryError] = useState("");
+  const versionsPath = "/api/spaces/" + encodeURIComponent(space.id) + "/versions";
+  useEffect(() => {
+    if (!space.model_version) return;
+    let live = true;
+    void api.request<{versions: ModelVersion[]}>(versionsPath).then(
+      data => { if (live) setHistory(data.versions.filter(v => !v.active)); },
+      () => { if (live) setHistoryError("版本列表暂不可用"); },
+    );
+    return () => { live = false; };
+  }, [api, versionsPath, space.model_version]);
   const startPreset = space.reconstruction.preset === "custom" ? "balanced" : space.reconstruction.preset;
   // The demo `mock` engine is hidden once the node offers a real one.
   const engineList = visibleEngines(engines.length ? engines : [space.reconstruction.engine]);
@@ -41,6 +57,14 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
     ? space.reconstruction.engine
     : defaultEngine && engineList.includes(defaultEngine) ? defaultEngine : engineList[0]!;
   const [engine, setEngine] = useState<EngineName>(startEngine);
+  const PRESETS = { ...DEFAULTS };
+  for (const p of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) {
+    const configured = presets?.[engine]?.[p];
+    if (configured) PRESETS[p] = {
+      label: DEFAULTS[p].label, frames: configured.target_frames,
+      splats: configured.max_splats, iters: configured.iterations,
+    };
+  }
   const [preset, setPreset] = useState<Exclude<PresetName, "custom">>(startPreset);
   const [frames, setFrames] = useState(PRESETS[startPreset].frames);
   const [splats, setSplats] = useState(PRESETS[startPreset].splats);
@@ -71,6 +95,7 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
     setSplats(PRESETS[p].splats);
     setItersText(String(PRESETS[p].iters));
   };
+  useEffect(() => { pickPreset(preset); }, [engine, presets]);
   const custom = frames !== PRESETS[preset].frames || splats !== PRESETS[preset].splats || iters !== PRESETS[preset].iters;
   const disabled = disabledReason !== null;
 
@@ -86,6 +111,21 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
         </span>
         <button type="button" class="ks-iconbtn ks-iconbtn--glass ks-iconbtn--sm" aria-label="收起" onClick={onClose}><Icon name="chevronDown" size={16} /></button>
       </header>
+      {history.length > 0 && <details class="ks-dfield">
+        <summary>历史版本 · {history.length}</summary>
+        {history.map(v => <button type="button" class="ks-btn ks-btn--glass ks-btn--sm" disabled={busy}
+          key={v.version} onClick={async () => {
+            if (busyRef.current) return;
+            busyRef.current = true;
+            setBusy(true);
+            try {
+              onRestore(await api.request<SpaceDetail>(versionsPath + "/" + v.version + "/restore", {method: "POST"}));
+              onClose();
+            } catch (e) { setHistoryError(String(e)); }
+            finally { busyRef.current = false; if (aliveRef.current) setBusy(false); }
+          }}>恢复 {v.reconstruction.created_at.slice(0, 19).replace("T", " ")} · {v.publication === "preview" ? "预览" : engineLabel(v.reconstruction.engine, "short")}</button>)}
+      </details>}
+      {historyError && <small role="alert">{historyError}</small>}
       <div class="ks-drawer__grid">
         <div class="ks-dfield">
           <span>生成方式</span>
@@ -143,11 +183,12 @@ export function ReconstructDrawer({ space, engines, defaultEngine, disabledReaso
             disabled={disabled || busy}
             onClick={async () => {
               if (disabled || busyRef.current) return;
+              if (engine === "gsplat" && !window.confirm("使用 Colab 云端 GPU 训练？将发送抽帧图片和稀疏点云，可能消耗付费算力。")) return;
               setItersText(String(iters));
               busyRef.current = true;
               setBusy(true);
               try {
-                await onSubmit({ engine, preset: custom ? "custom" : preset, target_frames: frames, max_splats: splats, iterations: iters });
+                await onSubmit(custom ? { engine, preset: "custom", target_frames: frames, max_splats: splats, iterations: iters } : { engine, preset });
               } finally {
                 busyRef.current = false;
                 if (aliveRef.current) setBusy(false);

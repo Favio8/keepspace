@@ -100,7 +100,8 @@ export function onNodeUnpair(listener: UnpairListener): () => void {
 
 export function getClient(): ApiClient | null {
   const { creds } = nodeStore.get();
-  return creds ? new ApiClient(creds) : null;
+  const epoch = credsEpoch;
+  return creds ? new ApiClient(creds, {live: () => epoch === credsEpoch}) : null;
 }
 
 export function isOnline(): boolean {
@@ -372,7 +373,10 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
         tier.endpoints,
         (ep, signal) => {
           const probeClient = new ApiClient({ baseUrl: ep.url, token: creds.token });
-          return probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind], signal);
+          return probeClient.health(ENDPOINT_TIMEOUT_MS[ep.kind], signal).then(h => {
+            if (!h.node_id || (creds.nodeId && h.node_id !== creds.nodeId)) throw new Error('节点已变更，请重新配对');
+            return h;
+          });
         },
         Boolean(tier.preferHomeWinner),
       );
@@ -410,10 +414,18 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
         const timeoutMs = Math.max(PAIRING_TIMEOUT_MS, ENDPOINT_TIMEOUT_MS[winnerEp.kind]);
         pairing = await winnerClient.pairingInfo(timeoutMs);
         if (epoch !== credsEpoch) return;
+        if (!pairing.node_id || pairing.node_id !== health.node_id) {
+          nodeStore.set({ connection: 'offline', lastError: '节点已变更，请重新配对' });
+          return;
+        }
         lastPairingRefreshAt = Date.now();
         refreshedPairing = true;
       } catch (e) {
         if (epoch !== credsEpoch) return;
+        if (!creds.nodeId) {
+          nodeStore.set({ connection: 'offline', lastError: '请在电脑上更新 KeepSpace 并重新配对' });
+          return;
+        }
         const authMsg = authErrorMessage(e);
         if (authMsg) {
           nodeStore.set({
@@ -447,6 +459,8 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
 
     const activeKind = nextEndpoints.find((e) => e.url === winnerEp.url)?.kind ?? winnerEp.kind;
     const nextCreds: NodeCredentials = {
+      nodeId: health.node_id,
+      legacy: creds.legacy ?? false,
       baseUrl: winnerEp.url,
       token: creds.token,
       nodeName: pairing?.node_name ?? creds.nodeName,
@@ -455,12 +469,17 @@ export function checkNode(opts: CheckOptions = {}): Promise<void> {
 
     const endpointChanged = nextCreds.baseUrl !== creds.baseUrl;
     if (
-      endpointChanged ||
+      !creds.nodeId || endpointChanged ||
       nextCreds.nodeName !== creds.nodeName ||
       !sameEndpoints(nextCreds.endpoints, creds.endpoints)
     ) {
       if (epoch !== credsEpoch) return;
-      await saveCredentials(nextCreds).catch(() => undefined);
+      if (!creds.nodeId) nextCreds.legacy = !(await getSetting('legacy_owner'));
+      if (epoch !== credsEpoch) return;
+      try { await saveCredentials(nextCreds); } catch {
+        nodeStore.set({ connection: 'offline', lastError: '无法保存节点信息' });
+        return;
+      }
     }
 
     if (epoch !== credsEpoch) return;
@@ -496,6 +515,7 @@ export async function testAndSaveConnection(
   token: string,
   extraEndpoints?: NodeEndpoint[],
 ): Promise<PairingInfo> {
+  const startingEpoch = credsEpoch;
   const primaryUrl = normalizeBaseUrl(rawUrl);
   const cleanToken = token.trim();
   const candidates = mergeEndpoints([], extraEndpoints ?? [], primaryUrl);
@@ -541,7 +561,12 @@ export async function testAndSaveConnection(
   });
   const activeKind = endpoints.find((e) => e.url === winnerEp.url)?.kind ?? winnerEp.kind;
 
+  if (!info.node_id || !/^[0-9a-f]{32}$/.test(info.node_id)) throw new Error('请先更新电脑节点');
+  const owner = await getSetting('legacy_owner');
+  if (startingEpoch !== credsEpoch) throw new Error('配对请求已失效');
   const creds: NodeCredentials = {
+    nodeId: info.node_id,
+    legacy: owner === info.node_id,
     baseUrl: winnerEp.url,
     token: cleanToken,
     nodeName: info.node_name,
@@ -551,6 +576,11 @@ export async function testAndSaveConnection(
   credsEpoch += 1;
   checking = null;
   pendingCheck = null;
+  const epoch = credsEpoch;
+  if (nodeStore.get().creds?.nodeId !== creds.nodeId) {
+    nodeStore.set({ connection: 'checking', creds: null, pairing: null, health: null });
+    unpairListeners.forEach(l => l());
+  }
   await saveCredentials(creds);
 
   const client = new ApiClient({ baseUrl: winnerEp.url, token: cleanToken });
@@ -560,6 +590,7 @@ export async function testAndSaveConnection(
   } catch {
     health = { status: 'ok', version: info.version, engine: info.engine, mock_mode: info.mock_mode };
   }
+  if (epoch !== credsEpoch) throw new Error('配对请求已失效');
   const now = Date.now();
   lastPairingRefreshAt = now;
   lastHomeProbeAt = now;

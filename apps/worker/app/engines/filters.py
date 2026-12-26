@@ -176,10 +176,39 @@ def parse_colmap_points3d_count(sparse_model_dir: Path) -> int:
     return 0
 
 
+def model_quality(folder: Path, registered: int, points: int, total: int) -> float:
+    """Prefer broad capture coverage at comparable counts, penalizing reprojection error."""
+    if not total:
+        return 0.
+    names = [c.name for c in parse_colmap_images(folder)]
+    ids = [int(name[6:-4]) for name in names if re.fullmatch(r"frame_\d+\.jpg", name)]
+    span = (max(ids) - min(ids) + 1) / total if ids else registered / total
+    errors = []
+    binary = folder / "points3D.bin"
+    if binary.is_file():
+        with binary.open("rb") as f:
+            f.seek(8)
+            for _ in range(min(points, 1024)):
+                row = f.read(51)
+                if len(row) != 51:
+                    break
+                error, length = struct.unpack_from("<dQ", row, 35)
+                if np.isfinite(error) and error >= 0:
+                    errors.append(error)
+                if length > 1_000_000:
+                    break
+                f.seek(length * 8, 1)
+    error = float(np.median(errors)) if errors else 1.
+    return (registered / total + 0.12 * min(span, 1.) + 0.04 * min(points / 10000, 1.)
+            - 0.025 * min(error, 5.))
+
+
 def select_and_promote_best_colmap_model(
     sparse_root: Path,
     *,
     log: Callable[[str], None] | None = None,
+    usable: Callable[[int, int], bool] | None = None,
+    total: int = 0,
 ) -> tuple[Path, int, int]:
     """Inspect all COLMAP sparse/* sub-models, pick max (registered_images, points3D), promote to sparse/0."""
     subdirs = sorted(
@@ -202,7 +231,9 @@ def select_and_promote_best_colmap_model(
         if log:
             log(f"COLMAP candidate sparse/{sub.name}: {reg} images, {pts} 3D points")
 
-    winner_dir, winner_reg, winner_pts = max(candidates, key=lambda item: (item[1], item[2]))
+    winner_dir, winner_reg, winner_pts = max(candidates, key=lambda item: (
+        usable(item[1], item[2]) if usable else True,
+        model_quality(*item, total) if total and len(candidates) > 1 else 0., item[1], item[2]))
     target_zero = sparse_root / "0"
 
     if winner_reg == 0:

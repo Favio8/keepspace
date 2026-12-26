@@ -92,15 +92,40 @@ export interface RequestOptions {
 export interface ApiClientOptions {
   /** Whether HTTP 401 / ERR_UNAUTHORIZED should invoke the global unauthorized handler (default: true). */
   notifyAuthError?: boolean;
+  live?: () => boolean;
 }
 
 export class ApiClient {
   readonly baseUrl: string;
+  readonly nodeId: string | undefined;
+  private readonly live?: () => boolean;
+  private readonly prefix: string;
+
+  localId(id: string): string {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) throw new Error('空间编号无效');
+    return this.prefix + id;
+  }
+
+  owns(id: string): boolean {
+    return this.prefix ? id.startsWith(this.prefix) : !id.includes('~');
+  }
+
+  remoteId(id: string): string {
+    if (!this.owns(id)) throw new Error('此空间属于其他电脑，请重新连接原节点');
+    return id.slice(this.prefix.length);
+  }
+
+  private detail(d: SpaceDetail): SpaceDetail {
+    return { ...d, id: this.localId(d.id), base_pins: d.pins };
+  }
   private readonly token: string;
   private readonly notifyAuthError: boolean;
 
-  constructor(creds: Pick<NodeCredentials, 'baseUrl' | 'token'>, opts: ApiClientOptions = {}) {
+  constructor(creds: Pick<NodeCredentials, 'baseUrl' | 'token' | 'nodeId' | 'legacy'>, opts: ApiClientOptions = {}) {
     this.baseUrl = creds.baseUrl.replace(/\/+$/, '');
+    this.nodeId = creds.nodeId;
+    this.live = opts.live;
+    this.prefix = creds.nodeId && !creds.legacy ? creds.nodeId + '~' : '';
     this.token = creds.token;
     this.notifyAuthError = opts.notifyAuthError ?? true;
   }
@@ -116,6 +141,7 @@ export class ApiClient {
    * the master token in query strings (docs/CONTRACTS.md §2).
    */
   signedVaultUrl(spaceId: string, relPath: string, ttlSec = 3600): string {
+    spaceId = this.remoteId(spaceId);
     const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
     const exp = Math.floor(Date.now() / 1000) + ttlSec;
     const sig = hmacSha256Hex(this.token, `${spaceId}/${normalizedRel}:${exp}`);
@@ -128,6 +154,7 @@ export class ApiClient {
   }
 
   async request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+    if (this.live && !this.live()) throw new ApiError(0, 'ERR_ABORTED', '节点已切换');
     if (opts.signal?.aborted) {
       throw new ApiError(0, 'ERR_ABORTED', '请求已取消');
     }
@@ -151,8 +178,10 @@ export class ApiClient {
       body = JSON.stringify(opts.json);
     }
     let res: Response;
+    let text: string;
     try {
       res = await fetch(this.resolve(path), { method: opts.method ?? 'GET', headers, body, signal: controller.signal });
+      text = await res.text();
     } catch (e) {
       if (callerAborted || opts.signal?.aborted) {
         throw new ApiError(0, 'ERR_ABORTED', '请求已取消');
@@ -167,7 +196,7 @@ export class ApiClient {
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onExternalAbort);
     }
-    const text = await res.text();
+    if (this.live && !this.live()) throw new ApiError(0, 'ERR_ABORTED', '节点已切换');
     let data: unknown = null;
     if (text.length > 0) {
       try {
@@ -255,31 +284,33 @@ export class ApiClient {
 
   // --- §2.5 spaces ------------------------------------------------------------
   listSpaces(q?: string): Promise<SpaceListResponse> {
-    return this.request<SpaceListResponse>(`/api/spaces${q ? `?q=${encodeURIComponent(q)}` : ''}`, { timeoutMs: 8000 });
+    return this.request<SpaceListResponse>(`/api/spaces${q ? `?q=${encodeURIComponent(q)}` : ''}`, { timeoutMs: 8000 }).then(list => ({
+      ...list, spaces: list.spaces.map(space => ({ ...space, id: this.localId(space.id) })),
+    }));
   }
 
   getSpace(id: string): Promise<SpaceDetail> {
-    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(id)}`);
+    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}`).then(d => this.detail(d));
   }
 
   patchSpace(id: string, patch: SpacePatchRequest): Promise<SpaceDetail> {
-    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(id)}`, { method: 'PATCH', json: patch });
+    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}`, { method: 'PATCH', json: patch }).then(d => this.detail(d));
   }
 
   /** Permanently deletes `vault/{id}/` on the node. 409 `ERR_SPACE_BUSY` while a job targets it. */
   deleteSpace(id: string): Promise<SpaceDeleteResponse> {
-    return this.request<SpaceDeleteResponse>(`/api/spaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    return this.request<SpaceDeleteResponse>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}`, { method: 'DELETE' });
   }
 
   patchPins(id: string, req: PinsPatchRequest): Promise<SpaceDetail> {
-    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(id)}/pins`, { method: 'PATCH', json: req });
+    return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}/pins`, { method: 'PATCH', json: req }).then(d => this.detail(d));
   }
 
   uploadAttachment(id: string, fileUri: string, filename: string, mimeType: string): Promise<AttachmentUploadResponse> {
     const form = new FormData();
     // React Native FormData accepts { uri, name, type } file descriptors for local files.
     form.append('file', { uri: fileUri, name: filename, type: mimeType } as unknown as Blob);
-    return this.request<AttachmentUploadResponse>(`/api/spaces/${encodeURIComponent(id)}/attachments`, {
+    return this.request<AttachmentUploadResponse>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}/attachments`, {
       method: 'POST',
       body: form,
       timeoutMs: 60000,
@@ -287,7 +318,7 @@ export class ApiClient {
   }
 
   reconstruct(id: string, req: ReconstructRequest = {}): Promise<ReconstructResponse> {
-    return this.request<ReconstructResponse>(`/api/spaces/${encodeURIComponent(id)}/reconstruct`, {
+    return this.request<ReconstructResponse>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}/reconstruct`, {
       method: 'POST',
       json: req,
     });

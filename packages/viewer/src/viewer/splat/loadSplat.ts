@@ -1,3 +1,4 @@
+import { deviceBudget, type DecodeBudget } from "./splatData";
 /**
  * Splat source resolution: URL (with download progress), inline base64 (direct LUT decode,
  * zero `atob()` string peak) or raw bytes, format sniffing (with sample-row `.splat` validation),
@@ -262,8 +263,8 @@ function ownBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
-function decodeSync(format: SplatFormat, bytes: Uint8Array): SplatData {
-  return format === "ply" ? loadPly(bytes) : format === "spz" ? loadSpz(bytes) : loadSplatFile(ownBuffer(bytes));
+function decodeSync(format: SplatFormat, bytes: Uint8Array, budget: DecodeBudget | undefined = deviceBudget()): SplatData {
+  return format === "ply" ? loadPly(bytes, budget) : format === "spz" ? loadSpz(bytes, budget) : loadSplatFile(ownBuffer(bytes), budget);
 }
 
 let decodeSeq = 0;
@@ -329,7 +330,7 @@ async function decodeAsync(format: SplatFormat, bytes: Uint8Array, signal?: Abor
         ready = true;
         try {
           const buffer = ownBuffer(bytes);
-          const req: DecodeRequest = { id, format, buffer };
+          const req: DecodeRequest = { id, format, buffer, budget: deviceBudget() };
           worker.postMessage(req, [buffer]);
         } catch {
           fallbackSync();

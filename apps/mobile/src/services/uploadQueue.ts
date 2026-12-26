@@ -16,6 +16,7 @@
  * Every chunk also carries `X-Chunk-SHA256` (native expo-crypto digest).
  * `hashing` is a legacy state from older builds (separate pre-hash pass); it is treated as pending.
  */
+import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
@@ -43,6 +44,7 @@ import {
   onNodeHealthy,
   onNodeOnline,
   onNodeUnpair,
+  nodeStore,
   prefsStore,
   reportUnauthorized,
 } from './nodeService';
@@ -154,36 +156,43 @@ export interface EnqueueParams {
   /** null = follow the node's default engine. */
   engine?: EngineName | null;
   durationSec: number;
+  recovered?: boolean;
+}
+
+export async function persistTake(uri: string): Promise<string> {
+  if (uri.startsWith(CAPTURE_DIR)) return uri;
+  await FileSystem.makeDirectoryAsync(CAPTURE_DIR, { intermediates: true });
+  const dest = `${CAPTURE_DIR}${uuid()}.mp4`;
+  try {
+    await FileSystem.moveAsync({ from: uri, to: dest });
+  } catch {
+    const tmp = dest + '.part';
+    await FileSystem.copyAsync({ from: uri, to: tmp });
+    const [before, copy] = await Promise.all([FileSystem.getInfoAsync(uri), FileSystem.getInfoAsync(tmp)]);
+    if (!before.exists || before.isDirectory || !copy.exists || copy.isDirectory || before.size !== copy.size)
+      throw new Error('保存录像失败，原始文件已保留');
+    await FileSystem.moveAsync({ from: tmp, to: dest });
+    await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+  }
+  return dest;
 }
 
 export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask> {
-  const id = uuid();
-  const info = await FileSystem.getInfoAsync(CAPTURE_DIR);
-  if (!info.exists) await FileSystem.makeDirectoryAsync(CAPTURE_DIR, { intermediates: true });
-  const fileUri = `${CAPTURE_DIR}${id}.mp4`;
-  // Camera output lives in the cache dir, which Android may purge; persist it first. A rename
-  // within the app sandbox is O(1); copy (+ best-effort delete) only when the move is refused.
-  try {
-    await FileSystem.moveAsync({ from: params.sourceUri, to: fileUri });
-  } catch {
-    await FileSystem.copyAsync({ from: params.sourceUri, to: fileUri });
-    await FileSystem.deleteAsync(params.sourceUri, { idempotent: true }).catch(() => undefined);
-  }
+  const fileUri = await persistTake(params.sourceUri);
+  const id = fileUri.slice(fileUri.lastIndexOf('/') + 1, -4);
   const stat = await FileSystem.getInfoAsync(fileUri);
   const totalSize = stat.exists && !stat.isDirectory ? stat.size : 0;
   if (totalSize <= 0) {
     await FileSystem.deleteAsync(fileUri, { idempotent: true });
     throw new Error('录制文件为空，请重新拍摄');
   }
-  if (totalSize > UPLOAD_LIMITS.maxTotalSize) {
-    await FileSystem.deleteAsync(fileUri, { idempotent: true });
-    throw new Error('视频超过 2 GB 上限');
-  }
+  const oversized = totalSize > UPLOAD_LIMITS.maxTotalSize;
   const chunkSize = UPLOAD_LIMITS.defaultChunkSize;
   const now = new Date().toISOString();
   const task: UploadTask = {
     id,
     fileUri,
+    nodeId: params.recovered ? null : getClient()?.nodeId ?? null,
     filename: 'capture.mp4',
     totalSize,
     chunkSize,
@@ -201,20 +210,20 @@ export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask>
     hashedBytes: 0,
     sha256State: null,
     sha256Chunks: 0,
-    status: 'pending',
+    status: oversized ? 'failed' : params.recovered ? 'paused' : 'pending',
     jobId: null,
     spaceId: null,
-    error: null,
+    error: oversized ? '原片已保留，超过 2 GiB，请导出后裁剪' : params.recovered ? MANUAL_PAUSE : null,
     createdAt: now,
     updatedAt: now,
   };
   await insertUploadTask(task).catch(async (e: unknown) => {
     // Keep the take recoverable: put the video back where PostCaptureModal can retry from.
-    await FileSystem.moveAsync({ from: fileUri, to: params.sourceUri }).catch(() => undefined);
+    if (fileUri !== params.sourceUri) await FileSystem.moveAsync({ from: fileUri, to: params.sourceUri }).catch(() => undefined);
     throw e;
   });
   uploadStore.set((prev) => ({ tasks: [...prev.tasks, task] }));
-  void pump();
+  if (!params.recovered) void pump();
   return task;
 }
 
@@ -243,8 +252,7 @@ class HoldError extends Error {}
 class RemoteHoldError extends Error {}
 class CancelledError extends Error {}
 class RetryError extends Error {}
-/** The node already finished this session (e.g. app died right after /complete). */
-class AlreadyCompletedError extends Error {}
+
 const missingRetries = new Map<string, number>();
 const expiredRetries = new Map<string, number>();
 
@@ -283,16 +291,20 @@ function scheduleTransientRetry(): void {
   }, delay);
 }
 
+let unmeteredWifi = false;
 function canUploadTaskNow(task: UploadTask): boolean {
+  if (task.nodeId !== getClient()?.nodeId) return false;
   if (!isOnline()) return false;
-  if (isOnHomeNetwork()) return true;
+  if (isOnHomeNetwork() && (unmeteredWifi || nodeStore.get().activeKind === 'usb')) return true;
   if (!prefsStore.get().wifiOnlyUpload) return true;
   return allowRemoteOnce.has(task.id);
 }
 
 function nextRunnable(): UploadTask | undefined {
   const online = isOnline();
+  const node = getClient()?.nodeId;
   return uploadStore.get().tasks.find((t) => {
+    if (t.nodeId && t.nodeId !== node) return false;
     if (t.status === 'hashing' || t.status === 'pending' || t.status === 'uploading' || t.status === 'completing') {
       return true;
     }
@@ -344,7 +356,7 @@ async function runTask(id: string): Promise<boolean> {
   activeControllers.set(id, controller);
   const { signal } = controller;
   try {
-    const task = current(id);
+    let task = current(id);
     if (!task) return true;
     assertNotCancelled(id, signal);
     if (!(await FileSystem.getInfoAsync(task.fileUri)).exists) {
@@ -352,7 +364,13 @@ async function runTask(id: string): Promise<boolean> {
       return true;
     }
     const client = getClient();
-    if (!client || !isOnline()) throw new PausedError('等待节点连接');
+    if (!client?.nodeId || !isOnline()) throw new PausedError('等待节点连接');
+    if (!task.nodeId) {
+      await patchTask(id, { nodeId: client.nodeId });
+      task = current(id);
+      if (!task) return true;
+    }
+    if (client.nodeId !== task.nodeId || signal.aborted) throw new PausedError('等待原电脑节点');
     if (!canUploadTaskNow(task)) {
       // Park this task on remote routes without blocking other tasks that opted into remote upload.
       await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
@@ -366,11 +384,7 @@ async function runTask(id: string): Promise<boolean> {
     return true;
   } catch (e) {
     if (e instanceof RetryError) return true;
-    if (e instanceof AlreadyCompletedError) {
-      await recoverCompleted(id);
-      resetRetryBackoff();
-      return true;
-    }
+
     if (e instanceof HoldError) {
       if (current(id)) await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
       return true;
@@ -478,7 +492,11 @@ async function ensureSession(id: string, client: ApiClient, signal: AbortSignal)
   if (task.uploadId) {
     try {
       const st = await client.uploadStatus(task.uploadId, signal);
-      if (st.status === 'completed') throw new AlreadyCompletedError(task.uploadId);
+      if (st.status === 'completed') {
+        if (!task.sha256) throw new Error('缺少文件校验信息，录像已保留');
+        await patchTask(id, { receivedChunks: st.received_chunks, status: 'completing' });
+        return;
+      }
       if (st.status === 'uploading') {
         await patchTask(id, {
           status: task.status === 'completing' ? 'completing' : 'uploading',
@@ -500,7 +518,7 @@ async function ensureSession(id: string, client: ApiClient, signal: AbortSignal)
         error: null,
       });
     } catch (e) {
-      if (e instanceof AlreadyCompletedError) throw e;
+
       const err = toApiError(e);
       if (!isSessionExpiredError(err)) throw err;
       // Session expired or gone on the Worker: clear stale state and start a fresh one below.
@@ -617,6 +635,7 @@ async function uploadMissingChunks(id: string, signal: AbortSignal): Promise<voi
     await streamRange(id, live.fileUri, position, length, shouldFeedHasher ? hasher : null, buffer, signal);
     const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, buffer);
     assertNotCancelled(id, signal);
+    if (!canUploadTaskNow(live)) throw new RemoteHoldError();
     const res = await liveClient.uploadChunk(uploadId, index, buffer, bytesToHex(new Uint8Array(digest)), signal);
     resetRetryBackoff();
 
@@ -662,10 +681,11 @@ async function complete(id: string, signal: AbortSignal): Promise<void> {
   await patchTask(id, { status: 'completing' });
   try {
     const res = await liveClient.completeUpload(task.uploadId, task.sha256, signal);
+    if (!res?.archived || res.upload_id !== task.uploadId || res.sha256 !== task.sha256 || !res.job_id || !res.space_id)
+      throw new Error('未确认电脑原片归档，手机录像已保留。请更新或检查电脑节点');
     await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
     missingRetries.delete(id);
     expiredRetries.delete(id);
-    // The Worker has verified the SHA-256 and owns the raw video now.
     await deleteCapture(task);
   } catch (e) {
     const err = toApiError(e);
@@ -688,38 +708,6 @@ async function complete(id: string, signal: AbortSignal): Promise<void> {
       });
     }
     throw err;
-  }
-}
-
-/**
- * The node finished this upload but we lost the /complete response (app killed mid-request).
- * Recover the job by title from GET /api/jobs; either way the local video is no longer needed.
- */
-async function recoverCompleted(id: string): Promise<void> {
-  const task = current(id);
-  if (!task) return;
-  let jobId: string | null = null;
-  let spaceId: string | null = null;
-  try {
-    const client = getClient();
-    if (client) {
-      const { jobs } = await client.listJobs({ limit: 50 });
-      const since = Date.parse(task.createdAt) - 60_000;
-      const match = jobs.find((j) => j.title === task.title && Date.parse(j.created_at) >= since);
-      if (match) {
-        jobId = match.job_id;
-        spaceId = match.space_id;
-      }
-    }
-  } catch {
-    // Best effort: the job card still shows up from GET /api/jobs.
-  }
-  await deleteCapture(task);
-  if (jobId) {
-    await patchTask(id, { status: 'completed', jobId, spaceId, error: null });
-  } else {
-    await deleteUploadTask(id);
-    uploadStore.set((prev) => ({ tasks: prev.tasks.filter((t) => t.id !== id) }));
   }
 }
 
@@ -755,10 +743,11 @@ export async function pauseTask(id: string): Promise<void> {
 
 export async function resumeTask(id: string): Promise<void> {
   const task = current(id);
-  if (!task || task.status === 'cancelled') return; // cancelled = discarded, the video is gone
+  if (!task || task.totalSize > UPLOAD_LIMITS.maxTotalSize || task.status === 'cancelled') return; // cancelled = discarded, the video is gone
   pauseRequested.delete(id);
   missingRetries.delete(id);
   expiredRetries.delete(id);
+  if (task.nodeId && getClient()?.nodeId !== task.nodeId) return;
   if (task.status === 'failed' || task.status === 'paused') {
     // Keep uploadId + receivedChunks: ensureSession() probes GET /api/uploads/{id} and continues
     // from the node's received set (or clears session state & opens a fresh session if expired).
@@ -771,7 +760,8 @@ export async function resumeTask(id: string): Promise<void> {
 /** One-time per-task override to upload immediately over a remote route (Tailscale / Tunnel). */
 export async function uploadNowRemote(id: string): Promise<void> {
   const task = current(id);
-  if (!task || task.status === 'cancelled' || task.status === 'completed') return;
+  if (!task || task.totalSize > UPLOAD_LIMITS.maxTotalSize || (task.nodeId && task.nodeId !== getClient()?.nodeId) ||
+      task.status === 'cancelled' || task.status === 'completed') return;
   pauseRequested.delete(id);
   missingRetries.delete(id);
   expiredRetries.delete(id);
@@ -817,21 +807,21 @@ export async function releaseTasksForJob(jobId: string): Promise<void> {
   for (const t of done) await removeTask(t.id);
 }
 
-/** Deletes `captures/*.mp4` that no live task references (crash leftovers, finished uploads). */
-async function sweepOrphanCaptures(tasks: UploadTask[]): Promise<void> {
-  try {
-    const info = await FileSystem.getInfoAsync(CAPTURE_DIR);
-    if (!info.exists || !info.isDirectory) return;
-    const keep = new Set(
-      tasks
-        .filter((t) => t.status !== 'completed' && t.status !== 'cancelled')
-        .map((t) => t.fileUri.slice(t.fileUri.lastIndexOf('/') + 1)),
-    );
-    for (const name of await FileSystem.readDirectoryAsync(CAPTURE_DIR)) {
-      if (!keep.has(name)) await FileSystem.deleteAsync(`${CAPTURE_DIR}${name}`, { idempotent: true });
-    }
-  } catch {
-    // Housekeeping only.
+/** A crash between moving the take and committing SQLite must never destroy an original. */
+async function recoverOrphanCaptures(tasks: UploadTask[]): Promise<void> {
+  const info = await FileSystem.getInfoAsync(CAPTURE_DIR);
+  if (!info.exists || !info.isDirectory) return;
+  const known = new Set(tasks.map(t => t.fileUri));
+  for (const name of await FileSystem.readDirectoryAsync(CAPTURE_DIR)) {
+    const uri = CAPTURE_DIR + name;
+    if (known.has(uri) || !/^[a-zA-Z0-9_-]+\.mp4$/i.test(name)) continue;
+    const stat = await FileSystem.getInfoAsync(uri);
+    if (!stat.exists || stat.isDirectory || !stat.size) continue;
+    await enqueueCapture({
+      sourceUri: uri, title: '待恢复录像 ' + name.slice(0, 8),
+      capturedAt: isoWithOffset(new Date(stat.modificationTime * 1000 || Date.now())),
+      extractAudio: false, preset: 'balanced', durationSec: 0, location: null, recovered: true,
+    });
   }
 }
 
@@ -849,7 +839,12 @@ export async function initUploadQueue(): Promise<void> {
     // stays as is: ensureSession() detects a session the node already completed.
     .map((t) => (t.status === 'uploading' || t.status === 'hashing' ? { ...t, status: 'pending' as const } : t));
   uploadStore.set({ tasks });
-  await sweepOrphanCaptures(tasks);
+  await recoverOrphanCaptures(tasks);
+  NetInfo.addEventListener(state => {
+    const previous = unmeteredWifi;
+    unmeteredWifi = state.type === 'wifi' && !!state.isConnected && state.details?.isConnectionExpensive === false;
+    if (unmeteredWifi && !previous) void pump();
+  });
   onNodeOnline(() => {
     resetRetryBackoff();
     void pump();
@@ -857,21 +852,7 @@ export async function initUploadQueue(): Promise<void> {
   onNodeUnpair(() => {
     resetRetryBackoff();
     for (const ctrl of activeControllers.values()) ctrl.abort();
-    // Stale upload sessions belong to the old node; clear uploadId/receivedChunks so pairing
-    // a new node starts fresh without 404/mismatch churn.
-    const toReset = uploadStore
-      .get()
-      .tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled' && (t.uploadId !== null || t.receivedChunks.length > 0));
-    for (const t of toReset) {
-      void patchTask(t.id, {
-        uploadId: null,
-        receivedChunks: [],
-        sha256: null,
-        hashedBytes: 0,
-        sha256State: null,
-        sha256Chunks: 0,
-      }).catch(() => undefined);
-    }
+    // Sessions belong to their original node and resume only when it reconnects.
   });
   onNodeHealthy(({ becameOnline, endpointChanged }) => {
     if (!hasAutoRetryablePausedTask()) return;

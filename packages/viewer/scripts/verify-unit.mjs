@@ -570,6 +570,41 @@ try {
       `spawns=${spawnsAfterFirst}->${spawnsAfterSecond}, count=${res1.data.count}`,
     );
   }
+  {
+    const { pickSplat } = await loadTsModule("src/viewer/picking.ts");
+    const { allocSplatData, computeBounds } = await loadTsModule("src/viewer/splat/splatData.ts");
+    const d = allocSplatData(1);
+    d.centers.set([0,0,-2]);
+    d.rotations[0] = 1;
+    d.scales.fill(.05);
+    d.colors[3] = 30;
+    d.bounds = computeBounds(d.centers, 1);
+    check("isolated low-opacity floater is not a pin surface", !pickSplat(d, [0,0,0],[0,0,-1]));
+    const { loadSpz } = await loadTsModule("src/viewer/splat/spzLoader.ts");
+    const raw = new Uint8Array(16+10*65);
+    const header = new DataView(raw.buffer);
+    header.setUint32(0,0x5053474e,true);
+    header.setUint32(4,3,true);
+    header.setUint32(8,10,true);
+    raw[12]=3; raw[13]=12; raw.fill(128,16);
+    const small = loadSpz(raw,{maxPoints:5,maxDegree:1});
+    check("mobile SPZ limits apply before output allocation", small.count===5 && small.shDegree===1 && small.sh.length===45);
+  }
+  {
+    const { resumeKey, ChunkedUpload } = await loadTsModule("src/api/uploader.ts");
+    const file = new File(["desk"], "desk.mp4", {lastModified:100});
+    const key = await resumeKey("node",file,{engine:"brush"});
+    check("resume fingerprint binds node and engine", key !== await resumeKey("other",file,{engine:"brush"}) &&
+      key !== await resumeKey("node",file,{engine:"gsplat"}));
+    const prev=globalThis.window;
+    const memory=new Map([[key,"upl_old"]]);
+    globalThis.window={localStorage:{getItem:k=>memory.get(k),removeItem:k=>memory.delete(k)}};
+    const api={baseUrl:"test",nodeId:"node",uploadStatus:async()=>({upload_id:"upl_old",status:"completed",total_size:4,chunk_size:1024,total_chunks:1,received_chunks:[0]}),
+      uploadComplete:async id=>({upload_id:id,job_id:"correct"})};
+    const done=await new ChunkedUpload(api,file,{engine:"brush"},()=>{}).start();
+    check("resumed committed web upload replays receipt",done.job_id==="correct"&&!memory.size);
+    globalThis.window=prev;
+  }
 } finally {
   for (const f of tmpFiles) {
     try {

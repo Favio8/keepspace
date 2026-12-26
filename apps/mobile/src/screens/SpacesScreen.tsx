@@ -11,6 +11,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
+  Modal,
   Animated,
   Easing,
   FlatList,
@@ -48,6 +50,8 @@ import {
   syncStore,
   type CancelHandle,
 } from '../services/syncService';
+import { renameSpace } from '../services/pinService';
+import { shareSpace } from '../services/shareSpace';
 import { uploadStore } from '../services/uploadQueue';
 import { useStore } from '../state/store';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
@@ -130,6 +134,17 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
 
   const [allItems, setAllItems] = useState<GalleryItem[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [editing, setEditing] = useState<GalleryItem | null>(null);
+  const [newTitle, setNewTitle] = useState('');
+  const manage = useCallback((item: GalleryItem) => {
+    if (!item.manifest) { showToast('请先下载此空间'); return; }
+    Alert.alert(item.title, '分享包包含模型、文字、环境音及照片。排除原片和空间定位坐标，照片本身可能包含位置。', [
+      {text: '取消', style: 'cancel'},
+      {text: '重命名', onPress: () => { setNewTitle(item.title); setEditing(item); }},
+      {text: '导出 ZIP', onPress: () => void shareSpace(item.id).catch(e =>
+        showToast('导出失败', {tone:'warn',detail: String(e)}))},
+    ]);
+  }, []);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   /** Stays true during the close animation so the box can fade out before unmounting. */
@@ -295,7 +310,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
       });
   }, []);
 
-  const activeUploads = useMemo(() => tasks.filter((t) => t.status !== 'cancelled'), [tasks]);
+  const activeUploads = useMemo(() => tasks.filter((t) => t.status !== 'cancelled' && (!node.creds || !t.nodeId || t.nodeId === node.creds.nodeId)), [tasks, node.creds]);
   const hasQueue = useMemo(
     () =>
       activeUploads.length > 0 ||
@@ -395,11 +410,12 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
           progress={mine && dl ? dl.progress : null}
           headers={headers}
           online={online}
+          onManage={manage}
           onPress={openItem}
         />
       );
     },
-    [cardWidth, dl, headers, online, openItem, sync.downloading, tiltValue],
+    [cardWidth, dl, headers, online, manage, openItem, sync.downloading, tiltValue],
   );
 
   const getItemLayout = useCallback(
@@ -465,6 +481,22 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
         </View>
       </View>
 
+      <Modal transparent animationType="fade" visible={!!editing} onRequestClose={() => setEditing(null)}>
+        <View style={styles.modalShade}>
+          <View style={styles.modalForm}>
+            <Text style={type.title}>重命名空间</Text>
+            <TextInput style={styles.titleField} value={newTitle} onChangeText={setNewTitle}
+              maxLength={60} autoFocus selectTextOnFocus accessibilityLabel="空间标题" />
+            <View style={styles.topActions}>
+              <Pressable style={styles.iconBtn} onPress={() => setEditing(null)}><Text>取消</Text></Pressable>
+              <Pressable style={styles.emptyCta} onPress={() => {
+                if (editing) void renameSpace(editing.id, newTitle).then(() => setEditing(null),
+                  e => Alert.alert('保存失败', String(e)));
+              }}><Text style={styles.emptyCtaText}>保存</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
       <FlatList
         key={numColumns}
         data={items}
@@ -502,6 +534,9 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
 }
 
 const styles = StyleSheet.create({
+  modalShade: {flex:1, backgroundColor:'rgba(0,0,0,0.42)', alignItems:'center',justifyContent:'center',padding:24},
+  modalForm: {width:'100%',maxWidth:420,padding:22,backgroundColor:colors.card,borderRadius:radius.lg,gap:16},
+  titleField: {...type.body,borderBottomWidth:1,borderColor:colors.border,minHeight:44},
   root: { flex: 1, backgroundColor: colors.paper },
   pressed: { opacity: 0.88, transform: [{ scale: 0.97 }] },
   topBar: {

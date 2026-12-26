@@ -10,6 +10,7 @@
  * - Off-thread SPZ/PLY/SPLAT decoding + 16-bit cache-friendly radix sort (zero first-frame flash).
  * 纯原生 WebGL2 查看器内核：桌面控制台与嵌入式 WebView 共用；零空闲 rAF、零重分配子视口 HDR DRS。
  */
+import { deviceBudget } from "./splat/splatData";
 import { stripVaultSig } from "../api/hmac";
 import type { CameraPose, LoadSpacePayload, MemoryPin, Vec3, ViewerErrorCode, ViewerMode } from "../bridge/protocol";
 import { AudioController } from "./audioController";
@@ -49,7 +50,7 @@ export interface ViewerEvents {
  * Internal superset of the CONTRACTS `LoadSpacePayload`: `splatBytes` carries a binary
  * assembled by the chunked `__ksStream*` receiver (never part of the bridge wire format).
  */
-export type LoadSpaceRequest = LoadSpacePayload & { splatBytes?: Uint8Array };
+export type LoadSpaceRequest = LoadSpacePayload & { splatBytes?: Uint8Array; coordinateFrame?: string | null };
 
 interface DisjointTimerQueryExt {
   TIME_ELAPSED_EXT: number;
@@ -103,6 +104,8 @@ export class ViewerEngine {
   private loaded: { spaceId: string; splatUrl: string; info: LoadedInfo } | null = null;
   /** Identity of an in-flight download/decode, kept separate from `loaded`. */
   private inFlightTarget: { spaceId: string; splatUrl: string; freshBinary: boolean } | null = null;
+  private pendingPayload: LoadSpaceRequest | null = null;
+  private currentFrame?: string | null;
   private initialCamera: CameraPose | null = null;
   private audioKey: string | null = null;
   private _mode: ViewerMode = "orbit";
@@ -226,7 +229,8 @@ export class ViewerEngine {
   }
 
   private static fullRatio(): number {
-    return Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    const limit = deviceBudget();
+    return Math.min(window.devicePixelRatio || 1, !limit ? MAX_PIXEL_RATIO : limit.maxPoints <= 250000 ? 1 : 1.5);
   }
 
   private wake(): void {
@@ -270,9 +274,12 @@ export class ViewerEngine {
     const splatKey = stripVaultSig(p.splatUrl);
     const sameLoaded = this.mesh !== null && this.loaded?.spaceId === p.spaceId && stripVaultSig(this.loaded.splatUrl) === splatKey && !freshBinary;
     const sameInFlight = this.inFlightTarget !== null && this.inFlightTarget.spaceId === p.spaceId && stripVaultSig(this.inFlightTarget.splatUrl) === splatKey && !freshBinary && !this.inFlightTarget.freshBinary;
-    this.initialCamera = p.initialCamera;
-    this.setPins(p.pins);
-    this.pins.setDraft(null);
+    const hotSwap = opts.keepView === true && this.mesh !== null && this.loaded?.spaceId === p.spaceId;
+    if (!hotSwap || sameLoaded) {
+      this.initialCamera = p.initialCamera;
+      this.setPins(p.pins);
+      if (!sameLoaded) this.pins.setDraft(null);
+    }
     const hasAudioSource = Boolean(p.ambientAudioUrl || p.ambientAudioBase64);
     const audioKey = `${p.spaceId}|${stripVaultSig(p.ambientAudioUrl)}|${p.ambientAudioBase64 ? p.ambientAudioBase64.length : 0}`;
     if (audioKey !== this.audioKey) {
@@ -291,8 +298,11 @@ export class ViewerEngine {
       if (poseIsUsable(p.initialCamera, this.mesh!.data.bounds)) this.extendReference(p.initialCamera);
       return;
     }
-    if (sameInFlight) return;
-    const hotSwap = opts.keepView === true && this.mesh !== null && this.loaded?.spaceId === p.spaceId;
+    if (sameInFlight) {
+      this.pendingPayload = p;
+      return;
+    }
+    this.pendingPayload = p;
 
     const token = ++this.loadToken;
     this.loadAbort?.abort();
@@ -306,6 +316,7 @@ export class ViewerEngine {
       this.rig.clearSceneBounds();
       if (poseIsUsable(p.initialCamera, null)) this.rig.setPose(p.initialCamera);
     }
+    const resetView = !hotSwap || p.coordinateFrame !== this.currentFrame;
     this.events.onLoadStart?.(p.spaceId);
     try {
       const source: SplatSource = { url: p.splatUrl };
@@ -320,7 +331,41 @@ export class ViewerEngine {
       if (token !== this.loadToken) return;
       if (!this.gl) throw new Error("WebGL2 is not available on this device");
       const mesh = new SplatMesh(this.gl, data, this.maxTextureSize);
-      if (hotSwap) this.disposeMesh();
+      if (hotSwap) {
+        try {
+          mesh.prepare(this.rig.camera);
+          if (!mesh.hasSorted) await new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(timer);
+              abort.signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              done();
+            }, 2500);
+            abort.signal.addEventListener("abort", done, { once: true });
+            mesh.onSortApplied = done;
+          });
+          if (token !== this.loadToken) { mesh.dispose(); return; }
+          if (!mesh.hasSorted || this.gl.isContextLost()) throw new Error("模型尚未就绪，保留原模型");
+          // Submit a validation draw with writes masked, retaining the previous mesh on a GPU error.
+          this.gl.colorMask(false, false, false, false);
+          try {
+            mesh.render(this.rig.camera, this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
+          } finally {
+            this.gl.colorMask(true, true, true, true);
+          }
+          if (this.gl.getError() !== this.gl.NO_ERROR) throw new Error("显存不足，保留原模型");
+        } catch (error) {
+          mesh.dispose();
+          throw error;
+        }
+        this.disposeMesh();
+        const next = this.pendingPayload ?? p;
+        this.initialCamera = next.initialCamera;
+        this.setPins(next.pins);
+        this.pins.setDraft(null);
+      }
       mesh.onSortApplied = () => {
         if (this.mesh === mesh && this.pendingFade) {
           this.pendingFade = false;
@@ -345,9 +390,11 @@ export class ViewerEngine {
       const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
         ? this.initialCamera
         : CameraRig.poseForBounds(data.bounds);
-      if (!hotSwap) this.rig.setReferenceDistance(poseDistance(pose));
+      this.currentFrame = p.coordinateFrame;
+      if (resetView) this.rig.setReferenceDistance(poseDistance(pose));
       this.rig.setSceneBounds(data.bounds);
       this.pins.sceneRadius = data.bounds.radius;
+      if (hotSwap && resetView) this.rig.setPose(pose);
       if (!hotSwap) {
         this.rig.setPose(pose);
         this.rig.playIntro();
@@ -381,14 +428,13 @@ export class ViewerEngine {
       this.events.onLoaded?.(info);
     } catch (err) {
       if (token !== this.loadToken || isAbortError(err)) return;
-      this.loaded = null;
-      if (hotSwap) this.disposeMesh();
+      if (!hotSwap) this.loaded = null;
       const message = err instanceof Error ? err.message : String(err);
       this.events.onError?.("ERR_LOAD_FAILED", message, true);
       if (opts.rethrow) throw err;
     } finally {
       if (this.loadAbort === abort) this.loadAbort = null;
-      if (token === this.loadToken) this.inFlightTarget = null;
+      if (token === this.loadToken) { this.inFlightTarget = null; this.pendingPayload = null; }
     }
   }
 
@@ -401,6 +447,7 @@ export class ViewerEngine {
     this.disposeMesh();
     this.loaded = null;
     this.inFlightTarget = null;
+    this.pendingPayload = null;
     this.initialCamera = null;
     this.fade = null;
     this.pendingFade = false;

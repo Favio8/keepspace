@@ -3,13 +3,23 @@ services:
     build:
       context: .
       dockerfile: apps/worker/Dockerfile
+      args:
+        NODE_IMAGE: "${NODE_IMAGE:-node:22-slim}"
+        PYTHON_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"
     container_name: keepspace-worker
     restart: unless-stopped
+    stop_grace_period: 40s
+    user: "${KEEPSPACE_UID:-10001}:${KEEPSPACE_GID:-10001}"
     ports:
       - "${PORT:-8787}:8787"
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
+      ADVERTISED_HOST: "${ADVERTISED_HOST:-}"
+      ADVERTISED_PORT: "${PORT:-8787}"
+      SFM_ALLOW_PARTIAL: "${SFM_ALLOW_PARTIAL:-true}"
+      SFM_MIN_REGISTRATION_RATIO: "${SFM_MIN_REGISTRATION_RATIO:-0.60}"
+      COLAB_ENABLED: "false"
       # Docker image ships Python + FFmpeg (MockEngine ready out of the box).
       # Avoid inheriting host Windows paths (e.g. C:\...\COLMAP.bat) from root .env.
       RECONSTRUCTION_ENGINE: "${DOCKER_RECONSTRUCTION_ENGINE:-mock}"

@@ -73,6 +73,7 @@ class FrameExtractionResult:
     selected_frames: list[Path]
     cover_path: Path | None
     ambient_audio_path: Path | None
+    timestamps: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -83,6 +84,7 @@ class PoseEstimationResult:
     total_images: int
     initial_camera: CameraPose = field(default_factory=lambda: DEFAULT_CAMERA.model_copy(deep=True))
     alignment: Any = None
+    registered_frame: str | None = None
 
 
 @dataclass
@@ -178,6 +180,8 @@ class JobContext:
         settings: Settings,
         on_progress: ProgressCallback | None = None,
     ) -> None:
+        self.capture_id: str | None = None
+        self.raw_sha256: str | None = None
         self.job_id = job_id
         self.space_id = space_id
         self.title = title
@@ -264,11 +268,14 @@ class JobContext:
         line = f"[{stamp}] {message}"
         with self._lock:
             self._log_tail.append(line)
-            if stream is None:
-                with self.log_path.open("a", encoding="utf-8") as handle:
-                    handle.write(line + "\n")
-            else:
-                stream.write(line + "\n")
+            try:
+                if stream is None:
+                    with self.log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                else:
+                    stream.write(line + "\n")
+            except OSError:
+                pass  # Terminal state still needs to reach SQLite.
             tail_copy = list(self._log_tail)
             stage = self._current_stage
             prog = self._current_progress

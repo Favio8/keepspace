@@ -662,6 +662,8 @@
   left: 50%;
   bottom: 104px;
   width: min(760px, calc(100% - 64px));
+  max-height: calc(100% - 140px);
+  overflow: auto;
   transform: translateX(-50%);
   animation: ks-drawer 260ms var(--ease);
 }

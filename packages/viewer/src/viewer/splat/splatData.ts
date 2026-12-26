@@ -211,3 +211,18 @@ export function maxScaleAt(data: SplatData, i: number): number {
   const s = data.scales;
   return Math.max(s[i * 3] ?? 0, s[i * 3 + 1] ?? 0, s[i * 3 + 2] ?? 0);
 }
+
+
+export interface DecodeBudget {
+  maxPoints: number;
+  maxDegree: ShDegree;
+}
+
+/** Mobile WebViews get a bounded working set even for desktop-quality archives. */
+export function deviceBudget(): DecodeBudget | undefined {
+  if (typeof navigator === "undefined" || !/Android|iPhone|iPad/i.test(navigator.userAgent)) return;
+  const ram = (navigator as Navigator & {deviceMemory?: number}).deviceMemory ?? 4;
+  if (ram <= 2) return {maxPoints: 250000, maxDegree: 1};
+  if (ram <= 4) return {maxPoints: 500000, maxDegree: 2};
+  return {maxPoints: 650000, maxDegree: 3};
+}

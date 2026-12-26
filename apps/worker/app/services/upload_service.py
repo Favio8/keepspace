@@ -29,6 +29,7 @@ from app.schemas import (
     UploadStatusResponse,
 )
 from app.services.job_runner import JobRunner
+from app.services.captures import archive, read_capture
 from app.storage import replace_file, storage_lock
 from app.vault import generate_space_id
 
@@ -162,6 +163,7 @@ class UploadService:
             datetime.now().astimezone() + timedelta(hours=self.settings.upload_ttl_hours)
         ).isoformat(timespec="seconds")
 
+        self.settings.check_engine_choice(req.engine)
         engine_name = req.engine or self.settings.reconstruction_engine
         self.db.create_upload(
             {
@@ -405,7 +407,19 @@ class UploadService:
             if result:
                 if req.sha256 and req.sha256.strip().lower() != result["sha256"]:
                     raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
-                return UploadCompleteResponse(**result, status="QUEUED")
+                try:
+                    _, source = read_capture(self.settings.resolved_vault_dir, result["job_id"])
+                    with source.open("rb") as handle:
+                        archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
+                except (KeepSpaceError, OSError):
+                    try:
+                        manifest = self.job_runner.vault.read_manifest(result["space_id"])
+                        source = self.job_runner.vault.resolve_vault_file(result["space_id"], manifest.assets.raw_video or "")
+                        with source.open("rb") as handle:
+                            archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
+                    except (KeepSpaceError, OSError):
+                        archived = False
+                return UploadCompleteResponse(**result, status="QUEUED", archived=archived)
         if rec["status"] != "uploading":
             raise KeepSpaceError(
                 code="ERR_INVALID_PAYLOAD",
@@ -500,6 +514,12 @@ class UploadService:
         merged_final.parent.mkdir(parents=True, exist_ok=False)
         try:
             replace_file(merged_tmp, merged_final)
+            archive(self.settings.resolved_vault_dir, merged_final, {
+                "capture_id": job_id, "space_id": space_id, "upload_id": upload_id,
+                "sha256": actual_sha256, "title": rec["title"], "captured_at": rec["captured_at"],
+                "location": location, "engine": rec["engine"], "preset": rec["preset"],
+                "extract_audio": rec["extract_audio"],
+            })
             self.job_runner.submit_upload_job(
                 job_id=job_id,
                 space_id=space_id,
@@ -518,6 +538,7 @@ class UploadService:
             raise
         shutil.rmtree(upload_dir, ignore_errors=True)
         return UploadCompleteResponse(
+            archived=True,
             upload_id=upload_id,
             job_id=job_id,
             space_id=space_id,

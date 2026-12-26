@@ -1,3 +1,4 @@
+import type { DecodeBudget } from "./splatData";
 /**
  * Inline decode worker (bundled as a Blob via `?worker&inline`, zero network fetch).
  * Offloads SPZ (fflate gunzip + dequantize), PLY, and .splat decoding off the main thread
@@ -13,6 +14,7 @@ import { loadSpz } from "./spzLoader";
 
 export interface DecodeRequest {
   id: number;
+  budget?: DecodeBudget;
   format: SplatFormat;
   buffer: ArrayBuffer;
 }
@@ -30,9 +32,9 @@ interface WorkerScope {
 const scope = self as unknown as WorkerScope;
 
 scope.onmessage = (event) => {
-  const { id, format, buffer } = event.data;
+  const { id, format, buffer, budget } = event.data;
   try {
-    const data = format === "ply" ? loadPly(buffer) : format === "spz" ? loadSpz(buffer) : loadSplatFile(buffer);
+    const data = format === "ply" ? loadPly(buffer, budget) : format === "spz" ? loadSpz(buffer, budget) : loadSplatFile(buffer, budget);
     const transfer: Transferable[] = [
       data.centers.buffer,
       data.scales.buffer,

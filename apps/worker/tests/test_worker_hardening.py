@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import logging
-import math
-import os
 import sqlite3
 import struct
 import threading
@@ -21,26 +18,38 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from PIL import Image
-from pydantic import ValidationError
-
-from app import media, pairing, remote_access as remote
+from app import pairing
+from app import remote_access as remote
 from app.config import Settings
-from app.engines import brush_engine, colab_engine as cloud, exporter, filters, remote_gsplat_train as rtrain
-from app.engines.base import EngineError, FrameExtractionResult, JobContext, PoseEstimationResult, TrainingResult
+from app.engines import brush_engine, exporter, filters
+from app.engines import colab_engine as cloud
+from app.engines import remote_gsplat_train as rtrain
+from app.engines.base import (
+    FrameExtractionResult,
+    JobContext,
+    PoseEstimationResult,
+    TrainingResult,
+)
 from app.engines.spz import (
     SPZ_MAGIC,
     GaussianCloud,
     convert_npz_to_spz,
-    convert_ply_to_spz,
     prune_and_canonicalize,
     read_gaussian_npz,
-    read_gaussian_ply,
 )
 from app.main import create_app
 from app.schemas import CameraPose, UploadCompleteRequest, UploadInitRequest
-from app.services import job_runner, upload_service
-from tests.conftest import auth_headers, make_settings, poll_job, upload_payload, worker_client
+from app.services import job_runner
+from PIL import Image
+from pydantic import ValidationError
+
+from tests.conftest import (
+    auth_headers,
+    make_settings,
+    poll_job,
+    upload_payload,
+    worker_client,
+)
 from tests.test_pipeline_resilience import context
 from tests.test_worker_transactions import seed
 
@@ -196,7 +205,7 @@ def test_same_engine_reconstruct_updates_camera_and_cover_while_preview_preserve
 
 
 def test_recordings_cleanup_on_submit_failure_and_startup_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """W-P0-3: Failed submit cleans recording; explicit startup sweeps CANCELLED & hash-matched COMPLETED, preserving FAILED, mismatched COMPLETED, untracked/AC-01, and lazy-start recordings."""
+    """W-P0-3: Failed submit cleans recording; explicit startup preserves CANCELLED and sweeps hash-matched COMPLETED, preserving FAILED, mismatched COMPLETED, untracked/AC-01, and lazy-start recordings."""
     cfg = make_settings(tmp_path)
     app = create_app(cfg)
     svc = app.state.upload_service
@@ -222,7 +231,7 @@ def test_recordings_cleanup_on_submit_failure_and_startup_sweep(tmp_path: Path, 
     assert (rec_root / "job_cancelled_lazy" / "input.mp4").read_bytes() == b"cancel"
     app.state.job_runner.shutdown()
 
-    # 2. Explicit startup sweeps CANCELLED and verified COMPLETED, while keeping FAILED, mismatched COMPLETED, and untracked recordings
+    # 2. Explicit startup retains CANCELLED and sweeps verified COMPLETED, while keeping FAILED, mismatched COMPLETED, and untracked recordings
     for jid, sid, status in (
         ("job_cancelled", "s1", "CANCELLED"),
         ("job_failed", "s1", "FAILED"),
@@ -247,8 +256,8 @@ def test_recordings_cleanup_on_submit_failure_and_startup_sweep(tmp_path: Path, 
     (mismatch_raw / "capture.mp4").write_bytes(b"corrupted_bytes!")
 
     with worker_client(app):
-        assert not (rec_root / "job_cancelled").exists()
-        assert not (rec_root / "job_cancelled_lazy").exists()
+        assert (rec_root / "job_cancelled").exists()
+        assert (rec_root / "job_cancelled_lazy").exists()
         assert not (rec_root / "job_done_match").exists()
         assert (rec_root / "job_done_mismatch" / "input.mp4").read_bytes() == b"real_video_bytes"
         assert (rec_root / "job_failed" / "input.mp4").read_bytes() == b"real_video_bytes"

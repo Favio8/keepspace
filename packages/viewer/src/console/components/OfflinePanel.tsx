@@ -40,7 +40,7 @@ export function OfflinePanel({ conn, error, baseUrl, desktop, desktopState, onRe
   const [base, setBase] = useState(displayUrl);
   const normalized = normalizeBaseUrl(base);
   const unauthorized = conn === "unauthorized";
-  const desktopStarting = desktop && desktopState?.status === "starting" && conn === "connecting";
+  const desktopStarting = desktop && conn === "connecting" && (desktopState?.status === "starting" || (!desktopState && isLoopbackUrl(displayUrl)));
   const desktopError = desktop && desktopState?.status === "error";
   const displayError = desktopError ? (desktopState?.message ?? error) : error;
   const portNote = desktop && desktopState?.port ? `端口 ${desktopState.port}` : "默认端口 8787";

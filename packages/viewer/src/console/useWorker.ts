@@ -187,7 +187,7 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
   const refreshJobs = useCallback(async () => {
     const gen = baseGen.current;
     try {
-      const list = await api.listJobs(20);
+      const list = await api.listJobs(200);
       if (gen !== baseGen.current) return;
       const seeded = seededRef.current;
       let stageChanged = false;

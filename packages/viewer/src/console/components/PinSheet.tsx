@@ -18,7 +18,7 @@ interface EditorProps {
   canUpload: boolean;
   photoUrl(path: string): string;
   onUploadPhoto(file: File): Promise<string>;
-  onSave(pin: MemoryPin): Promise<void>;
+  onSave(pin: MemoryPin, base?: MemoryPin): Promise<void>;
   onClose(): void;
   /** Reports whether the draft differs from what was opened (unsaved-changes guard). */
   onDirtyChange?(dirty: boolean): void;
@@ -27,6 +27,7 @@ interface EditorProps {
 const samePhotos = (a: string[], b: string[]): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
 export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhoto, onSave, onClose, onDirtyChange }: EditorProps): JSX.Element {
+  const opened = useRef(initial ?? undefined);
   const [title, setTitle] = useState(initial?.title ?? "");
   const [note, setNote] = useState(initial?.note ?? "");
   const [photos, setPhotos] = useState<string[]>(initial?.photos ?? []);
@@ -112,7 +113,7 @@ export function PinEditor({ initial, position, canUpload, photoUrl, onUploadPhot
         note: note.slice(0, 2000),
         photos: photosRef.current,
         created_at: initial?.created_at ?? isoWithOffset(),
-      });
+      }, opened.current);
     } catch (err) {
       if (aliveRef.current) {
         setError(err instanceof Error ? err.message : String(err));

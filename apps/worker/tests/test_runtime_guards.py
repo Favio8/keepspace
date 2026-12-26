@@ -137,7 +137,7 @@ def test_shutdown_signals_colab_before_http_drain(tmp_path, monkeypatch):
             assert cleaning.wait(1) and time.monotonic() - before < 2
         finally:
             release.set()
-    assert runner.get_job("job_test").status == "CANCELLED"
+    assert runner.get_job("job_test").error_code == "ERR_WORKER_STOPPED"
 
 
 def test_http_drain_timeout(monkeypatch, tmp_path):
@@ -264,7 +264,7 @@ def test_vault_locked_delete_and_deferred_sweep(tmp_path, monkeypatch):
     for name in (".deleting-crashed", ".export-crashed", ".other"):
         (space.parent / name).mkdir()
     with worker_client(app, headers=auth_headers()) as client:
-        assert {p.name for p in space.parent.iterdir()} == {"room", ".other"}
+        assert {p.name for p in space.parent.iterdir()} == {"room", ".other", ".keepspace.lock"}
         with monkeypatch.context() as patch:
             patch.setattr(Path, "rename", Mock(side_effect=PermissionError()))
             result = client.delete("/api/spaces/room")
@@ -275,7 +275,7 @@ def test_vault_locked_delete_and_deferred_sweep(tmp_path, monkeypatch):
             assert client.delete("/api/spaces/room").status_code == 200
             assert not space.exists() and list(space.parent.glob(".deleting-*"))
     with worker_client(app):
-        assert [p.name for p in space.parent.iterdir()] == [".other"]
+        assert {p.name for p in space.parent.iterdir()} == {".other", ".keepspace.lock"}
 
 
 def test_upload_expiry_without_sweep(tmp_path):

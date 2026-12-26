@@ -6,7 +6,7 @@
  *                dirty pins          -> GET /api/spaces/{id}, merge by pin.id with the local
  *                                       change log (pin_changes), then PATCH /api/spaces/{id}/pins
  *                dirty camera/meta   -> PATCH /api/spaces/{id}
- *                A 404 (space deleted on the Desktop) drops that space's pending queue and the
+ *                A 404 keeps the pending edits and reports a per-space error. The
  *                run continues; it can never block the other spaces or the pull.
  *  pull (second): GET /api/spaces -> for each space, GET /api/spaces/{id}; always refresh the
  *                 lightweight metadata (manifest.json, cover, ambient audio, pin photos), and
@@ -59,6 +59,8 @@ import {
   type SpaceSummary,
 } from '../types/contracts';
 import type { GalleryItem, PendingSyncRow } from '../types/local';
+import { Sha256 } from '../utils/sha256';
+import { decodeBase64Into } from '../utils/base64';
 import { randomId } from '../utils/ids';
 import {
   clearAttachmentRemaps,
@@ -73,7 +75,7 @@ import { releaseTasksForJob, uploadStore } from './uploadQueue';
 export { recordAttachmentRemap, resolveAttachmentRemap, withSpaceLock };
 
 /** Splats up to this size are mirrored automatically during pull (all real `.spz` files are 2–12 MB). */
-export const AUTO_SPLAT_MAX_BYTES = 35 * 1024 * 1024;
+export const AUTO_SPLAT_MAX_BYTES = 32 * 1024 * 1024;
 /** Pending attachment rows not referenced by any pin are dropped only after this grace period. */
 const STALE_PENDING_MS = 2 * 60 * 1000;
 /** Rough lower bound for an SH-degree-0 binary PLY when the node does not report a size. */
@@ -268,9 +270,11 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
     let progressed = 0;
     for (const row of rows) {
       const manifest = await readManifest(spaceId);
-      const referenced = manifest?.pins.some((p) => p.photos.includes(row.localPath)) ?? false;
+      if (!manifest) throw new Error('本地空间暂不可读，待上传照片已保留');
+      const referenced = manifest.pins.some((p) => p.photos.includes(row.localPath));
       const uri = spaceFileUri(spaceId, row.localPath);
       if (!(await fileExists(uri))) {
+        if (referenced) throw new Error('待上传照片暂不可读，已保留照片引用');
         await removePendingAttachment(spaceId, row.localPath);
         continue;
       }
@@ -284,7 +288,8 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
       const filename = row.localPath.split('/').pop() ?? 'photo.jpg';
       const res = await client.uploadAttachment(spaceId, uri, filename, mimeFor(filename));
       await withSpaceLock(spaceId, async () => {
-        if (res.path !== row.localPath && isSafeRelativePath(res.path)) {
+        if (!isSafeRelativePath(res.path) || !res.path.startsWith('attachments/')) throw new Error('照片未确认归档');
+        if (res.path !== row.localPath) {
           // Align the local file name with the Worker's canonical path, record the remap so any
           // in-flight pin edit holding the old path does not delete or break it, then rewrite pins.
           if (await fileExists(uri)) {
@@ -310,29 +315,37 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
 }
 
 async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<boolean> {
-  const manifest = await readManifest(spaceId);
-  if (!manifest) return true;
-  // Never push pins that still reference an un-uploaded local attachment path.
-  const pendingAtts = new Set((await listPendingAttachments(spaceId)).map((r) => r.localPath));
-  if (pendingAtts.size > 0 && manifest.pins.some((p) => p.photos.some((ph) => pendingAtts.has(ph)))) {
-    return false;
-  }
-  const logged = await listPinChanges(spaceId);
-  const pushRev = Math.max(row.rev, ...logged.map((c) => c.rev));
-  // Dirty flags written by an older build have no change log: treat every local pin as edited,
-  // which keeps both sides' pins (union) instead of dropping Desktop-added ones.
-  const changes =
-    logged.length > 0
-      ? changeMap(logged)
-      : new Map<string, PinChangeOp>(manifest.pins.map((p) => [p.id, 'upsert'] as const));
-  const remote = await client.getSpace(spaceId);
-  const merged = mergePins(manifest.pins, remote.pins, changes);
-  const res = await client.patchPins(spaceId, { pins: merged });
+  const snapshot = await withSpaceLock(spaceId, async () => {
+    const manifest = await readManifest(spaceId);
+    if (!manifest) throw new Error('本地空间暂不可读，已保留待同步修改');
+    const pending = new Set((await listPendingAttachments(spaceId)).map(a => a.localPath));
+    if (manifest.pins.some(p => p.photos.some(ph => pending.has(ph)))) return null;
+    const log = await listPinChanges(spaceId);
+    const pushRev = Math.max(row.rev, ...log.map(c => c.rev));
+    const ids = log.length ? log.map(c => c.pinId) : manifest.pins.map(p => p.id);
+    const changes = ids.map(id => ({
+      id, source_frame: manifest.unplaced_pins?.[id] ?? manifest.coordinate_frame_id ?? 'legacy',
+      before: manifest.base_pins?.find(p => p.id === id) ?? null,
+      after: manifest.pins.find(p => p.id === id) ?? null,
+    }));
+    return { pushRev, changes };
+  });
+  if (!snapshot) return false;
+  const { pushRev, changes } = snapshot;
+  const submit = async () => {
+    const remote = await client.getSpace(spaceId);
+    if (remote.revision === undefined) throw new Error('请更新电脑节点以安全合并修改');
+    return client.patchPins(spaceId, { changes, base_revision: remote.revision });
+  };
+  const res = await submit().catch(e => {
+    if (toApiError(e).code === 'ERR_REVISION_CONFLICT') return submit();
+    throw e;
+  });
 
   // Mirror what the node stored, re-applying only edits made while this push was in flight.
   await withSpaceLock(spaceId, async () => {
     const later = (await listPinChanges(spaceId)).filter((c) => c.rev > pushRev);
-    await updateManifest(spaceId, (m) => ({ ...m, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
+    await updateManifest(spaceId, (m) => ({ ...m, revision: res.revision, unplaced_pins: res.unplaced_pins, base_pins: res.pins, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
     await clearPinChanges(spaceId, pushRev);
   });
   return true;
@@ -343,20 +356,32 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
   let pushed = await pushAttachments(client, spaceId);
   const manifest = await readManifest(spaceId);
   if (!manifest) {
-    // The local copy is gone (cache cleared): nothing left to push, don't keep it dirty forever.
-    await clearAllForSpace(spaceId);
-    return pushed;
+    throw new Error('无法读取本地空间，待同步修改已保留');
   }
   for (const row of rows) {
     if (row.kind === 'pins') {
       const ok = await pushPins(client, spaceId, row);
       if (!ok) continue;
-    } else if (row.kind === 'camera') {
-      const latest = (await readManifest(spaceId)) ?? manifest;
-      await client.patchSpace(spaceId, { initial_camera: latest.initial_camera });
     } else {
-      const latest = (await readManifest(spaceId)) ?? manifest;
-      await client.patchSpace(spaceId, { title: latest.title, location: latest.location });
+      const latest = await withSpaceLock(spaceId, () => readManifest(spaceId));
+      if (!latest) throw new Error('本地空间不可读');
+      const remote = await client.getSpace(spaceId);
+      const camera = row.kind === 'camera';
+      const base = camera ? latest.base_camera : latest.base_title;
+      const target = camera ? latest.initial_camera : latest.title;
+      const current = camera ? remote.initial_camera : remote.title;
+      if (camera && (remote.coordinate_frame_id ?? null) !== (latest.coordinate_frame_id ?? null))
+        throw new Error('空间已重建，旧视角保留在手机，需选择同步版本');
+      if (!sameJson(current, target) && !sameJson(current, base) &&
+          (base !== undefined || remote.revision !== latest.revision))
+        throw new Error('电脑和手机都修改了' + (camera ? '视角' : '标题') + '，请在节点设置中选择同步版本');
+      const saved = sameJson(current, target) ? remote : await client.patchSpace(spaceId, {
+        base_revision: remote.revision, ...(camera ? {initial_camera: latest.initial_camera} : {title: latest.title}),
+      });
+      await withSpaceLock(spaceId, () => updateManifest(spaceId, m => ({
+        ...m, revision: saved.revision,
+        ...(camera ? {base_camera: saved.initial_camera} : {base_title: saved.title}),
+      })));
     }
     await clearDirty(spaceId, row.kind, row.rev);
     pushed += 1;
@@ -368,16 +393,15 @@ export interface PushResult {
   pushed: number;
   /** Human-readable, non-fatal per-space failures (the space stays dirty and is retried). */
   failures: string[];
-  /** Spaces whose pending edits were dropped because the node no longer has them (404). */
-  dropped: string[];
 }
 
 export async function pushDirty(client: ApiClient): Promise<PushResult> {
   const rows = await listPendingSync();
   const spaces = new Set<string>(rows.map((r) => r.spaceId));
   for (const id of await dirtySpaceIds()) spaces.add(id);
-  const result: PushResult = { pushed: 0, failures: [], dropped: [] };
+  const result: PushResult = { pushed: 0, failures: [] };
   for (const spaceId of spaces) {
+    if (!client.owns(spaceId)) continue;
     try {
       result.pushed += await pushSpace(
         client,
@@ -388,9 +412,7 @@ export async function pushDirty(client: ApiClient): Promise<PushResult> {
       const fatal = handleAbortableSyncError(e);
       if (fatal) throw fatal;
       if (isNotFound(e)) {
-        await clearAllForSpace(spaceId);
-        result.dropped.push(spaceId);
-        console.warn(`[sync] space "${spaceId}" no longer exists on the node (404); dropped its pending edits`);
+        result.failures.push(spaceId + '：电脑暂时找不到该空间，已保留本地修改');
         continue;
       }
       const title = (await readManifest(spaceId).catch(() => null))?.title ?? spaceId;
@@ -439,6 +461,7 @@ async function download(
   destUri: string,
   onProgress?: (p: TransferProgress) => void,
   cancel?: CancelToken,
+  digest?: string | null,
 ): Promise<void> {
   const tmp = `${destUri}.${randomId('dl')}.part`;
   const dir = destUri.slice(0, destUri.lastIndexOf('/') + 1);
@@ -498,12 +521,27 @@ async function download(
     if (expectedLen !== null && !hasNonIdentityEncoding(res.headers) && actualSize !== expectedLen) {
       throw new ApiError(0, 'ERR_DOWNLOAD_FAILED', `下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`);
     }
+    if (digest) {
+      const hash = new Sha256();
+      const buf = new Uint8Array(512 * 1024);
+      for (let position = 0; position < actualSize; position += buf.length) {
+        if (cancel?.cancelled) throw new DownloadCancelledError();
+        const length = Math.min(actualSize - position, buf.length);
+        const data = await FileSystem.readAsStringAsync(tmp, {
+          encoding: FileSystem.EncodingType.Base64, position, length,
+        });
+        if (decodeBase64Into(data, buf, 0) !== length) throw new Error('模型读取不完整');
+        hash.update(buf.subarray(0, length));
+      }
+      if (hash.digestHex() !== digest) throw new Error('模型校验失败，已保留旧版本');
+    }
+    if (cancel?.cancelled) throw new DownloadCancelledError();
     try {
       // Android rename(2) atomically replaces destUri; fall back to delete+move where refused.
       await FileSystem.moveAsync({ from: tmp, to: destUri });
     } catch {
-      await FileSystem.deleteAsync(destUri, { idempotent: true });
-      await FileSystem.moveAsync({ from: tmp, to: destUri });
+      // Never remove a known good copy after a failed move.
+      throw new Error('缓存更新失败，已保留旧文件');
     }
     promoted = true;
   } finally {
@@ -680,18 +718,10 @@ async function downloadSpaceTrackedImpl(
     if (dlCancel.cancelled) throw new DownloadCancelledError();
     const manifest = toManifest(detail);
     const local = await readManifest(spaceId);
-    const rebuilt = local !== null && local.reconstruction.created_at !== manifest.reconstruction.created_at;
+    const rebuilt = local !== null && (local.model_version !== manifest.model_version ||
+      local.reconstruction.created_at !== manifest.reconstruction.created_at);
+    if (local && (local.revision ?? 0) > (manifest.revision ?? 0)) return { manifest: local, changed: false };
     await ensureDir(spaceDir(spaceId));
-
-    // Re-reconstruction may switch formats (scene.ply -> scene.spz): drop the superseded files.
-    if (local && local.assets.splat !== manifest.assets.splat) {
-      await deleteLocal(spaceId, local.assets.splat);
-      changed = true;
-    }
-    if (local && local.assets.ambient_audio && local.assets.ambient_audio !== manifest.assets.ambient_audio) {
-      await deleteLocal(spaceId, local.assets.ambient_audio);
-      changed = true;
-    }
 
     // Lightweight metadata: always mirrored.
     const light: Array<{ rel: string | null; remote: string | null }> = [
@@ -720,25 +750,21 @@ async function downloadSpaceTrackedImpl(
           if (size === null && !/\.spz$/i.test(splatRel)) {
             size = manifest.reconstruction.splat_count * PLY_BYTES_PER_SPLAT;
           }
-          if (!allowed) allowed = size === null || size <= AUTO_SPLAT_MAX_BYTES;
+          if (!allowed) allowed = size !== null && size <= AUTO_SPLAT_MAX_BYTES;
         }
         if (allowed) {
           await assertEnoughDiskSpace(size);
           setDownloading(spaceId, true);
           try {
-            await download(client, detail.urls.splat, dest, opts.onProgress, dlCancel);
+            await download(client, detail.urls.splat, dest, opts.onProgress, dlCancel, manifest.model_sha256);
           } finally {
             setDownloading(spaceId, false);
           }
           changed = true;
           setDeferred(spaceId, null);
         } else {
-          // Stale geometry no longer matches the rebuilt camera / pins: don't show it.
-          if (rebuilt && have) {
-            await deleteLocal(spaceId, splatRel);
-            changed = true;
-          }
           setDeferred(spaceId, size);
+          if (local && await hasLocalSplat(local)) return { manifest: local, changed: false };
         }
       } else {
         setDeferred(spaceId, null);
@@ -755,7 +781,7 @@ async function downloadSpaceTrackedImpl(
     for (const photo of missing) {
       if (dlCancel.cancelled) throw new DownloadCancelledError();
       try {
-        await download(client, vaultPath(spaceId, photo), spaceFileUri(spaceId, photo), undefined, dlCancel);
+        await download(client, vaultPath(client.remoteId(spaceId), photo), spaceFileUri(spaceId, photo), undefined, dlCancel);
         changed = true;
       } catch (e) {
         if (isDownloadCancelled(e)) throw e;
@@ -777,19 +803,15 @@ async function downloadSpaceTrackedImpl(
       if (isDirty) {
         const cur = await readManifest(spaceId);
         if (cur) {
-          const merged: Manifest = {
-            ...cur,
-            assets: manifest.assets,
-            reconstruction: manifest.reconstruction,
-            initial_camera: dirtyKinds.has('camera') ? cur.initial_camera : manifest.initial_camera,
-            title: dirtyKinds.has('meta') ? cur.title : manifest.title,
-            location: dirtyKinds.has('meta') ? cur.location : manifest.location,
-            pins: cur.pins,
-          };
-          if (await writeManifestIfChanged(merged)) changed = true;
-          finalManifest = merged;
+          // A concurrent edit owns its original model until it has been acknowledged.
+          finalManifest = cur;
           return;
         }
+      }
+      const current = await readManifest(spaceId);
+      if (current && (current.revision ?? 0) > (manifest.revision ?? 0)) {
+        finalManifest = current;
+        return;
       }
       if (await writeManifestIfChanged(manifest)) changed = true;
       try {
@@ -799,6 +821,12 @@ async function downloadSpaceTrackedImpl(
         // Pruning is housekeeping only.
       }
     });
+    if (local && finalManifest === manifest) {
+      for (const asset of ['splat', 'ambient_audio', 'cover'] as const) {
+        if (local.assets[asset] && !Object.values(manifest.assets).includes(local.assets[asset]))
+          await deleteLocal(spaceId, local.assets[asset]);
+      }
+    }
     return { manifest: finalManifest, changed };
   } finally {
     disposeCancel();
@@ -814,6 +842,7 @@ export interface PullResult {
 /** Returns non-fatal per-space failures; throws only when the node becomes unreachable or auth fails. */
 export async function pullSpaces(client: ApiClient): Promise<PullResult> {
   const list = await client.listSpaces();
+  if (client.nodeId !== getClient()?.nodeId) return { failures: [], changed: false };
   if (!sameJson(syncStore.get().remote, list.spaces)) syncStore.set({ remote: list.spaces });
   const dirty = await dirtySpaceIds();
   const candidates = list.spaces.filter((s) => !dirty.has(s.id));
@@ -859,7 +888,8 @@ export function requestResyncIfBusy(): void {
 
 /** Push local edits first, then pull. Safe to call often; concurrent calls share one run. */
 export function syncAll(): Promise<void> {
-  if (syncing) return syncing;
+  if (syncing) { resyncRequested = true; return syncing; }
+  if (!isOnline() || !getClient()) return Promise.resolve();
   syncing = (async () => {
     const client = getClient();
     if (!client || !isOnline()) return;
@@ -867,7 +897,7 @@ export function syncAll(): Promise<void> {
     let changed = false;
     try {
       const push = await pushDirty(client);
-      changed = push.pushed > 0 || push.dropped.length > 0;
+      changed = push.pushed > 0;
       const pull = await pullSpaces(client);
       changed = changed || pull.changed;
       const problems = [...push.failures, ...pull.failures];
@@ -889,20 +919,35 @@ export function syncAll(): Promise<void> {
   return syncing;
 }
 
-/**
- * Deletes a space from the phone and (optionally) from the paired node via
- * `DELETE /api/spaces/{id}`. Cancels any in-flight download and serializes with
- * `withSpaceDownloadLock` + `withSpaceLock` so background pulls never resurrect deleted files.
- */
+/** Explicitly reconcile pending title/camera changes without clearing pin edits. */
+export async function resolveMetadata(spaceId: string, keepLocal: boolean): Promise<void> {
+  const client = getClient();
+  if (!client || !isOnline()) throw new Error('请先连接原节点');
+  const pending = (await listPendingSync()).filter(r => r.spaceId === spaceId && r.kind !== 'pins');
+  const remote = await client.getSpace(spaceId);
+  await withSpaceLock(spaceId, async () => {
+    const dirty = await listPendingSync();
+    for (const row of pending) {
+      if (!dirty.some(r => r.rev === row.rev && r.kind === row.kind && r.spaceId === spaceId)) continue;
+      const camera = row.kind === 'camera';
+      await updateManifest(spaceId, m => {
+        if (keepLocal && camera && (m.coordinate_frame_id ?? null) !== (remote.coordinate_frame_id ?? null))
+          throw new Error('无法把旧视角用于新坐标，请选择电脑版本后重新设置');
+        return camera ? {...m, base_camera: remote.initial_camera, initial_camera: keepLocal ? m.initial_camera : remote.initial_camera}
+                      : {...m, base_title: remote.title, title: keepLocal ? m.title : remote.title};
+      });
+      if (!keepLocal) await clearDirty(spaceId, row.kind, row.rev);
+    }
+  });
+  bumpVault();
+  await syncAll();
+}
+
 export async function deleteSpace(spaceId: string, opts: { remote: boolean }): Promise<void> {
   if (opts.remote) {
     const client = getClient();
     if (!client || !isOnline()) throw new Error('节点离线，无法删除电脑上的副本');
-    try {
-      await client.deleteSpace(spaceId);
-    } catch (e) {
-      if (!isNotFound(e)) throw toApiError(e);
-    }
+    await client.deleteSpace(spaceId);
     syncStore.set((prev) => ({ remote: prev.remote.filter((r) => r.id !== spaceId) }));
   }
   cancelActiveDownloads(spaceId);
@@ -940,13 +985,13 @@ export async function deleteSpaceAssets(spaceId: string): Promise<number> {
  * done in memory by the screen (`filterGallery`), so typing never touches the disk.
  */
 export async function loadGallery(): Promise<GalleryItem[]> {
-  const [manifests, dirty] = await Promise.all([listLocalManifests(), dirtySpaceIds()]);
+  const [manifests, dirty] = await Promise.all([listLocalManifests(), dirtySpaceIds().catch(() => new Set<string>())]);
   const client = getClient();
   const { deferredSplatBytes: deferred, remote } = syncStore.get();
   const remoteById = new Map(remote.map((r) => [r.id, r] as const));
 
   const localItems = await Promise.all(
-    manifests.map(async (m): Promise<GalleryItem> => {
+    manifests.filter(m => !client?.nodeId || client.owns(m.id)).map(async (m): Promise<GalleryItem> => {
       const [cached, coverUri] = await Promise.all([hasLocalSplat(m), localCoverUri(m)]);
       return {
         id: m.id,
@@ -994,12 +1039,32 @@ export function filterGallery(items: GalleryItem[], query: string): GalleryItem[
 // ---------------------------------------------------------------------------
 
 const seenActive = new Set<string>();
+const seenTerminal = new Set<string>();
+let seededJobs = false;
+let lastReconcile = 0;
 
 export async function pollJobs(): Promise<void> {
   const client = getClient();
   if (!client || !isOnline()) return;
   try {
-    const { jobs } = await client.listJobs({ limit: 20 });
+    const { jobs } = await client.listJobs({ limit: 50 });
+    const known = new Set(jobs.map(j => j.job_id));
+    const waiting = uploadStore.get().tasks.filter(t => t.status === 'completed' && t.jobId && t.nodeId === client.nodeId);
+    for (const task of waiting) {
+      if (!task.jobId || known.has(task.jobId)) continue;
+      try {
+        jobs.push(await client.getJob(task.jobId));
+      } catch (error) {
+        if (isNotFound(error) && task.spaceId) {
+          try {
+            await client.getSpace(client.localId(task.spaceId));
+            await releaseTasksForJob(task.jobId);
+            void syncAll();
+          } catch { /* Keep the receipt until its archive is confirmed. */ }
+        }
+      }
+    }
+    if (client.nodeId !== getClient()?.nodeId) return;
     // Identical poll results must not re-render the queue / tab badge.
     if (!sameJson(syncStore.get().jobs, jobs)) syncStore.set({ jobs });
     for (const job of jobs) {
@@ -1007,19 +1072,28 @@ export async function pollJobs(): Promise<void> {
         seenActive.add(job.job_id);
         continue;
       }
-      const ownTask = uploadStore.get().tasks.some((t) => t.jobId === job.job_id);
-      if (job.status === 'COMPLETED' && (seenActive.has(job.job_id) || ownTask)) {
+      const ownTask = waiting.some(t => t.jobId === job.job_id);
+      const unseen = seededJobs && !seenTerminal.has(job.job_id);
+      seenTerminal.add(job.job_id);
+      if (seenTerminal.size > 512) seenTerminal.delete(seenTerminal.values().next().value!);
+      if (job.status === 'COMPLETED' && (unseen || seenActive.has(job.job_id) || ownTask)) {
         seenActive.delete(job.job_id);
         await releaseTasksForJob(job.job_id);
         try {
-          await downloadSpace(client, job.space_id);
+          await downloadSpace(client, client.localId(job.space_id));
           bumpVault();
         } catch {
           // Picked up again on the next pull-to-refresh.
         }
       } else if (job.status !== 'COMPLETED') {
+        if (ownTask) await releaseTasksForJob(job.job_id);
         seenActive.delete(job.job_id);
       }
+    }
+    seededJobs = true;
+    if (Date.now() - lastReconcile > 120000) {
+      lastReconcile = Date.now();
+      if (!syncing) void syncAll();
     }
   } catch {
     // Offline is handled by the node heartbeat.
@@ -1045,7 +1119,7 @@ function scheduleJobs(): void {
   stopJobs();
   if (!appActive) return;
   const active = syncStore.get().jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status));
-  const waiting = uploadStore.get().tasks.some((t) => t.status === 'completed');
+  const waiting = uploadStore.get().tasks.some((t) => t.status === 'completed' && t.nodeId === getClient()?.nodeId);
   jobTimer = setTimeout(
     () => {
       if (!appActive) return;
@@ -1070,12 +1144,17 @@ export function initSyncService(): void {
     void pollJobs();
   });
   onNodeUnpair(() => {
+    seededJobs = false;
+    seenTerminal.clear();
+    lastReconcile = 0;
     seenActive.clear();
+    for (const id of activeDownloadCancels.keys()) cancelActiveDownloads(id);
     syncStore.set({ remote: [], jobs: [], deferredSplatBytes: {}, lastError: null });
   });
   AppState.addEventListener('change', (s: AppStateStatus) => {
     appActive = s === 'active';
     if (appActive) {
+      if (isOnline()) void syncAll();
       void pollJobs().finally(scheduleJobs);
     } else {
       stopJobs();

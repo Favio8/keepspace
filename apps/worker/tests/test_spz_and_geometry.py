@@ -358,10 +358,7 @@ def test_floater_pruning_and_max_splats_cap() -> None:
     rng = np.random.default_rng(99)
     n_good = 120
     pos_good = rng.normal(0.0, 1.0, size=(n_good, 3)).astype(np.float32)
-    f_dc_good = np.zeros((n_good, 3), dtype=np.float32)
     op_good = np.linspace(0.0, 4.0, n_good, dtype=np.float32)  # sigmoid >= 0.5
-    ls_good = np.full((n_good, 3), -2.5, dtype=np.float32)
-    q_good = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n_good, 1))
 
     # Add 3 NaN/Inf splats
     pos_nan = np.array([[np.nan, 0.0, 0.0], [np.inf, 0.0, 0.0], [0.0, -np.inf, 0.0]], dtype=np.float32)
@@ -490,7 +487,8 @@ def test_exporter_engine_upgrade_updates_camera_cover_and_cleans_old_ply(tmp_pat
         duration_sec=120.0,
     )
 
-    assert res.manifest.assets.splat == "scene.spz"
+    assert res.manifest.assets.splat == f"versions/{res.manifest.model_version}/scene.spz"
+    assert res.manifest.unplaced_pins == {"pin_keep": "legacy"}
     assert res.manifest.reconstruction.engine == "brush"
     assert res.manifest.initial_camera == new_cam
     assert len(res.manifest.pins) == 1
@@ -592,6 +590,7 @@ def test_giant_and_needle_floater_pruning() -> None:
     n_good = 200
     pos_good = rng.normal(0.0, 0.8, size=(n_good, 3)).astype(np.float32)
     op_good = np.full((n_good,), 2.0, dtype=np.float32)
+
     ls_good = np.full((n_good, 3), -3.5, dtype=np.float32)  # scale ~ 0.03
 
     # 4 legitimate flat smooth-wall pancake splats inside the scene (scale ~ 0.30) MUST survive!

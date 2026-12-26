@@ -26,7 +26,13 @@ export interface UploadProgress {
 
 export type UploadMeta = Omit<UploadInitRequest, "filename" | "total_size" | "chunk_size" | "sha256">;
 
-const resumeKey = (f: File): string => `keepspace.upload:${f.name}:${f.size}:${f.lastModified}`;
+export async function resumeKey(node: string, f: File, meta: UploadMeta): Promise<string> {
+  const hash = await createIncrementalSha256();
+  hash.update(new TextEncoder().encode(JSON.stringify([node, f.name, f.size, f.lastModified, meta])).buffer as ArrayBuffer);
+  hash.update(await f.slice(0, 65536).arrayBuffer());
+  hash.update(await f.slice(Math.max(0, f.size - 65536)).arrayBuffer());
+  return "keepspace.upload.v2:" + hash.hex();
+}
 
 function safeStorage(): Storage | null {
   try {
@@ -54,6 +60,9 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export class ChunkedUpload {
   private readonly ctrl = new AbortController();
   private progress: UploadProgress;
+  private key = "";
+  private readonly target: string;
+  private readonly origin: string;
 
   constructor(
     private readonly api: ApiClient,
@@ -61,6 +70,8 @@ export class ChunkedUpload {
     private readonly meta: UploadMeta,
     private readonly onProgress: (p: UploadProgress) => void,
   ) {
+    this.origin = api.baseUrl;
+    this.target = api.nodeId ?? api.baseUrl;
     this.progress = {
       phase: "preparing",
       sentBytes: 0,
@@ -84,6 +95,7 @@ export class ChunkedUpload {
   private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
+        if (this.target !== (this.api.nodeId ?? this.api.baseUrl) || this.origin !== this.api.baseUrl) throw new Error("已切换节点，上传已暂停");
         const out = await fn();
         if (this.progress.phase === "paused") this.emit({ phase: "uploading", message: "" });
         return out;
@@ -98,18 +110,18 @@ export class ChunkedUpload {
   }
 
   private async openSession(): Promise<{ uploadId: string; chunkSize: number; total: number; have: Set<number>; warnings: string[] }> {
-    const key = resumeKey(this.file);
+    const key = this.key;
     const storage = safeStorage();
     const saved = storage?.getItem(key);
     if (saved) {
       try {
         const s = await this.api.uploadStatus(saved, this.ctrl.signal);
-        if (s.status === "uploading" && s.total_size === this.file.size) {
+        if ((s.status === "uploading" || s.status === "completed") && s.total_size === this.file.size) {
           return { uploadId: s.upload_id, chunkSize: s.chunk_size, total: s.total_chunks, have: new Set(s.received_chunks), warnings: [] };
         }
       } catch (err) {
         if (this.ctrl.signal.aborted) throw err;
-        /* expired or unknown → start fresh */
+        if (!(err instanceof ApiError) || ![404, 410].includes(err.status)) throw err;
       }
       storage?.removeItem(key);
     }
@@ -129,6 +141,7 @@ export class ChunkedUpload {
 
   async start(): Promise<UploadCompleteResponse> {
     try {
+      this.key = await resumeKey(this.target, this.file, this.meta);
       const session = await this.withRetry(() => this.openSession());
       const { uploadId, chunkSize, total, have } = session;
       const resumed = have.size > 0;
@@ -150,10 +163,11 @@ export class ChunkedUpload {
       this.emit({ phase: "finalizing", message: "校验并合并分片…" });
       const digest = fileHash.hex();
       const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest, this.ctrl.signal));
-      safeStorage()?.removeItem(resumeKey(this.file));
+      safeStorage()?.removeItem(this.key);
       this.emit({ phase: "done", message: "上传完成，已加入重建队列" });
       return done;
     } catch (err) {
+      if (err instanceof ApiError && err.code === "ERR_CHECKSUM_MISMATCH") safeStorage()?.removeItem(this.key);
       if (this.ctrl.signal.aborted) {
         this.emit({ phase: "cancelled", message: "已取消上传" });
       } else {

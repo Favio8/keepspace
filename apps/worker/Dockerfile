@@ -1,24 +1,28 @@
 # Multi-stage Dockerfile for KeepSpace Worker + Desktop Web Console
-FROM node:22-slim AS viewer-builder
+ARG NODE_IMAGE=node:22-slim
+ARG PYTHON_IMAGE=python:3.12-slim
+FROM ${NODE_IMAGE} AS viewer-builder
 WORKDIR /build/packages/viewer
 COPY packages/viewer/package*.json ./
-RUN npm ci || npm install
+RUN npm ci
 COPY packages/viewer/*.html packages/viewer/tsconfig*.json packages/viewer/vite*.ts ./
 COPY packages/viewer/src/ ./src/
+COPY packages/viewer/public/ ./public/
 COPY samples/demo_scene/ /build/samples/demo_scene/
 RUN npm run build
 
-FROM python:3.12-slim AS runtime
+FROM ${PYTHON_IMAGE} AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=4 -o Acquire::https::Timeout=120 update --error-on=any \
+    && apt-get -o Acquire::Retries=4 -o Acquire::https::Timeout=180 install -y --no-install-recommends ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /repo/apps/worker
 COPY apps/worker/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --timeout 180 --no-cache-dir -r requirements.txt
 
 COPY apps/worker/app/ ./app/
 COPY apps/worker/run.py ./

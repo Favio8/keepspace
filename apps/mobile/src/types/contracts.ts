@@ -53,6 +53,15 @@ export interface MemoryPin {
 }
 
 export interface Manifest {
+  revision?: number;
+  model_version?: string | null;
+  coordinate_frame_id?: string | null;
+  publication?: 'preview' | 'final';
+  base_pins?: MemoryPin[];
+  base_title?: string;
+  base_camera?: CameraPose;
+  model_sha256?: string | null;
+  unplaced_pins?: Record<string, string>;
   schema_version: '1.0';
   id: string;
   title: string;
@@ -107,6 +116,7 @@ export interface ApiErrorEnvelope {
 }
 
 export interface HealthResponse {
+  node_id?: string;
   status: 'ok';
   version: string;
   engine: EngineName | string;
@@ -138,6 +148,7 @@ export interface RemoteAccessStatus {
 }
 
 export interface PairingInfo {
+  node_id?: string;
   node_name: string;
   lan_ip: string;
   port: number;
@@ -220,6 +231,7 @@ export interface UploadChunkResponse {
 }
 
 export interface UploadCompleteResponse {
+  archived?: boolean;
   upload_id: string;
   job_id: string;
   space_id: string;
@@ -268,6 +280,8 @@ export interface JobCancelResponse {
 }
 
 export interface SpaceSummary {
+  revision?: number;
+  model_version?: string | null;
   id: string;
   title: string;
   captured_at: string;
@@ -298,13 +312,15 @@ export interface SpaceDetail extends Manifest {
 }
 
 export interface SpacePatchRequest {
+  base_revision?: number;
   title?: string;
   location?: SpaceLocation | null;
   initial_camera?: CameraPose;
 }
 
 export interface PinsPatchRequest {
-  pins: MemoryPin[];
+  base_revision: number;
+  changes: { id: string; source_frame?: string; before: MemoryPin | null; after: MemoryPin | null }[];
 }
 
 export interface AttachmentUploadResponse {

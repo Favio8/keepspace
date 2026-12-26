@@ -15,6 +15,7 @@ router = APIRouter(prefix="/api", tags=["health"])
 async def get_health(request: Request) -> HealthResponse:
     settings = request.app.state.settings
     return HealthResponse(
+        node_id=request.app.state.pairing.node_id,
         status="ok",
         version=__version__,
         engine=settings.reconstruction_engine,

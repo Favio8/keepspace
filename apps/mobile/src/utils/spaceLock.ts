@@ -84,11 +84,9 @@ export async function resolveSubmittedPinPhotos(
   for (const raw of submitted.slice(0, deps.maxPhotos)) {
     if (raw.startsWith('attachments/')) {
       const remapped = resolveAttachmentRemap(spaceId, raw);
-      if (deps.isSafeRelativePath(remapped) && (await deps.storedFileExists(remapped))) {
-        if (!out.includes(remapped)) out.push(remapped);
-      } else if (remapped !== raw && deps.isSafeRelativePath(raw) && (await deps.storedFileExists(raw))) {
-        if (!out.includes(raw)) out.push(raw);
-      }
+      // A valid server reference survives an incomplete local cache.
+      if (!deps.isSafeRelativePath(remapped)) throw new Error('照片引用无效，请重新选择');
+      if (!out.includes(remapped)) out.push(remapped);
     } else {
       const rel = await deps.importNewPhoto(raw);
       if (!out.includes(rel)) out.push(rel);

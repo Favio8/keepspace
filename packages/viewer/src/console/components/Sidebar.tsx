@@ -31,6 +31,8 @@ export interface SidebarProps {
   resolveUrl(path: string | null): string | null;
   onSelect(id: string): void;
   onOpenPairing(): void;
+  captures: { capture_id: string; title: string; engine: string }[];
+  onRetryCapture(id: string, engine: string): void;
   onCancelJob(id: string): Promise<void>;
   onCancelUpload(key: string): void;
   onDismissUpload(key: string): void;
@@ -110,6 +112,7 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           {p.mockMode && <span class="ks-pill ks-pill--mock" title="电脑端正在使用演示引擎 (MockEngine)，生成的场景只是示例，并非真实重建">演示模式</span>}
           {p.demo && !online && <span class="ks-pill ks-pill--demo" title="电脑未连接，正在浏览内置示例空间">演示</span>}
         </p>
+        {p.pairing?.cloud_cleanup_pending && <small role="status">Colab 有活动会话或待确认的释放请求。退出后请核对 GPU 状态。</small>}
         <Telemetry conn={p.conn} info={p.pairing} demo={p.demo} />
       </header>
 
@@ -123,6 +126,17 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           onSelect={p.onSelect}
           onPickVideo={online ? p.onPickVideo : null}
         />
+        {p.captures.length > 0 && <section class="ks-queue">
+          <h3>待恢复原片</h3>
+          {p.captures.map(c => <p key={c.capture_id}>
+            {c.title}
+            {(p.pairing?.available_engines ?? [c.engine]).map(engine =>
+              <button key={engine} class="ks-link" type="button"
+                onClick={() => p.onRetryCapture(c.capture_id, engine)}>
+                {engine === "brush" ? "本地重试" : engine === "gsplat" ? "云端重试" : "生成演示"}
+              </button>)}
+          </p>)}
+        </section>}
         <UploadZone disabled={!online} disabledReason={disabledReason} onPick={p.onPickVideo} />
       </div>
 

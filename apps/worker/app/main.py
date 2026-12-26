@@ -30,6 +30,7 @@ from app.pairing import PairingManager, require_vault_access
 from app.remote_access import RemoteAccessManager
 from app.services.job_runner import JobRunner
 from app.services.upload_service import UploadService
+from app.storage import exclusive_directories
 from app.vault import VaultService
 
 logger = logging.getLogger("keepspace.main")
@@ -135,9 +136,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        with exclusive_directories(cfg.resolved_data_dir, cfg.resolved_vault_dir):
+            async with run_services(application):
+                yield
+
+    @asynccontextmanager
+    async def run_services(application: FastAPI) -> AsyncIterator[None]:
+        from tempfile import TemporaryFile
+        for directory in (cfg.resolved_data_dir, cfg.resolved_vault_dir):
+            try:
+                with TemporaryFile(dir=directory) as probe:
+                    probe.write(b"ks")
+                    probe.flush()
+                    os.fsync(probe.fileno())
+            except OSError as exc:
+                raise RuntimeError(f"Storage is not writable: {directory}. Check mount UID/GID and free space.") from exc
         application.state.db.init_db()
         application.state.vault.sweep_temporary_directories()
         application.state.upload_service.cleanup_expired_uploads()
+        _ = application.state.pairing.node_id
         _ = application.state.pairing.token
         application.state.job_runner.start()
         try:
@@ -209,6 +226,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(remote.router)
     application.include_router(uploads.router)
     application.include_router(jobs.router)
+    application.include_router(jobs.capture_router)
     application.include_router(spaces.router, dependencies=[Depends(wait_for_demo)])
 
     shutdown_secret = os.environ.get("KEEPSPACE_SHUTDOWN_SECRET", "")

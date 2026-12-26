@@ -1,3 +1,4 @@
+import type { DecodeBudget } from "./splatData";
 /**
  * antimatter15 `.splat` loader: 32 bytes per Gaussian —
  * position f32×3, linear scale f32×3, RGBA u8×4 (direct display color, "srgb" domain),
@@ -10,19 +11,21 @@ import { allocSplatData, compactDeadSplats, computeBounds, MAX_SPLAT_COUNT, norm
 const ROW = 32;
 const MAX_LINEAR_SCALE = Math.exp(10);
 
-export function loadSplatFile(buffer: ArrayBuffer): SplatData {
+export function loadSplatFile(buffer: ArrayBuffer, budget?: DecodeBudget): SplatData {
   if (buffer.byteLength % ROW !== 0 || buffer.byteLength === 0) {
     throw new Error(`.splat size ${buffer.byteLength} is not a multiple of ${ROW} bytes`);
   }
-  const n = buffer.byteLength / ROW;
+  const count = buffer.byteLength / ROW;
+  const n = Math.min(count, budget?.maxPoints ?? count);
   if (n > MAX_SPLAT_COUNT) throw new Error(`.splat count ${n} exceeds safety limit (${MAX_SPLAT_COUNT})`);
   const f32 = new Float32Array(buffer);
   const u8 = new Uint8Array(buffer);
   const out = allocSplatData(n, "srgb"); // RGBA8 display colors, no SH
   const { centers, scales, rotations, colors } = out;
   for (let i = 0; i < n; i++) {
-    const f = i * 8;
-    const b = i * ROW;
+    const row = Math.floor(i * count / n);
+    const f = row * 8;
+    const b = row * ROW;
     centers[i * 3] = f32[f]!;
     centers[i * 3 + 1] = f32[f + 1]!;
     centers[i * 3 + 2] = f32[f + 2]!;

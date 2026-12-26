@@ -1,7 +1,6 @@
-# KeepSpace Cross-Boundary Contracts (FROZEN v1.0)
+# KeepSpace cross-boundary contracts
 
-> **Status**: FROZEN — Single Source of Truth for `apps/worker`, `packages/viewer`, `apps/mobile`, and `scripts/`.  
-> All field names, route paths, HTTP status codes, error codes, and WebView postMessage event types defined here are **immutable** during Phase 1 parallel development. Do **not** rename fields or alter schemas without updating this file via the coordinator.
+The original v1.0 field names remain readable. Current clients implement the additive recovery and revision fields below. Upgrade the Worker and clients together. Strict older readers that reject additional properties need an update before opening newly written archives.
 
 ---
 
@@ -15,7 +14,8 @@ Every spatial memory is a self-contained folder under `vault/`:
 vault/
 └── 2026-12_dorm-room_a1b2c3/
     ├── manifest.json          # Required: Single Source of Truth for this space
-    ├── scene.ply              # Required: 3DGS model (.ply or .spz, path in assets.splat)
+    ├── scene.ply              # Initial geometry or compatibility shortcut
+    ├── versions/              # Immutable generations referenced by assets.splat
     ├── ambient.m4a            # Optional: 15-30s crossfaded ambient audio (AAC)
     ├── cover.jpg              # Recommended: 3:4 or 16:9 JPEG thumbnail
     ├── attachments/           # Optional: 2D photos attached to Memory Pins
@@ -32,7 +32,7 @@ vault/
 - Writes to `manifest.json` MUST be atomic (write to `manifest.json.tmp` in the same directory, fsync/close, then `os.replace`).
 - Deleting SQLite (`keepspace.db`) and restarting Worker MUST result in **zero loss** of spaces, metadata, covers, or pins (AC-01).
 
-### 1.2 `manifest.json` JSON Schema (Locked)
+### 1.2 `manifest.json` JSON Schema
 
 ```json
 {
@@ -52,6 +52,15 @@ vault/
     "pins"
   ],
   "properties": {
+    "revision": {"type": "integer", "minimum": 0},
+    "model_version": {"type": ["string", "null"]},
+    "coordinate_frame_id": {"type": ["string", "null"]},
+    "publication": {"enum": ["preview", "final"]},
+    "model_sha256": {"type": ["string", "null"]},
+    "raw_sha256": {"type": ["string", "null"]},
+    "capture_id": {"type": ["string", "null"]},
+    "completed_job_id": {"type": ["string", "null"]},
+    "unplaced_pins": {"type": "object", "additionalProperties": {"type": "string"}},
     "schema_version": {
       "type": "string",
       "const": "1.0"
@@ -108,6 +117,8 @@ vault/
       "properties": {
         "engine": { "type": "string", "enum": ["mock", "brush", "gsplat"] },
         "preset": { "type": "string", "enum": ["fast", "balanced", "high", "custom"] },
+        "partial": {"type": "boolean"},
+        "registration_ratio": {"type": ["number", "null"]},
         "frames_used": { "type": "integer", "minimum": 0 },
         "splat_count": { "type": "integer", "minimum": 0 },
         "psnr": { "type": ["number", "null"] },
@@ -277,6 +288,8 @@ Every 4xx/5xx API error MUST return:
 
 ### 2.2 Health & Pairing Endpoints
 
+Both health and pairing responses include a persistent `node_id` (32 hexadecimal characters). Pairing additionally reports effective `presets[engine][preset]`, and `cloud_cleanup_pending` while the node has a current or unconfirmed lease. A changed IP for the same ID is a new route. A changed ID requires fresh pairing.
+
 #### `GET /api/health`
 Response `200 OK`:
 ```json
@@ -347,7 +360,7 @@ Response `200 OK` (additive backward-compatible fields `endpoints` and `remote`)
 
 ### 2.3 Chunked Resumable Upload Endpoints
 
-Default chunk size is `5242880` bytes (5 MiB). Minimum allowed `chunk_size` is `1024` (1 KiB, for fast unit/E2E tests) and maximum is `20971520` (20 MiB). Max `total_size` is `2147483648` (2 GiB).
+The maximum number of chunks is 2048. Default chunk size is `5242880` bytes (5 MiB). Minimum allowed `chunk_size` is `1024` (1 KiB, for fast unit/E2E tests) and maximum is `20971520` (20 MiB). Max `total_size` is `2147483648` (2 GiB).
 
 #### `POST /api/uploads/init`
 Request JSON:
@@ -428,6 +441,7 @@ Request JSON:
 ```json
 {
   "upload_id": "upl_a1b2c3d4e5f6",
+  "archived": true,
   "job_id": "job_9f8e7d6c5b4a",
   "space_id": "2026-12_dorm-402_a1b2c3",
   "status": "QUEUED",
@@ -435,7 +449,14 @@ Request JSON:
 }
 ```
 
+A completion receipt includes `archived`. Repeating completion with the original upload ID and whole-file digest returns the same job identity. Only a matching affirmative receipt permits phone cleanup. A completed session and a completed reconstruction have distinct meanings.
+
 ### 2.4 Jobs Endpoints
+
+- `GET /api/captures` lists pending originals outside the volatile queue. The response has a `captures` array with `capture_id`, `space_id`, `title`, `captured_at` and `engine`.
+- `POST /api/captures/{capture_id}/retry` accepts optional engine and preset overrides, verifies the saved recording and returns a new job receipt. Cloud execution requires explicit `engine=gsplat` and an enabled node.
+- A system shutdown interrupting active training records `FAILED / ERR_WORKER_STOPPED`. Explicit cancellation records `CANCELLED`. Both retain original footage.
+
 
 **Job State Machine (Locked)**:
 `QUEUED` (0%) → `EXTRACTING` (0–10%) → `SFM` (10–40%) → `TRAINING` (40–95%) → `EXPORTING` (95–100%) → `COMPLETED` (100%)  
@@ -559,7 +580,7 @@ Response `200 OK` (all manifest fields + computed `urls` and `has_raw_video`):
 ```
 
 #### `PATCH /api/spaces/{id}`
-Updates mutable space metadata (`title`, `location`, `initial_camera`) atomically in `manifest.json`.
+Supply `base_revision` from the last read. A stale revision returns `409 ERR_REVISION_CONFLICT` with the current revision. Updates mutable space metadata (`title`, `location`, `initial_camera`) atomically in `manifest.json`.
 
 Request JSON (all fields optional):
 ```json
@@ -586,7 +607,9 @@ Response `200 OK`:
 ```
 
 #### `PATCH /api/spaces/{id}/pins`
-Atomically replaces the `pins` array in `vault/{id}/manifest.json` (max 100 pins; >100 returns `400 ERR_PIN_LIMIT_EXCEEDED`).  
+Current clients submit `base_revision` and an array of `changes`. Each entry contains a unique `id`, `before` and `after` snapshots (null for absent), plus an optional `source_frame`. The Worker checks the revision under the space lock. Retry a conflict with a fresh revision and the original change set. Different IDs merge independently. Concurrent updates to one ID preserve a deterministic `conflict_` copy. A concurrent edit takes precedence over deletion. Unregistered positions are retained in `unplaced_pins` until repositioned. An over-limit merge leaves both sides unchanged.
+
+The legacy form below atomically replaces the `pins` array in `vault/{id}/manifest.json` (max 100 pins; >100 returns `400 ERR_PIN_LIMIT_EXCEEDED`).
 Request JSON:
 ```json
 {
@@ -617,7 +640,7 @@ Response `201 Created`:
 ```
 
 #### `POST /api/spaces/{id}/reconstruct`
-Re-runs reconstruction from `vault/{id}/raw/capture.mp4`. Keeps old splat readable until new splat completes, then backs up old splat as `<splat>.bak` and replaces atomically while preserving `title`, `captured_at`, `location`, `pins`, and `attachments/`. Reconstructing with the same engine preserves `initial_camera`. Changing engines replaces it with the new reconstruction’s camera. Final publication after a progressive preview preserves live edits and creates no `.bak`.
+Re-runs reconstruction from `vault/{id}/raw/capture.mp4`. Keeps old splat readable until new splat completes, then backs up old splat as `<splat>.bak` and replaces atomically while preserving `title`, `captured_at`, `location`, `pins`, and `attachments/`. A shared coordinate frame preserves the camera. If registration cannot be established, the new frame uses its own initial camera and pins from other frames require manual placement. Final publication after a progressive preview preserves live edits and creates no `.bak`.
 Request JSON (all fields optional):
 ```json
 {
@@ -636,6 +659,10 @@ Response `200 OK`:
   "status": "QUEUED"
 }
 ```
+
+#### Model versions
+
+`GET /api/spaces/{id}/versions` returns a `versions` array with version ID, active flag, publication state and reconstruction statistics. `POST /api/spaces/{id}/versions/{version}/restore` verifies geometry, switches the active manifest and returns updated space details. The live title, location, attachments and pin text survive a restore. Clients follow the manifest paths and invalidate cached geometry by model version.
 
 #### `GET /vault/{space_id}/{file_path:path}`
 Static file route serving files inside `vault/`. Must block `..` traversal, serve correct MIME types (`application/octet-stream` for `.ply`/`.spz`, `audio/mp4` for `.m4a`, `image/jpeg` for `.jpg`, `application/json` for `.json`), and support HTTP range requests for audio playback.
@@ -774,7 +801,7 @@ export type ViewerToHostMessage =
 ```
 
 ### 3.3 Behavioral Invariants
-1. On startup in `?embed=1` mode, Viewer emits `READY` once Three.js / WebGL context is initialized.
+1. On startup in `?embed=1` mode, Viewer emits `READY` once the WebGL2 context is initialized.
 2. When `LOAD_SPACE` arrives with the **same** `spaceId` and `splatUrl` (and no new `splatBase64`), Viewer updates `pins` and `initialCamera` in-place without reloading the 3D splat geometry.
 3. In `"pin"` mode, tapping a 3D surface raycasts/unprojects against the splat cloud and emits `PIN_PLACED` with the world `(x, y, z)` coordinates; tapping empty background with no splat hit emits `ERROR` with `code: "ERR_NO_SURFACE_HIT"`.
 4. Clicking an existing 3D amber pin marker emits `PIN_SELECTED` with the full `MemoryPin`.

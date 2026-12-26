@@ -324,7 +324,8 @@ class VaultService:
                 if manifest.assets.ambient_audio
                 else None
             ),
-            pin_count=len(manifest.pins),
+            pin_count=len(manifest.pins), revision=manifest.revision,
+            model_version=manifest.model_version, publication=manifest.publication,
             has_raw_video=has_raw_video,
             reconstruction=manifest.reconstruction,
         )

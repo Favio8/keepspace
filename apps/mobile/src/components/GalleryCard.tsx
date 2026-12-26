@@ -25,6 +25,7 @@ export interface GalleryCardProps {
   /** Current node online state; reconnecting resets broken remote cover attempts. */
   online?: boolean;
   /** Must be a stable callback (memo). */
+  onManage: (item: GalleryItem) => void;
   onPress: (item: GalleryItem) => void;
 }
 
@@ -38,7 +39,7 @@ function CoverPlaceholder(): JSX.Element {
   );
 }
 
-function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, online, onPress }: GalleryCardProps): JSX.Element {
+function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, online, onPress, onManage }: GalleryCardProps): JSX.Element {
   const [broken, setBroken] = useState(false);
   const scale = useRef(new Animated.Value(1)).current;
   const height = Math.round((width * 4) / 3);
@@ -62,6 +63,8 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
     <Animated.View style={[styles.card, { width, height, transform: [{ scale }] }]}>
       <Pressable
         onPress={() => onPress(item)}
+        onLongPress={() => onManage(item)}
+        accessibilityHint="长按修改标题或导出空间"
         onPressIn={() => pressTo(0.97)}
         onPressOut={() => pressTo(1)}
         accessibilityRole="button"
@@ -100,6 +103,10 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
             </Text>
           </View>
           <View style={styles.topRight}>
+            {item.manifest && <Pressable hitSlop={7} accessibilityRole="button" accessibilityLabel="空间选项"
+              style={styles.chip} onPress={() => onManage(item)}>
+              <Ionicons name="ellipsis-horizontal" size={15} color={colors.white} />
+            </Pressable>}
             {item.dirty ? (
               <View style={[styles.chip, styles.chipDirty]}>
                 <View style={styles.dirtyDot} />
@@ -119,7 +126,7 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
 
         <View style={styles.bottom}>
           <Text style={styles.title} numberOfLines={2}>
-            {item.title}
+            {item.manifest?.publication === 'preview' ? '预览 · ' : item.manifest?.reconstruction.engine === 'mock' ? '演示 · ' : ''}{item.title}
           </Text>
           <View style={styles.metaRow}>
             <Text style={styles.date}>{formatDate(item.capturedAt)}</Text>

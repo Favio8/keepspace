@@ -245,7 +245,7 @@ def test_cancel_before_new_space_commit_and_late_progress(tmp_path, monkeypatch)
             release.set()
         app.state.job_runner._queue.join()
         assert app.state.db.get_job(job)["status"] == "CANCELLED"
-        assert not (cfg.resolved_data_dir / "recordings" / job).exists()
+        assert (cfg.resolved_vault_dir / "_captures" / job / "input.mp4").read_bytes() == b"video"
         assert not (cfg.resolved_data_dir / "jobs" / job).exists()
         assert not (cfg.resolved_vault_dir / result["space_id"]).exists()
         assert not list(cfg.resolved_vault_dir.glob(".export-*"))

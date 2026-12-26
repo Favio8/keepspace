@@ -24,6 +24,7 @@ from app.engines.base import STAGE_LABELS, EngineError, JobCancelledError, JobCo
 from app.errors import KeepSpaceError
 from app.schemas import JobCancelResponse, JobStatus, ReconstructRequest, ReconstructResponse
 from app.storage import storage_lock
+from app.services import captures
 from app.vault import VaultService
 
 logger = logging.getLogger("keepspace.jobs")
@@ -52,6 +53,7 @@ class _QueuedTask:
     work_dir: Path
     params: dict[str, int]
     sha256: str | None = None
+    capture_id: str | None = None
 
 
 def _recover_legacy_input(work_dir: Path) -> None:
@@ -69,23 +71,6 @@ def _recover_legacy_input(work_dir: Path) -> None:
         # for this job on any error, keeping both originals for manual recovery.
         recording.mkdir(parents=True, exist_ok=False)
         source.rename(recording / f"input{source.suffix}")
-
-
-def _delete_recording_dir(data_dir: Path, job_id: str) -> None:
-    """Safely remove data/recordings/{job_id} without following symlinks."""
-    recordings_root = data_dir.resolve() / "recordings"
-    recording = recordings_root / job_id
-    try:
-        if (
-            recordings_root.is_dir()
-            and recordings_root.resolve() == recordings_root
-            and recording.is_dir()
-            and recording.parent == recordings_root
-            and recording.resolve() == recording
-        ):
-            shutil.rmtree(recording, ignore_errors=True)
-    except OSError as exc:
-        logger.warning("Unable to clean recording %s: %s", recording, exc)
 
 
 def _recording_matches_vault_archive(recording_dir: Path, raw_dir: Path) -> bool:
@@ -200,13 +185,21 @@ class JobRunner:
                     target=self._recover_colab, name="keepspace-lease-recovery", daemon=True,
                 )
                 self._recovery_thread.start()
+            if not lazy:
+                for space_id in self.db.active_spaces():
+                    try:
+                        m = self.vault.read_manifest(space_id)
+                    except KeepSpaceError:
+                        continue
+                    if m.completed_job_id:
+                        self.db.reconcile_publication(m.completed_job_id, m.id, STAGE_LABELS["COMPLETED"])
             interrupted = self.db.fail_interrupted_jobs(STAGE_LABELS["FAILED"])
             if interrupted:
                 logger.warning("Marked %d interrupted jobs as failed", interrupted)
             # A stopped runner may still have queued tasks and a shutdown sentinel.
             self._queue = queue.Queue()
             self._cancelled_queued.clear()
-            # Sweep cancelled and verified-archived recordings only on explicit startup (not lazy start).
+            # Sweep verified-archived recordings only on explicit startup (not lazy start).
             if not lazy:
                 recordings_dir = self.settings.resolved_data_dir.resolve() / "recordings"
                 vault_root = self.settings.resolved_vault_dir.resolve()
@@ -219,9 +212,7 @@ class JobRunner:
                             if row is None:
                                 continue
                             should_remove = False
-                            if row["status"] == "CANCELLED":
-                                should_remove = True
-                            elif row["status"] == "COMPLETED":
+                            if row["status"] == "COMPLETED":
                                 raw_dir = (vault_root / row["space_id"] / "raw").resolve()
                                 if (
                                     raw_dir.is_relative_to(vault_root)
@@ -241,6 +232,13 @@ class JobRunner:
                             shutil.rmtree(child)
                     except (OSError, RuntimeError) as exc:
                         logger.warning("Unable to clean orphaned job %s: %s", child, exc)
+            if not lazy and recordings_dir.is_dir() and recordings_dir.resolve() == recordings_dir:
+                for child in recordings_dir.iterdir():
+                    try:
+                        if child.is_dir() and child.resolve() == child:
+                            captures.adopt_legacy(vault_root, child, self.db.get_job(child.name))
+                    except (KeepSpaceError, OSError, ValueError, OverflowError) as exc:
+                        logger.warning("Legacy input retained at %s: %s", child, exc)
             self._stop_event.clear()
             self._worker_thread = threading.Thread(
                 target=self._worker_loop,
@@ -287,6 +285,7 @@ class JobRunner:
         raw_video_path: Path,
         upload_id: str | None = None,
         sha256: str | None = None,
+        capture_id: str | None = None,
     ) -> dict[str, Any]:
         params = self.settings.resolve_preset_params(preset, engine=engine_name)
         work_dir = self._job_work_dir(job_id)
@@ -326,6 +325,7 @@ class JobRunner:
                 work_dir=work_dir,
                 params=params,
                 sha256=sha256,
+                capture_id=capture_id or job_id,
             )
             self._queue.put(task)
         return job
@@ -373,6 +373,7 @@ class JobRunner:
             )
 
         engine_name = req.engine or self.settings.reconstruction_engine
+        self.settings.check_engine_choice(req.engine)
         preset = req.preset or manifest.reconstruction.preset or self.settings.default_preset
         params = self.settings.resolve_preset_params(
             preset,
@@ -420,6 +421,30 @@ class JobRunner:
             self._queue.put(task)
         return ReconstructResponse(job_id=job_id, space_id=space_id, status="QUEUED")
 
+    def retry_capture(self, capture_id: str, request: ReconstructRequest) -> ReconstructResponse:
+        data, path = captures.read_capture(self.vault.vault_dir, capture_id)
+        sid = data["space_id"]
+        engine = request.engine or data["engine"]
+        if engine == "gsplat":
+            self.settings.check_engine_choice(request.engine)
+        with self.idle_space(sid) as space:
+            if (space / "manifest.json").is_file():
+                published = self.vault.read_manifest(sid)
+                if published.capture_id != capture_id:
+                    raise KeepSpaceError("ERR_SPACE_BUSY", "A different capture already owns this space", 409)
+                if published.publication != "preview":
+                    raise KeepSpaceError("ERR_SPACE_BUSY", "Capture already published", 409)
+                return self._enqueue_reconstruction(space, ReconstructRequest(engine=engine, preset=request.preset))
+            captures.verify(path, data["sha256"])
+            job = f"job_{secrets.token_hex(6)}"
+            self.submit_upload_job(
+                job_id=job, space_id=sid, title=data["title"], captured_at=data["captured_at"],
+                location=data.get("location"), engine_name=engine, preset=request.preset or data["preset"],
+                extract_audio=data.get("extract_audio", True), raw_video_path=path,
+                sha256=data["sha256"], capture_id=capture_id,
+            )
+            return ReconstructResponse(job_id=job, space_id=sid, status="QUEUED")
+
     def list_jobs(self, status: str | None = None, limit: int = 50) -> list[JobStatus]:
         rows = self.db.list_jobs(status=status, limit=limit)
         return [self._to_schema(row) for row in rows]
@@ -465,10 +490,8 @@ class JobRunner:
                 raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
             ctx.terminate_active_processes()
         else:
-            # Clean up staged temp artifacts and raw recording when not actively running.
+            # Only scratch files may be removed.
             shutil.rmtree(self._job_work_dir(job_id), ignore_errors=True)
-            if not row["is_reconstruct"]:
-                _delete_recording_dir(self.settings.resolved_data_dir, job_id)
 
         return JobCancelResponse(job_id=job_id, status="CANCELLED", message="Job cancelled")
 
@@ -484,6 +507,12 @@ class JobRunner:
                 self._execute_task(task)
             except Exception as exc:
                 logger.exception("Unexpected error in worker loop for job %s: %s", task.job_id, exc)
+                try:
+                    self.db.update_job(task.job_id, status="FAILED", stage_label=STAGE_LABELS["FAILED"],
+                                       error_code="ERR_STORAGE" if isinstance(exc, OSError) else "ERR_RECONSTRUCTION_FAILED",
+                                       error_message=str(exc), eta_sec=None)
+                except Exception:
+                    logger.exception("Could not persist terminal state for %s", task.job_id)
             finally:
                 self._queue.task_done()
 
@@ -492,8 +521,7 @@ class JobRunner:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
                 shutil.rmtree(task.work_dir, ignore_errors=True)
-                if not task.is_reconstruct:
-                    _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
+
                 return
 
         flush_lock = threading.Lock()
@@ -503,6 +531,8 @@ class JobRunner:
         last_progress_flush = 0.0
         terminal_stages = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
+        completed = False
+
         def on_progress(
             stage: str,
             label: str,
@@ -511,9 +541,12 @@ class JobRunner:
             eta_sec: int | None,
             log_tail: list[str],
         ) -> None:
-            nonlocal last_stage, last_progress, last_flush, last_progress_flush
+            nonlocal completed, last_stage, last_progress, last_flush, last_progress_flush
             with flush_lock:
                 if ctx.is_cancelled:
+                    return
+                if stage == "COMPLETED":
+                    completed = True
                     return
                 now = monotonic()
                 current_progress = (progress, stage_progress, eta_sec)
@@ -562,12 +595,13 @@ class JobRunner:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
                 shutil.rmtree(task.work_dir, ignore_errors=True)
-                if not task.is_reconstruct:
-                    _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
+
                 return
             if self._stop_event.is_set():
                 shutil.rmtree(task.work_dir, ignore_errors=True)
                 return
+            ctx.capture_id = task.capture_id
+            ctx.raw_sha256 = task.sha256
             self._active_contexts[task.job_id] = ctx
 
         try:
@@ -576,16 +610,18 @@ class JobRunner:
             engine = get_engine(task.engine_name)
             result = engine.run(ctx)
         except JobCancelledError:
-            ctx.log("Job cancelled by user")
+            interrupted = self._stop_event.is_set()
+            ctx.log("Worker shutdown" if interrupted else "Job cancelled by user")
             self.db.update_job(
                 task.job_id,
-                status="CANCELLED",
-                stage_label=STAGE_LABELS["CANCELLED"],
+                status="FAILED" if interrupted else "CANCELLED",
+                stage_label=STAGE_LABELS["FAILED" if interrupted else "CANCELLED"],
+                error_code="ERR_WORKER_STOPPED" if interrupted else None,
+                error_message="Worker stopped. Original retained." if interrupted else None,
                 eta_sec=None,
                 log_tail=ctx.log_tail(),
             )
-            if not task.is_reconstruct and not self._stop_event.is_set():
-                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
+
         except EngineError as err:
             ctx.log(f"ERROR [{err.code}]: {err.message}")
             self.db.update_job(
@@ -597,8 +633,7 @@ class JobRunner:
                 error_message=err.message,
                 log_tail=ctx.log_tail(),
             )
-            if ctx.is_cancelled and not task.is_reconstruct and not self._stop_event.is_set():
-                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
+
         except Exception as exc:
             logger.exception("Job %s failed unexpectedly: %s", task.job_id, exc)
             ctx.log(f"ERROR [ERR_RECONSTRUCTION_FAILED]: {exc}")
@@ -607,18 +642,25 @@ class JobRunner:
                 status="CANCELLED" if ctx.is_cancelled else "FAILED",
                 stage_label=STAGE_LABELS["CANCELLED" if ctx.is_cancelled else "FAILED"],
                 eta_sec=None,
-                error_code="ERR_RECONSTRUCTION_FAILED",
+                error_code="ERR_STORAGE" if isinstance(exc, OSError) else "ERR_RECONSTRUCTION_FAILED",
                 error_message=str(exc),
                 log_tail=ctx.log_tail(),
             )
-            if ctx.is_cancelled and not task.is_reconstruct and not self._stop_event.is_set():
-                _delete_recording_dir(self.settings.resolved_data_dir, task.job_id)
+
         else:
-            if ctx.final_published and not task.is_reconstruct:
-                _retire_recording(task, ctx, result.manifest.assets.raw_video)
+            if ctx.final_published:
+                raw = result.manifest.assets.raw_video
+                _retire_recording(task, ctx, raw)
+                capture_id = task.capture_id or result.manifest.capture_id
+                if capture_id and raw:
+                    captures.retire(ctx.vault_dir, capture_id, ctx.vault_dir / task.space_id / raw,
+                                    ctx.settings.resolved_data_dir)
         finally:
             with self._lock:
                 self._active_contexts.pop(task.job_id, None)
+                if completed:
+                    self.db.update_job(task.job_id, status="COMPLETED", stage_label=STAGE_LABELS["COMPLETED"],
+                                       progress=100.0, stage_progress=100.0, eta_sec=0, log_tail=ctx.log_tail())
             shutil.rmtree(task.work_dir, ignore_errors=True)
 
     @staticmethod

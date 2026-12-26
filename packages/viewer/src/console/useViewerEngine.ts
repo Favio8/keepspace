@@ -72,7 +72,7 @@ export function useViewerEngine(
       onAudioChange: (available, playing) => patch({ audioAvailable: available, audioPlaying: playing }),
       onSwayChange: (on) => patch({ swaying: on }),
       onError: (code, message) => {
-        if (code === "ERR_LOAD_FAILED") patch({ phase: "error", error: message });
+        if (code === "ERR_LOAD_FAILED") patch({ phase: engine.current?.loadedSpaceId ? "ready" : "error", error: message });
         h.current.onError(code, message);
       },
     });

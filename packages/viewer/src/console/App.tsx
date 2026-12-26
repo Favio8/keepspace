@@ -81,6 +81,27 @@ export function App(): JSX.Element {
   const { api, conn } = worker;
   const online = conn === "online";
   const uploads = useUploads(api);
+  type Capture = { capture_id: string; title: string; engine: string };
+  const [captures, setCaptures] = useState<Capture[]>([]);
+  useEffect(() => {
+    if (!online) { setCaptures([]); return; }
+    let alive = true;
+    const reload = () => api.request<{ captures: Capture[] }>("/api/captures").then(r => {
+      if (alive && Array.isArray(r?.captures)) setCaptures(r.captures);
+    }, () => undefined);
+    void reload();
+    const timer = window.setInterval(() => !document.hidden && void reload(), 20000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [api, online, worker.jobs.length, worker.jobs.filter(j => j.status === "FAILED" || j.status === "CANCELLED").length]);
+  const retryCapture = async (id: string, engine: string) => {
+    if (engine === "gsplat" &&
+        !window.confirm("重试将发送抽帧图片和稀疏点云到 Colab，并使用云端 GPU 配额。继续？")) return;
+    try {
+      await api.request("/api/captures/" + encodeURIComponent(id) + "/retry", { method: "POST", json: {engine}, timeoutMs: 120000 });
+      setCaptures(prev => prev.filter(c => c.capture_id !== id));
+      await worker.refreshJobs();
+    } catch (err) { toast(errText(err), "error"); }
+  };
   const demoActive = !online && demo !== null;
 
   // Tauri v2 desktop hardening: reveal window after first paint, suppress browser chrome
@@ -193,6 +214,17 @@ export function App(): JSX.Element {
     };
   }, [api, online, selectedId]);
 
+  const currentSummary = worker.spaces.find(s => s.id === selectedId);
+  useEffect(() => {
+    if (!online || !detail || detail.id !== selectedId || currentSummary?.revision === undefined ||
+        currentSummary.revision <= (detail.revision ?? 0)) return;
+    let live = true;
+    api.getSpace(detail.id).then(d => {
+      if (live) setDetail(prev => prev?.id === d.id && (prev.revision ?? 0) < (d.revision ?? 0) ? d : prev);
+    }, () => undefined);
+    return () => { live = false; };
+  }, [api, online, selectedId, detail, currentSummary?.revision]);
+
   // Mirror the selection in `?space=` (shareable / reload-safe) without adding history entries.
   useEffect(() => {
     if (!online) return;
@@ -303,7 +335,7 @@ export function App(): JSX.Element {
     const url = demoActive ? space.urls.splat : api.url(space.urls.splat);
     if (!url) return null;
     // Cache-bust after re-reconstruction / preview → HD export (same path, new content).
-    const v = encodeURIComponent(`${space.reconstruction.created_at}~${space.reconstruction.splat_count}`);
+    const v = encodeURIComponent(space.model_version ?? `${space.reconstruction.created_at}~${space.reconstruction.splat_count}`);
     return `${url}${url.includes("?") ? "&" : "?"}v=${v}`;
   })();
   const audioUrl = space ? (demoActive ? space.urls.ambient_audio : api.url(space.urls.ambient_audio)) : null;
@@ -318,11 +350,15 @@ export function App(): JSX.Element {
     else if (selectedRef.current === next.id) setDetail(next);
   };
 
-  const savePins = async (pins: MemoryPin[]): Promise<void> => {
+  const savePins = async (pins: MemoryPin[], base?: MemoryPin): Promise<void> => {
     if (!space) return;
     if (demoActive) return updateSpace({ ...space, pins });
     try {
-      updateSpace(await api.savePins(space.id, pins));
+      const original = base ? { ...space, pins: space.pins.map(pin => pin.id === base.id ? base : pin) } : space;
+      const saved = await api.savePins(original, pins);
+      updateSpace(saved);
+      if (saved.pins.some(pin => pin.id.startsWith("conflict_") && !pins.some(p => p.id === pin.id)))
+        toast("同一锚点有其他修改，已保留冲突副本", "warn");
       void worker.refreshSpaces();
     } catch (err) {
       throw new Error(err instanceof ApiError && err.code === "ERR_PIN_LIMIT_EXCEEDED" ? "已达到单空间 100 个锚点上限" : errText(err));
@@ -337,7 +373,7 @@ export function App(): JSX.Element {
   const setDefaultView = async (camera: CameraPose): Promise<void> => {
     if (!space) return;
     if (demoActive) return updateSpace({ ...space, initial_camera: camera });
-    updateSpace(await api.patchSpace(space.id, { initial_camera: camera }));
+    updateSpace(await api.patchSpace(space.id, { base_revision: space.revision, initial_camera: camera }));
   };
 
   const renameSpace = async ({ title, locationName }: SpaceEdit): Promise<void> => {
@@ -346,7 +382,7 @@ export function App(): JSX.Element {
       ? { name: locationName, lat: space.location?.lat ?? null, lng: space.location?.lng ?? null }
       : null;
     try {
-      updateSpace(await api.patchSpace(space.id, { title, location: loc }));
+      updateSpace(await api.patchSpace(space.id, { base_revision: space.revision, title, location: loc }));
       void worker.refreshSpaces();
       toast("空间信息已更新", "success");
     } catch (err) {
@@ -461,6 +497,8 @@ export function App(): JSX.Element {
         resolveUrl={(path) => (demoActive ? path : api.url(path))}
         onSelect={selectSpace}
         onOpenPairing={() => setPairingOpen(true)}
+        captures={captures}
+        onRetryCapture={retryCapture}
         onCancelJob={cancelJob}
         onCancelUpload={uploads.cancel}
         onDismissUpload={uploads.dismiss}
@@ -483,6 +521,9 @@ export function App(): JSX.Element {
         onUploadPhoto={uploadPhoto}
         onSetDefaultView={setDefaultView}
         onReconstruct={reconstruct}
+        presets={worker.pairing?.presets}
+        versionsApi={api}
+        onRestore={updated => { updateSpace(updated); void worker.refreshSpaces(); }}
         onRenameSpace={renameSpace}
         onDeleteSpace={deleteSpace}
       />

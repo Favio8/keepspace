@@ -406,12 +406,12 @@ class WorkerDB:
             try:
                 if status:
                     rows = conn.execute(
-                        "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                        "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                         (status.upper(), clamped_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                        "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?",
                         (clamped_limit,),
                     ).fetchall()
             finally:
@@ -430,6 +430,28 @@ class WorkerDB:
             finally:
                 if not found:
                     self._release_if_idle(conn)
+
+    def active_spaces(self) -> set[str]:
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                return {r[0] for r in conn.execute(f"SELECT DISTINCT space_id FROM jobs WHERE {_ACTIVE_JOB}")}
+            finally:
+                self._release_if_idle(conn)
+
+    def reconcile_publication(self, job_id: str, space_id: str, label: str) -> None:
+        """The durable commit can precede the last status write by a process crash."""
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                conn.execute(
+                    f"UPDATE jobs SET status='COMPLETED', stage_label=?, progress=100, stage_progress=100, "
+                    f"eta_sec=0, updated_at=? WHERE job_id=? AND space_id=? AND {_ACTIVE_JOB}",
+                    (label, utc_iso_now(), job_id, space_id),
+                )
+                conn.commit()
+            finally:
+                self._release_if_idle(conn)
 
     def fail_interrupted_jobs(self, label: str) -> int:
         with self._lock:

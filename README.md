@@ -21,6 +21,14 @@ English · **[简体中文](README.zh-CN.md)**
 
 **KeepSpace** turns a short handheld phone video into a walk-through 3D memory you own forever — your college dorm before graduation, a lab before moving out, or a street corner from a trip. Your PC reconstructs and archives each space in an open folder format; your phone syncs compact `.spz` scenes for instant offline viewing, ambient soundscapes, and 3D Memory Pins.
 
+## Upgrading and recovery
+
+Update the desktop and phone together. Existing albums remain readable. Strict older clients require an upgrade to accept the added metadata fields. Stop the Worker and back up the entire vault and data directory first. Pending recordings can live under `vault/_captures/` or the legacy `data/recordings/`.
+
+The desktop sidebar lists recoverable captures. Open the reconstruction drawer for version history and the pin list to place unmatched pins. Long-press a phone gallery card to rename a space offline or export a portable ZIP without the raw video and precise location fields. Check photos and notes before sharing. Cloud training is opt-in and can use paid GPU quota.
+
+[Archive and backup guide](docs/VAULT_SPEC.md) · [API contracts](docs/CONTRACTS.md) · [Reliability checks (中文)](docs/RELIABILITY.zh-CN.md)
+
 ## Why KeepSpace?
 
 - **Built to Last a Decade (Vault-First, Zero Lock-In)** — Every memory lives in its own plain directory (`vault/{id}/`) containing `manifest.json`, standard Niantic **SPZ v3** / `.ply` splats, `ambient.m4a`, `cover.jpg`, `attachments/`, and original `raw/` footage. Delete the SQLite database and restart: 100% of your album is automatically rediscovered from disk.
@@ -105,6 +113,8 @@ The bootstrap script automatically creates `.env`, sets up `apps/worker/.venv`, 
 ### Docker Self-Hosting (Linux / NAS)
 
 ```bash
+# Set ADVERTISED_HOST to the host LAN address and PORT to the published port.
+# Ensure KEEPSPACE_UID / KEEPSPACE_GID can write to both mounted directories.
 docker compose up -d --build
 docker compose logs -f keepspace-worker
 ```
@@ -237,20 +247,22 @@ cd apps/mobile && npm install && npx expo start --android
 ### 3. Full Automated Verification Suite
 
 ```powershell
-# Worker strict unit & regression suite (277 tests, 0 warnings)
+# Worker strict unit & regression suite (warnings treated as errors)
 apps/worker/.venv/Scripts/pytest.exe apps/worker/tests -v -W error
 
 # End-to-end API, resumable upload, pins & SQLite-loss recovery (6/6)
 apps/worker/.venv/Scripts/python.exe scripts/e2e_verify.py
 
-# Viewer unit (17/17) + headless WebGL2 browser verification (81/81)
+# Viewer unit + headless WebGL2 browser verification (81/81)
 npm --prefix packages/viewer run verify
 
-# Desktop Rust tests (13/13) & formatting
-cd apps/desktop/src-tauri && cargo test && cargo fmt --check
+# Desktop Rust tests & formatting
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 
 # Mobile TypeScript & Expo Doctor (18/18)
-cd apps/mobile && npx tsc --noEmit && npx expo-doctor
+npm --prefix apps/mobile test
+npm --prefix apps/mobile run typecheck
 ```
 
 ---

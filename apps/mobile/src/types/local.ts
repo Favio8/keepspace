@@ -4,6 +4,8 @@
 import type { CapturePreset, EngineName, Manifest, NodeEndpoint, SpaceLocation, SpaceSummary } from './contracts';
 
 export interface NodeCredentials {
+  nodeId?: string;
+  legacy?: boolean;
   baseUrl: string;
   token: string;
   nodeName: string | null;
@@ -23,6 +25,7 @@ export type UploadTaskStatus =
   | 'cancelled';
 
 export interface UploadTask {
+  nodeId: string | null;
   id: string;
   fileUri: string;
   filename: string;

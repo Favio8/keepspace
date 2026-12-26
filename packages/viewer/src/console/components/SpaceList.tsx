@@ -36,6 +36,8 @@ function Cover({ space, src }: { space: SpaceSummary; src: string | null }): JSX
           {space.pin_count}
         </span>
       )}
+      {space.publication === "preview" ? <span class="ks-card__engine">预览版</span>
+        : space.reconstruction.partial ? <span class="ks-card__engine">局部重建</span> : null}
       {space.reconstruction.engine === "mock" && <span class="ks-card__engine">MOCK</span>}
     </div>
   );

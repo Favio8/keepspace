@@ -50,6 +50,9 @@ export interface RemoteSettingsPatch {
 }
 
 export interface PairingInfo {
+  presets?: Record<string, Record<string, { target_frames: number; max_splats: number; iterations: number }>>;
+  cloud_cleanup_pending?: boolean;
+  node_id?: string;
   node_name: string;
   lan_ip: string;
   port: number;
@@ -77,6 +80,7 @@ export interface Location {
 }
 
 export interface Reconstruction {
+  partial?: boolean;
   engine: EngineName;
   preset: PresetName;
   frames_used: number;
@@ -87,6 +91,10 @@ export interface Reconstruction {
 }
 
 export interface SpaceSummary {
+  revision?: number;
+  model_version?: string | null;
+  coordinate_frame_id?: string | null;
+  publication?: "preview" | "final";
   id: string;
   title: string;
   captured_at: string;
@@ -99,7 +107,19 @@ export interface SpaceSummary {
   reconstruction: Reconstruction;
 }
 
+export interface ModelVersion {
+  version: string;
+  active: boolean;
+  publication: string;
+  reconstruction: Reconstruction;
+}
+
 export interface SpaceDetail {
+  unplaced_pins?: Record<string, string>;
+  revision?: number;
+  model_version?: string | null;
+  coordinate_frame_id?: string | null;
+  publication?: "preview" | "final";
   schema_version: "1.0";
   id: string;
   title: string;
@@ -194,6 +214,7 @@ export interface ReconstructRequest {
 }
 
 export interface SpacePatch {
+  base_revision?: number;
   title?: string;
   location?: Location | null;
   initial_camera?: CameraPose;

@@ -29,6 +29,7 @@ from app.engines.base import (
     PoseEstimationResult,
     TrainingResult,
 )
+from app.engines import sfm_cache
 from app.engines.exporter import finalize_space_export
 from app.engines.filters import (
     compute_laplacian_variance,
@@ -230,6 +231,8 @@ class BrushEngine(BaseReconstructionEngine):
             selected_frames=final_frames,
             cover_path=cover_path,
             ambient_audio_path=ambient_path,
+            timestamps={dst.name: (int(src.stem[5:]) - 1) / fps
+                        for src, dst in zip(selected, final_frames) if src.stem[5:].isdigit()},
         )
 
     @staticmethod
@@ -344,6 +347,18 @@ class BrushEngine(BaseReconstructionEngine):
         sparse_root = ctx.work_dir / "sparse"
         sparse_root.mkdir(parents=True, exist_ok=True)
 
+        total = len(frames.selected_frames)
+        try:
+            cache_key = sfm_cache.key_for(ctx, frames, colmap_bin)
+        except OSError:
+            cache_key = None
+        if cache_key:
+            reused = sfm_cache.restore_sparse(ctx, cache_key, sparse_root / "0", total)
+            if reused:
+                ctx.log(f"Reused verified SfM solution ({reused}/{total} frames)")
+                ctx.report_stage("SFM", 95.0)
+                return self._finish_poses(ctx, frames, colmap_bin, sparse_root / "0", reused, total)
+
         pre_steps: list[tuple[str, float, list[str]]] = [
             (
                 "feature_extractor",
@@ -393,14 +408,12 @@ class BrushEngine(BaseReconstructionEngine):
                 )
             ctx.report_stage("SFM", stage_pct)
 
-        total = len(frames.selected_frames)
-
         min_ratio = ctx.settings.sfm_min_registration_ratio
 
         def usable(reg: int, pts: int) -> bool:
             ratio = reg / total if total else 0.
             return reg > 0 and (ratio >= min_ratio or (
-                reg >= 24 and ratio >= 0.42 and pts >= 2500
+                ctx.settings.sfm_allow_partial and reg >= 24 and ratio >= 0.42 and pts >= 2500
             ))
 
         # Reserve each attempt separately until we know which model won. Brush
@@ -434,7 +447,7 @@ class BrushEngine(BaseReconstructionEngine):
                     retry_locked(lambda: sparse_root.rename(dest))
                     continue
 
-                model, reg, pts = select_and_promote_best_colmap_model(sparse_root, log=ctx.log)
+                model, reg, pts = select_and_promote_best_colmap_model(sparse_root, log=ctx.log, usable=usable, total=total)
                 retry_locked(lambda: sparse_root.rename(dest))
                 if reg:
                     models.append((reg, pts, dest / model.relative_to(sparse_root)))
@@ -491,6 +504,14 @@ class BrushEngine(BaseReconstructionEngine):
             f"({ratio * 100:.1f}%, {points3d_count} 3D points)"
         )
 
+        if cache_key and ratio >= min_ratio:
+            try:
+                sfm_cache.save_sparse(ctx, cache_key, sparse_model_dir)
+            except OSError as exc:
+                ctx.log(f"Could not cache SfM solution: {exc}")
+        return self._finish_poses(ctx, frames, colmap_bin, sparse_model_dir, registered, total)
+
+    def _finish_poses(self, ctx, frames, colmap_bin, sparse_model_dir, registered, total) -> PoseEstimationResult:
         dataset_dir, sparse_model_dir = self._undistort(
             ctx, colmap_bin, frames.frames_dir, sparse_model_dir
         )
@@ -791,6 +812,8 @@ class BrushEngine(BaseReconstructionEngine):
             max_splats = int(ctx.params.get("max_splats", ctx.settings.max_splats))
             spz_dest = training.splat_path.with_name("scene.spz")
             converter = convert_npz_to_spz if suffix == ".npz" else convert_ply_to_spz
+            from app.engines.registration import register_to_archive
+            register_to_archive(ctx, frames, poses)
             stats, updated_alignment = converter(
                 training.splat_path,
                 spz_dest,

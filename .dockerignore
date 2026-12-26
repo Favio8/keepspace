@@ -36,6 +36,11 @@ packages/viewer/dist/
 packages/viewer/dist-embed/
 packages/viewer/.verify/
 apps/mobile/
+apps/desktop/
+apps/worker/.env
+scripts/
+docs/
+packages/viewer/tsconfig*.tsbuildinfo
 
 # Docs & OS junk
 .DS_Store

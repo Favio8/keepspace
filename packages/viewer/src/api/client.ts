@@ -107,6 +107,7 @@ export interface DiscoverOptions {
 
 export class ApiClient {
   baseUrl: string;
+  nodeId?: string;
   token: string | null;
   /** Address the user typed in the offline panel: probed before every other candidate. */
   private preferred: string | null = null;
@@ -262,6 +263,7 @@ export class ApiClient {
   /** Bootstraps pairing info (and the token on localhost). */
   async bootstrap(): Promise<PairingInfo> {
     const info = await this.request<PairingInfo>("/api/pairing/info", { timeoutMs: 5000 });
+    this.nodeId = info.node_id;
     if (info.token) this.setToken(info.token);
     return info;
   }
@@ -311,6 +313,7 @@ export class ApiClient {
     opts.signal?.addEventListener("abort", onAbort);
     if (opts.signal?.aborted) ctrl.abort();
     let res: Response;
+    let text: string;
     try {
       res = await fetch(`${opts.baseUrl ?? this.baseUrl}${path}`, {
         method: opts.method ?? "GET",
@@ -319,6 +322,7 @@ export class ApiClient {
         credentials: "same-origin",
         signal: ctrl.signal,
       });
+      text = await res.text();
     } catch (err) {
       const aborted = opts.signal?.aborted;
       throw new ApiError(0, aborted ? "ERR_ABORTED" : "ERR_OFFLINE", aborted ? "Request aborted" : `Worker unreachable (${String(err)})`);
@@ -326,7 +330,6 @@ export class ApiClient {
       window.clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
     }
-    const text = await res.text();
     let data: unknown = null;
     if (text) {
       try {
@@ -382,8 +385,25 @@ export class ApiClient {
   deleteSpace(id: string): Promise<{ deleted: boolean; space_id: string }> {
     return this.request(`/api/spaces/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
-  savePins(id: string, pins: MemoryPin[]): Promise<SpaceDetail> {
-    return this.request(`/api/spaces/${encodeURIComponent(id)}/pins`, { method: "PATCH", json: { pins } });
+  async savePins(space: SpaceDetail, pins: MemoryPin[]): Promise<SpaceDetail> {
+    const path = "/api/spaces/" + encodeURIComponent(space.id) + "/pins";
+    const old = new Map(space.pins.map(p => [p.id, p]));
+    const next = new Map(pins.map(p => [p.id, p]));
+    const changes = [...new Set([...old.keys(), ...next.keys()])]
+      .map(id => ({id, before: old.get(id) ?? null, after: next.get(id) ?? null}))
+      .filter(op => JSON.stringify(op.before) !== JSON.stringify(op.after));
+    const submit = (revision: number) => this.request<SpaceDetail>(path, {
+      method: "PATCH", json: {base_revision: revision, changes},
+    });
+    try {
+      return await submit(space.revision ?? 0);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== "ERR_REVISION_CONFLICT") throw error;
+      const latest = await this.getSpace(space.id);
+      if (latest.coordinate_frame_id !== space.coordinate_frame_id)
+        throw new Error("重建后空间坐标已变化，请重新定位锚点");
+      return submit(latest.revision ?? 0);
+    }
   }
   uploadAttachment(id: string, file: File): Promise<AttachmentResponse> {
     const form = new FormData();

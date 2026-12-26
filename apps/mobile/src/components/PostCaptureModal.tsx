@@ -71,7 +71,7 @@ const ENGINE_META: Record<EngineName, { label: string; hint: string; icon: keyof
 };
 
 /** Real engines first, the demo engine always last. */
-const ENGINE_ORDER: EngineName[] = ['gsplat', 'brush', 'mock'];
+const ENGINE_ORDER: EngineName[] = ['brush', 'gsplat', 'mock'];
 
 const EMPTY: string[] = [];
 
@@ -164,22 +164,10 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
 
   const availableEngines = liveEngines.length > 0 ? liveEngines : cachedEngines;
   const nodeDefault = liveDefault ?? cachedDefault;
-  const engines = ENGINE_ORDER.filter((e) => availableEngines.includes(e));
-  const realEngines = engines.filter((e) => e !== 'mock');
-  /** The demo engine is only ever visible when it is literally the node's only engine. */
-  const visibleEngines = realEngines.length > 0 ? realEngines : engines;
-  /** Two real engines (e.g. gsplat + brush): first-class "生成方式" switcher. */
-  const showEngineSwitch = realEngines.length > 1;
-  const defaultEngine: EngineName | null =
-    isEngineName(nodeDefault) && visibleEngines.includes(nodeDefault)
-      ? nodeDefault
-      : showEngineSwitch
-        ? realEngines[0]
-        : isEngineName(nodeDefault)
-          ? nodeDefault
-          : null;
-  /** Engine the job will actually run on (drives preset hints). */
-  const effectiveEngine: EngineName | null = engine ?? defaultEngine;
+  const engines = ENGINE_ORDER.filter(e => availableEngines.includes(e));
+  const visibleEngines = engines.length ? engines : (isEngineName(nodeDefault) ? [nodeDefault] : ['brush', 'mock'] as EngineName[]);
+  const local = visibleEngines.includes('brush') ? 'brush' : visibleEngines.includes('mock') ? 'mock' : null;
+  const effectiveEngine = engine && visibleEngines.includes(engine) ? engine : local;
   const [placeText, setPlaceText] = useState('');
   const placeTextRef = useRef('');
   const placeTouchedRef = useRef(false);
@@ -291,7 +279,14 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
     }
   };
 
-  const submit = async (): Promise<void> => {
+  const submit = async (cloudConfirmed = false): Promise<void> => {
+    if (!effectiveEngine) { setError('请选择生成方式'); return; }
+    if (effectiveEngine === 'gsplat' && !cloudConfirmed) {
+      Alert.alert('使用 Colab 云端 GPU？', '将发送抽帧图片和稀疏点云，可能消耗付费算力。原始录像与声音保留在本地。', [
+        { text: '取消', style: 'cancel' }, { text: '使用云端', onPress: () => void submit(true) },
+      ]);
+      return;
+    }
     if (!capture || saving) return;
     const clean = title.trim().slice(0, MANIFEST_LIMITS.titleMax);
     if (!clean) {
@@ -306,17 +301,21 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
         ? { name: typedPlace ?? location?.name ?? null, lat: location?.lat ?? null, lng: location?.lng ?? null }
         : null;
     try {
-      await enqueueCapture({
+      const saved = await enqueueCapture({
         sourceUri: capture.uri,
         title: clean,
         capturedAt: isoWithOffset(capture.startedAt),
         location: finalLocation,
         extractAudio: extractAudio && !capture.muted,
         preset,
-        engine: showEngineSwitch ? effectiveEngine : null,
+        engine: effectiveEngine,
         durationSec: capture.durationSec,
       });
-      await FileSystem.deleteAsync(capture.uri, { idempotent: true }).catch(() => undefined);
+      if (saved.status === 'failed') {
+        showToast('录像已保存', { tone: 'warn', detail: saved.error ?? '请检查上传队列' });
+        onQueued();
+        return;
+      }
       showToast('已开始上传', {
         tone: 'success',
         detail: isOnline() ? '正在传到电脑生成 3D 空间' : '录像已保存，连上电脑后自动上传',
@@ -329,6 +328,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
   };
 
   const confirmDiscard = (): void => {
+    if (saving) return;
     Alert.alert('放弃这段录像？', '录像将从手机删除，无法恢复。', [
       { text: '保留', style: 'cancel' },
       {
@@ -468,7 +468,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               />
             </View>
 
-            {showEngineSwitch ? (
+            {visibleEngines.length > 0 ? (
               <>
                 <Text style={styles.label}>生成方式</Text>
                 <View style={styles.segment} accessibilityRole="radiogroup">

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
+
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 
@@ -19,7 +22,7 @@ from app.schemas import (
 )
 from app.services.job_runner import JobRunner
 from app.storage import storage_lock
-from app.vault import MAX_ATTACHMENT_BYTES, VaultService
+from app.vault import MAX_ATTACHMENT_BYTES, VaultService, safe_asset_path
 
 router = APIRouter(
     prefix="/api/spaces",
@@ -52,6 +55,10 @@ def delete_space(space_id: str, request: Request) -> SpaceDeleteResponse:
     runner: JobRunner = request.app.state.job_runner
     with runner.idle_space(space_id):
         vault.delete_space(space_id)
+        # Derived camera poses and sparse points must not outlive an intentional deletion.
+        cache = runner.settings.resolved_data_dir / "sfm-cache" / space_id
+        if cache.is_dir() and cache.resolve() == cache:
+            shutil.rmtree(cache, ignore_errors=True)
     return SpaceDeleteResponse(space_id=space_id)
 
 
@@ -65,6 +72,7 @@ def update_space(
     with storage_lock(vault.resolve_space_dir(space_id)):
         manifest = vault.read_manifest(space_id)
 
+        _check_revision(payload.base_revision, manifest.revision)
         fields_set = payload.model_fields_set
         if "title" in fields_set and payload.title is not None:
             manifest.title = payload.title
@@ -73,8 +81,9 @@ def update_space(
         if "initial_camera" in fields_set and payload.initial_camera is not None:
             manifest.initial_camera = payload.initial_camera
 
+        manifest.revision += 1
         vault.write_manifest(manifest)
-    return vault.get_space_detail(space_id)
+        return vault.get_space_detail(space_id)
 
 
 @router.patch("/{space_id}/pins", response_model=SpaceDetail)
@@ -83,20 +92,51 @@ def replace_pins(
     payload: PinsUpdateRequest,
     request: Request,
 ) -> SpaceDetail:
-    if len(payload.pins) > MAX_PINS_PER_SPACE:
-        raise KeepSpaceError(
-            code="ERR_PIN_LIMIT_EXCEEDED",
-            message=f"A space can hold at most {MAX_PINS_PER_SPACE} memory pins (received {len(payload.pins)})",
-            status_code=400,
-            details={"limit": MAX_PINS_PER_SPACE, "received": len(payload.pins)},
-        )
-
     vault: VaultService = request.app.state.vault
     with storage_lock(vault.resolve_space_dir(space_id)):
         manifest = vault.read_manifest(space_id)
-        manifest.pins = payload.pins
-        vault.write_manifest(manifest)
-    return vault.get_space_detail(space_id)
+        _check_revision(payload.base_revision, manifest.revision)
+        pins = {pin.id: pin for pin in manifest.pins}
+        if payload.pins is not None:  # v1 clients
+            pins = {pin.id: pin for pin in payload.pins}
+        pending_frames = {}
+        for op in payload.changes or []:
+            current = pins.get(op.id)
+            if current == op.after:
+                continue
+            changed_id = op.id
+            if current == op.before:
+                if op.after is None:
+                    pins.pop(op.id, None)
+                else:
+                    pins[op.id] = op.after
+            elif op.after is not None:
+                # Same pin edited twice, or an offline edit raced a deletion.
+                # Stable ID makes a lost-response replay safe.
+                key = "conflict_" + hashlib.sha256(op.after.model_dump_json().encode()).hexdigest()[:24]
+                pins.setdefault(key, op.after.model_copy(update={"id": key}))
+                changed_id = key
+            if op.after is not None and op.source_frame and op.source_frame != (manifest.coordinate_frame_id or "legacy"):
+                pending_frames[changed_id] = op.source_frame
+            # If a delete conflicts with another user's edit, keep the edit.
+        if len(pins) > MAX_PINS_PER_SPACE:
+            raise KeepSpaceError("ERR_PIN_LIMIT_EXCEEDED", "Merge exceeds 100 pins. Keep both copies until resolved.", 400,
+                                 {"limit": MAX_PINS_PER_SPACE, "received": len(pins)})
+        updated = list(pins.values())
+        if updated != manifest.pins:
+            positions = {p.id: p.position for p in manifest.pins}
+            manifest.unplaced_pins = {p.id: manifest.unplaced_pins[p.id] for p in updated
+                                      if p.id in manifest.unplaced_pins and positions.get(p.id) == p.position}
+            manifest.unplaced_pins.update(pending_frames)
+            manifest.pins = updated
+            manifest.revision += 1
+            vault.write_manifest(manifest)
+        return vault.get_space_detail(space_id)
+
+
+def _check_revision(base: int | None, current: int) -> None:
+    if base is not None and base != current:
+        raise KeepSpaceError("ERR_REVISION_CONFLICT", "空间已更新，请合并最新修改", 409, {"revision": current})
 
 
 @router.post(
@@ -128,3 +168,36 @@ def reconstruct_space(
 ) -> ReconstructResponse:
     runner: JobRunner = request.app.state.job_runner
     return runner.submit_reconstruct_job(space_id, payload)
+
+
+@router.get("/{space_id}/versions")
+def list_versions(space_id: str, request: Request):
+    from app import versions
+    vault = request.app.state.vault
+    space = vault.resolve_space_dir(space_id)
+    with storage_lock(space):
+        current = vault.read_manifest(space_id)
+        entries = []
+        root = safe_asset_path(space, "versions")
+        if root.is_dir():
+            for path in root.iterdir():
+                try:
+                    entries.append(versions.load_version(space, path.name))
+                except KeepSpaceError:
+                    continue
+        if current.model_version and not any(m.model_version == current.model_version for m in entries):
+            entries.append(current)
+        return {"versions": [
+            {"version": m.model_version, "active": m.model_version == current.model_version,
+             "publication": m.publication, "reconstruction": m.reconstruction}
+            for m in sorted(entries, key=lambda x: x.reconstruction.created_at, reverse=True)
+        ]}
+
+
+@router.post("/{space_id}/versions/{version}/restore", response_model=SpaceDetail)
+def restore_version(space_id: str, version: str, request: Request):
+    from app.versions import restore
+
+    with request.app.state.job_runner.idle_space(space_id) as space:
+        restore(space, version)
+        return request.app.state.vault.get_space_detail(space_id)

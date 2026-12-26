@@ -193,9 +193,14 @@ def _check_allocation_timeout(name: str, distro: str) -> None:
 
 def _stop(path: Path, name: str, distro: str) -> bool:
     """Cleanup deliberately bypasses the cancelled JobContext and expired job timer."""
+    deadline = time.monotonic() + 22.0
+
     def run(*args: str) -> subprocess.CompletedProcess:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args, 0)
         return subprocess.run(
-            _command(distro, *args), capture_output=True, timeout=25,
+            _command(distro, *args), capture_output=True, timeout=min(remaining, 7.0),
             encoding="utf-8", errors="replace", check=False,
         )
 
@@ -211,7 +216,7 @@ def _stop(path: Path, name: str, distro: str) -> bool:
         except (OSError, ValueError, subprocess.SubprocessError):
             logger.exception("Colab cleanup error for %s", name)
         if attempt < 2:
-            time.sleep(1 + attempt)
+            time.sleep(max(0, min(1 + attempt, deadline - time.monotonic())))
     logger.error("Could not confirm termination of %s. Retaining lease for recovery.", name)
     return False
 

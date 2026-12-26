@@ -19,14 +19,12 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 $WorkerDir = Join-Path $RepoRoot "apps\worker"
-$ViewerDir = Join-Path $RepoRoot "packages\viewer"
 $VenvDir = Join-Path $WorkerDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $EnvFile = Join-Path $RepoRoot ".env"
 $EnvExample = Join-Path $RepoRoot ".env.example"
 $ReqFile = Join-Path $WorkerDir "requirements.txt"
 $ReqStamp = Join-Path $VenvDir ".requirements.sha256"
-$ViewerDistIndex = Join-Path $ViewerDir "dist\index.html"
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor DarkYellow
@@ -59,21 +57,6 @@ function Find-Python311 {
     return $null
 }
 
-function Find-Node20 {
-    $cmd = Get-Command "node" -ErrorAction SilentlyContinue
-    if (-not $cmd) { return $null }
-    try {
-        $v = (& $cmd.Source --version 2>$null | Select-Object -First 1).Trim()
-        if ($v -match '^v(\d+)\.') {
-            if ([int]$Matches[1] -ge 20) {
-                return @{ Exe = $cmd.Source; Version = $v }
-            }
-        }
-    } catch {}
-    return $null
-}
-
-# Keep Settings precedence: process environment > worker .env > root .env.
 function Get-KeepSpacePort {
     $value = "8787"
     foreach ($file in @($EnvFile, (Join-Path $WorkerDir ".env"))) {
@@ -158,31 +141,11 @@ if ($ReinstallDeps -or ($reqHash -ne $installedHash)) {
 Write-Host "[3/5] Worker Python environment ready." -ForegroundColor Green
 
 # 4. Ensure Desktop Web Console (packages/viewer/dist) is built
-if ($RebuildViewer -or -not (Test-Path $ViewerDistIndex)) {
-    $node = Find-Node20
-    if (-not $node) {
-        Write-Host "[WARN] Node.js 20+ not found; skipping Desktop Console build." -ForegroundColor Yellow
-        Write-Host "       Install Node.js LTS: winget install OpenJS.NodeJS.LTS" -ForegroundColor Gray
-    } else {
-        Write-Host "[4/5] Building Desktop 3D Web Console (packages\viewer)..." -ForegroundColor Cyan
-        Push-Location $ViewerDir
-        try {
-            if (-not (Test-Path (Join-Path $ViewerDir "node_modules"))) {
-                & npm install
-                if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
-            }
-            & npm run build
-            if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
-        } finally {
-            Pop-Location
-        }
-        Write-Host "[4/5] Desktop 3D Web Console built." -ForegroundColor Green
-    }
-} else {
-    Write-Host "[4/5] Desktop 3D Web Console already built (use -RebuildViewer to force)." -ForegroundColor Green
-}
+$viewerArgs = @((Join-Path $ScriptDir "viewer_build.py"))
+if ($RebuildViewer) { $viewerArgs += "--force" }
+& $VenvPython @viewerArgs
+if ($LASTEXITCODE -ne 0) { throw "Viewer build failed" }
 
-# 5. Check Windows Firewall for LAN phone pairing (non-fatal)
 try {
     $fwOut = & netsh advfirewall firewall show rule name="KeepSpace Worker" 2>&1 | Out-String
     if ($fwOut -notmatch "KeepSpace Worker") {

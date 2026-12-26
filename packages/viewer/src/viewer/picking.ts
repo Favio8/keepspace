@@ -311,10 +311,8 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
       return out;
     }
   }
-  const core = hits.find((h) => h.m2 <= 1);
-  const out = core ? toHit(origin, [dx, dy, dz], core, 1 - transmittance) : null;
   hits.length = 0;
-  return out;
+  return null;
 }
 
 function toHit(o: Vec3, d: Vec3, h: Candidate, alpha: number): PickHit {

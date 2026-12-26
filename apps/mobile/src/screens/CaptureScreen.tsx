@@ -39,6 +39,7 @@ import { PostCaptureModal, type CaptureResult } from '../components/PostCaptureM
 import { RecordingRing } from '../components/RecordingRing';
 import { showToast } from '../components/Toast';
 import { useStabilityMonitor } from '../hooks/useStabilityMonitor';
+import { persistTake } from '../services/uploadQueue';
 import { setCaptureActive } from '../services/nodeService';
 import { createStore, useStore, type Store } from '../state/store';
 import { getSetting, setSetting } from '../storage/database';
@@ -405,18 +406,16 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     setRecording(true);
     try {
       const video = await cam.recordAsync({ maxDuration: MAX_SEC });
+      const uri = video?.uri ? await persistTake(video.uri).catch(() => video.uri) : null;
       if (!mountedRef.current) {
-        if (video?.uri) {
-          void FileSystem.deleteAsync(video.uri, { idempotent: true }).catch(() => undefined);
-        }
         return;
       }
       const s = startRef.current;
       const durationSec = s ? Math.min(MAX_SEC, (Date.now() - s.ms) / 1000) : 0;
-      if (video?.uri) {
+      if (uri) {
         // Unmount CameraView while PostCaptureModal is open to save battery & camera thermal load.
         setReady(false);
-        setResult({ uri: video.uri, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
+        setResult({ uri, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
       } else {
         showToast('未能保存录像，请重试', { tone: 'warn' });
       }

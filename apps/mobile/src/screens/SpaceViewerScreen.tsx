@@ -329,7 +329,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     webRef.current?.injectJavaScript(swayScript(next));
   }, []);
 
-  const splatUrlFor = useCallback((m: Manifest): string => splatUrlOverride.current ?? spaceFileUri(m.id, m.assets.splat), []);
+  const splatUrlFor = useCallback((m: Manifest): string => splatUrlOverride.current ?? (spaceFileUri(m.id, m.assets.splat) + '?v=' +
+    encodeURIComponent(m.model_version ?? m.reconstruction.created_at)), []);
 
   const sendLoad = useCallback(
     (m: Manifest, splatBase64?: string) => {
@@ -342,7 +343,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           // Ambient audio is played natively (expo-av) so it survives WebView autoplay policies.
           ambientAudioUrl: null,
           initialCamera: m.initial_camera,
-          pins: m.pins,
+          pins: m.pins.filter(pin => !m.unplaced_pins?.[pin.id]),
           autoPlayAudio: false,
         }),
       );
@@ -361,6 +362,10 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         if (!alive || !m) return;
         const prev = manifestRef.current;
         if (prev && JSON.stringify(prev) === JSON.stringify(m)) return;
+        if (prev && prev.model_version !== m.model_version) {
+          base64Tried.current = false;
+          splatUrlOverride.current = null;
+        }
         manifestRef.current = m;
         setManifest(m);
         if (readyRef.current) sendLoad(m);
@@ -543,7 +548,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         splatFormat: splatFormatOf(m.assets.splat),
         ambientAudioUrl: null,
         initialCamera: m.initial_camera,
-        pins: m.pins,
+        pins: m.pins.filter(pin => !m.unplaced_pins?.[pin.id]),
         autoPlayAudio: false,
       }),
     [splatUrlFor],

@@ -1,3 +1,4 @@
+import type { DecodeBudget } from "./splatData";
 /**
  * Niantic SPZ loader (gzipped, quantized Gaussians), versions 2 and 3.
  * Decompression uses fflate streaming `Gunzip` with a strict uncompressed-size cap (512 MiB)
@@ -58,9 +59,9 @@ function safeGunzip(input: Uint8Array, maxBytes = MAX_SPZ_UNCOMPRESSED_BYTES): U
   return out;
 }
 
-export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
+export function loadSpz(buffer: ArrayBuffer | Uint8Array, budget?: DecodeBudget): SplatData {
   const input = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  const raw = isGzip(input) ? safeGunzip(input) : input;
+  const raw = isGzip(input) ? safeGunzip(input, budget ? 104 * 1024 * 1024 : MAX_SPZ_UNCOMPRESSED_BYTES) : input;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   if (raw.byteLength < 16 || view.getUint32(0, true) !== SPZ_MAGIC) throw new Error("Not an SPZ file (bad magic)");
   const version = view.getUint32(4, true);
@@ -86,24 +87,29 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array): SplatData {
   o += n * shStride;
   if (o > raw.byteLength) throw new Error(`SPZ truncated: need ${o} bytes, have ${raw.byteLength}`);
 
-  const out = allocSplatData(n);
+  const count = Math.min(n, budget?.maxPoints ?? n);
+  const out = allocSplatData(count);
   const { centers, scales, rotations, colors } = out;
-  if (shStride > 0) {
-    out.shDegree = shDegree as ShDegree;
-    out.sh = raw.slice(shOff, shOff + n * shStride);
-  }
+  out.shDegree = Math.min(shDegree, budget?.maxDegree ?? 3) as ShDegree;
+  const keepStride = shBytesPerSplat(out.shDegree);
+  if (keepStride > 0) out.sh = new Uint8Array(count * keepStride);
   const posScale = 1 / (1 << fractionalBits);
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < count; i++) {
+    const src = Math.floor(i * n / count);
+    if (out.sh) {
+      const from = shOff + src * shStride;
+      for (let j = 0; j < keepStride; j++) out.sh[i * keepStride + j] = raw[from + j]!;
+    }
     for (let a = 0; a < 3; a++) {
-      const b = posOff + (i * 3 + a) * 3;
+      const b = posOff + (src * 3 + a) * 3;
       let v = raw[b]! | (raw[b + 1]! << 8) | (raw[b + 2]! << 16);
       if (v & 0x800000) v |= ~0xffffff; // sign-extend 24-bit
       centers[i * 3 + a] = v * posScale;
-      scales[i * 3 + a] = SCALE_LUT[raw[scaleOff + i * 3 + a]!]!;
-      colors[i * 4 + a] = raw[colorOff + i * 3 + a]!;
+      scales[i * 3 + a] = SCALE_LUT[raw[scaleOff + src * 3 + a]!]!;
+      colors[i * 4 + a] = raw[colorOff + src * 3 + a]!;
     }
-    colors[i * 4 + 3] = raw[alphaOff + i]!;
-    decodeRotation(raw, rotOff, i, version, rotations);
+    colors[i * 4 + 3] = raw[alphaOff + src]!;
+    decodeRotation(raw, rotOff + (src - i) * (version === 3 ? 4 : 3), i, version, rotations);
     normalizeQuat(rotations, i);
   }
   const live = compactDeadSplats(out);

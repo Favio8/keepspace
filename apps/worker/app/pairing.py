@@ -279,10 +279,26 @@ class PairingManager:
         self.rate_limiter = AuthRateLimiter()
         self.trusted_proxies = frozenset(ip.strip() for ip in settings.trusted_proxies.split(",") if ip.strip())
         self._token: str | None = None
+        self._node_id: str | None = None
         self._telemetry_lock = threading.Lock()
         self._telemetry: _Telemetry | None = None
         self._refresh_at = 0.0
         psutil.cpu_percent(interval=None)
+
+    @property
+    def node_id(self) -> str:
+        if not self._node_id:
+            path = self.settings.resolved_data_dir / "node_id"
+            with self._telemetry_lock:
+                if path.exists():
+                    value = path.read_text(encoding="ascii").strip()
+                    if not re.fullmatch(r"[0-9a-f]{32}", value):
+                        raise ValueError("Invalid KeepSpace node_id. Restore it from backup.")
+                else:
+                    value = secrets.token_hex(16)
+                    atomic_write_bytes(path, value.encode("ascii"))
+                self._node_id = value
+        return self._node_id
 
     @property
     def token(self) -> str:
@@ -341,8 +357,8 @@ class PairingManager:
 
     def build_pairing_info(self) -> PairingInfoResponse:
         sample = self._sample_telemetry()
-        lan_ip = sample.lan_ip
-        port = self.settings.port
+        lan_ip = self.settings.advertised_host.strip() or sample.lan_ip
+        port = self.settings.advertised_port or self.settings.port
         base_url = f"http://{lan_ip}:{port}"
         node_name = self.node_name
         remote = self.remote_access.status()
@@ -369,7 +385,17 @@ class PairingManager:
 
         vault_dir = self.settings.resolved_vault_dir
 
+        leases = self.settings.resolved_data_dir / "colab_leases.json"
+        try:
+            pending = bool(json.loads(leases.read_bytes())) if leases.is_file() else False
+        except (OSError, ValueError):
+            pending = True
         return PairingInfoResponse(
+            cloud_cleanup_pending=pending,
+            presets={engine: {preset: self.settings.resolve_preset_params(preset, engine=engine)
+                              for preset in ("fast", "balanced", "high")}
+                     for engine in ("mock", "brush", "gsplat")},
+            node_id=self.node_id,
             node_name=node_name,
             lan_ip=lan_ip,
             port=port,

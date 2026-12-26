@@ -18,12 +18,26 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 $EnvFile = Join-Path $RepoRoot ".env"
 
-$port = 8787
-if (Test-Path $EnvFile) {
-    Get-Content $EnvFile | ForEach-Object {
-        if ($_.Trim() -match '^PORT\s*=\s*(\d+)') { $port = [int]$Matches[1] }
+$WorkerDir = Join-Path $RepoRoot 'apps\worker'
+function Get-KeepSpacePort {
+    $value = "8787"
+    foreach ($file in @($EnvFile, (Join-Path $WorkerDir ".env"))) {
+        if (Test-Path -LiteralPath $file) {
+            foreach ($line in (Get-Content -LiteralPath $file -Encoding UTF8)) {
+                if ($line -match '^\s*(?:export\s+)?PORT\s*=\s*(["'']?)([0-9]{1,5})\1\s*(?:#.*)?$') {
+                    $value = $Matches[2]
+                }
+            }
+        }
     }
+    if ($env:PORT) { $value = $env:PORT.Trim().Trim('"').Trim("'") }
+    if ($value -notmatch '^[0-9]{1,5}$' -or [int]$value -lt 1 -or [int]$value -gt 65535) {
+        throw "Invalid KeepSpace PORT"
+    }
+    return [int]$value
 }
+
+$port = Get-KeepSpacePort
 
 $env:ADB_LIBUSB = "1"
 

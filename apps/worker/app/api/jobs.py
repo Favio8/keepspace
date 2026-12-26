@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 
 from app.pairing import require_auth
-from app.schemas import JobCancelResponse, JobListResponse, JobStatus
+from app.schemas import (
+    JobCancelResponse,
+    JobListResponse,
+    JobStatus,
+    ReconstructRequest,
+)
 from app.services.job_runner import JobRunner
 
 router = APIRouter(
@@ -35,3 +40,35 @@ def get_job(job_id: str, request: Request) -> JobStatus:
 def cancel_job(job_id: str, request: Request) -> JobCancelResponse:
     runner: JobRunner = request.app.state.job_runner
     return runner.cancel_job(job_id)
+
+
+capture_router = APIRouter(prefix="/api/captures", dependencies=[Depends(require_auth)])
+
+
+@capture_router.get("")
+def pending_captures(request: Request):
+    from app.errors import KeepSpaceError
+    from app.services import captures
+
+    runner = request.app.state.job_runner
+    vault = runner.vault.vault_dir
+    entries = []
+    directory = captures.root(vault)
+    if directory.is_dir():
+        for folder in directory.iterdir():
+            try:
+                item, _ = captures.read_capture(vault, folder.name)
+                if runner.db.has_active_job(item["space_id"]):
+                    continue
+                if (runner.vault.resolve_space_dir(item["space_id"], must_exist=False) / "manifest.json").exists():
+                    if runner.vault.read_manifest(item["space_id"]).publication == "final":
+                        continue
+                entries.append({key: item[key] for key in ("capture_id", "space_id", "title", "captured_at", "engine")})
+            except KeepSpaceError:
+                continue
+    return {"captures": entries}
+
+
+@capture_router.post("/{capture_id}/retry")
+def retry_capture(capture_id: str, request: Request, payload: ReconstructRequest = Body(default_factory=ReconstructRequest)):
+    return request.app.state.job_runner.retry_capture(capture_id, payload)

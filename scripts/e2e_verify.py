@@ -38,7 +38,9 @@ from typing import Any
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKER_DIR = REPO_ROOT / "apps" / "worker"
+BUNDLE = REPO_ROOT / "apps/desktop/src-tauri/resources/bundle"
+BUNDLED = "--bundled" in sys.argv
+WORKER_DIR = BUNDLE / "worker" if BUNDLED else REPO_ROOT / "apps" / "worker"
 
 
 def find_free_port() -> int:
@@ -48,6 +50,8 @@ def find_free_port() -> int:
 
 
 def pick_worker_python() -> str:
+    if BUNDLED:
+        return str(BUNDLE / "python/python.exe")
     venv_py = WORKER_DIR / ".venv" / "Scripts" / "python.exe"
     if venv_py.exists():
         return str(venv_py)
@@ -101,26 +105,31 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> subp
         "SAMPLES_DIR": str(REPO_ROOT / "samples"),
         "RECONSTRUCTION_ENGINE": "mock",
         "REQUIRE_AUTH": "true",
+        "AUTO_START_TUNNEL": "false",
+        "COLAB_ENABLED": "false",
+        "KEEP_AWAKE": "false",
         "PAIRING_TOKEN": token,
         "SEED_DEMO_SCENE": "false",
         "PRINT_QR_ON_STARTUP": "false",
         "MOCK_STAGE_DELAY_SEC": "0.05",
     })
-    py = pick_worker_python()
-    proc = subprocess.Popen(
-        [py, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
-        cwd=str(WORKER_DIR),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    if BUNDLED:
+        env.update(KEEPSPACE_STANDALONE="1", KEEPSPACE_USER_DATA_DIR=str(data_dir.parent),
+                   KEEPSPACE_DEMO_DIR=str(BUNDLE / "samples/demo_scene"),
+                   PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(WORKER_DIR))
+    # Drain logs to a file. A full Windows pipe can otherwise stall the server mid-test.
+    log_path = data_dir.parent / f"worker-{port}.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [pick_worker_python(), "run.py"], cwd=str(WORKER_DIR), env=env,
+            stdout=log, stderr=subprocess.STDOUT, text=True,
+        )
     base_url = f"http://127.0.0.1:{port}"
-    deadline = time.time() + 20.0
+    deadline = time.time() + 30.0
     while time.time() < deadline:
         if proc.poll() is not None:
-            out, err = proc.communicate(timeout=2)
-            raise RuntimeError(f"Worker exited prematurely ({proc.returncode}):\n{out}\n{err}")
+            raise RuntimeError(f"Worker exited prematurely ({proc.returncode}): " +
+                               log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
         try:
             r = httpx.get(f"{base_url}/api/health", timeout=1.5)
             if r.status_code == 200:
@@ -128,8 +137,9 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> subp
         except Exception:
             pass
         time.sleep(0.25)
-    proc.terminate()
-    raise RuntimeError("Timed out waiting for KeepSpace Worker /api/health")
+    stop_worker(proc)
+    raise RuntimeError("Timed out waiting for KeepSpace Worker /api/health: " +
+                       log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
 
 
 def stop_worker(proc: subprocess.Popen[str]) -> None:
@@ -160,10 +170,12 @@ def poll_job(client: httpx.Client, job_id: str, timeout_sec: float = 30.0) -> di
 
 def main() -> int:
     print("============================================================")
-    print("  KeepSpace End-to-End Verification (AC-01 / AC-02 / AC-04)")
+    print("  KeepSpace End-to-End Verification (AC-01 / AC-02 / AC-04)", "bundled" if BUNDLED else "source")
     print("============================================================")
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="keepspace_e2e_"))
+    scratch = REPO_ROOT / "tmp"
+    scratch.mkdir(exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix="keepspace_e2e_", dir=scratch))
     vault_dir = tmp_root / "vault"
     data_dir = tmp_root / "data"
     vault_dir.mkdir(parents=True, exist_ok=True)

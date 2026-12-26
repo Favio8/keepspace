@@ -23,7 +23,7 @@ import type {
 } from '../types/local';
 
 const DB_NAME = 'keepspace.db';
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SYNC_REV_KEY = '_sync_rev';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -116,6 +116,10 @@ async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
         SYNC_REV_KEY,
         String(seed),
       );
+    }
+    if (ver < 4) {
+      await txn.execAsync("ALTER TABLE upload_tasks ADD COLUMN node_id TEXT;");
+      await txn.runAsync("UPDATE upload_tasks SET status='paused', error=? WHERE status NOT IN ('completed','cancelled')", '已手动暂停');
     }
     await txn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   });
@@ -231,15 +235,15 @@ function parseEndpoints(json: string | null): NodeEndpoint[] | undefined {
 }
 
 export async function loadCredentials(): Promise<NodeCredentials | null> {
-  const [baseUrl, token, nodeName, endpointsJson] = await Promise.all([
+  const [baseUrl, token, nodeName, endpointsJson, nodeId, owner] = await Promise.all([
     getSetting('node_url'),
     getSetting('node_token'),
     getSetting('node_name'),
-    getSetting('node_endpoints'),
+    getSetting('node_endpoints'), getSetting('node_id'), getSetting('legacy_owner'),
   ]);
   if (!baseUrl || !token) return null;
   const endpoints = parseEndpoints(endpointsJson);
-  return endpoints ? { baseUrl, token, nodeName, endpoints } : { baseUrl, token, nodeName };
+  return { baseUrl, token, nodeName, endpoints, nodeId: nodeId ?? undefined, legacy: !!nodeId && nodeId === owner };
 }
 
 export async function saveCredentials(creds: NodeCredentials): Promise<void> {
@@ -255,6 +259,10 @@ export async function saveCredentials(creds: NodeCredentials): Promise<void> {
       'node_token',
       creds.token,
     );
+    if (creds.nodeId) {
+      await txn.runAsync("INSERT OR REPLACE INTO settings (key,value) VALUES ('node_id',?)", creds.nodeId);
+      if (creds.legacy) await txn.runAsync("INSERT OR IGNORE INTO settings (key,value) VALUES ('legacy_owner',?)", creds.nodeId);
+    }
     if (creds.nodeName) {
       await txn.runAsync(
         'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
@@ -280,7 +288,7 @@ export async function clearCredentials(): Promise<void> {
   const db = await getDb();
   await withWriteTx(db, async (txn) => {
     await txn.runAsync(
-      "DELETE FROM settings WHERE key IN ('node_url', 'node_token', 'node_name', 'node_endpoints')",
+      "DELETE FROM settings WHERE key IN ('node_url', 'node_token', 'node_name', 'node_endpoints', 'node_id')",
     );
   });
 }
@@ -290,6 +298,7 @@ export async function clearCredentials(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 interface UploadTaskRow {
+  node_id: string | null;
   id: string;
   file_uri: string;
   filename: string;
@@ -346,6 +355,7 @@ function toEngine(value: string | null): EngineName | null {
 function rowToTask(row: UploadTaskRow): UploadTask {
   return {
     id: row.id,
+    nodeId: row.node_id,
     fileUri: row.file_uri,
     filename: row.filename,
     totalSize: row.total_size,
@@ -376,11 +386,12 @@ function rowToTask(row: UploadTaskRow): UploadTask {
 export async function insertUploadTask(task: UploadTask): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    `INSERT INTO upload_tasks (id, file_uri, filename, total_size, chunk_size, sha256, title, captured_at,
+    `INSERT INTO upload_tasks (id, node_id, file_uri, filename, total_size, chunk_size, sha256, title, captured_at,
       location_json, extract_audio, preset, engine, duration_sec, upload_id, total_chunks, received_chunks_json,
       hashed_bytes, sha256_state, sha256_chunks, status, job_id, space_id, error, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     task.id,
+    task.nodeId,
     task.fileUri,
     task.filename,
     task.totalSize,
@@ -411,6 +422,7 @@ export async function insertUploadTask(task: UploadTask): Promise<void> {
 export type UploadTaskPatch = Partial<
   Pick<
     UploadTask,
+    | 'nodeId'
     | 'sha256'
     | 'uploadId'
     | 'chunkSize'
@@ -427,6 +439,7 @@ export type UploadTaskPatch = Partial<
 >;
 
 const PATCH_COLUMNS: Record<keyof UploadTaskPatch, string> = {
+  nodeId: 'node_id',
   sha256: 'sha256',
   uploadId: 'upload_id',
   chunkSize: 'chunk_size',

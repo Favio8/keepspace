@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8787, ge=1, le=65535)
     node_name: str | None = Field(default=None)
+    advertised_host: str = ""
+    advertised_port: int | None = Field(default=None, ge=1, le=65535)
 
     # Security & pairing
     require_auth: bool = Field(default=True)
@@ -95,7 +97,7 @@ class Settings(BaseSettings):
     colmap_timeout_sec: int = Field(default=1800, gt=0)
     brush_timeout_sec: int = Field(default=7200, gt=0)
 
-    colab_enabled: bool = True
+    colab_enabled: bool = False
     colab_gpu: Literal["T4", "L4", "G4", "A100", "H100"] = "A100"
     colab_wsl_distro: str = ""
     colab_timeout_sec: int = Field(default=1800, gt=0)
@@ -113,6 +115,7 @@ class Settings(BaseSettings):
     # Quality gate thresholds
     min_sharp_frames: int = Field(default=20, ge=1, le=200)
     blur_variance_threshold: float = Field(default=45.0, ge=0.0)
+    sfm_allow_partial: bool = True
     sfm_min_registration_ratio: float = Field(default=0.60, ge=0.0, le=1.0)
 
     # Execution & mock timing
@@ -147,6 +150,11 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return self.resolved_data_dir / "keepspace.db"
+
+    def check_engine_choice(self, engine: str | None) -> None:
+        from app.errors import KeepSpaceError
+        if (engine or self.reconstruction_engine) == "gsplat" and (not self.colab_enabled or engine != "gsplat"):
+            raise KeepSpaceError("ERR_ENGINE_CHOICE", "请先启用 Colab 并明确选择云端训练，或改用本地引擎", 409)
 
     def resolve_preset_params(
         self,

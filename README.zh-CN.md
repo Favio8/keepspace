@@ -21,6 +21,16 @@
 
 **KeepSpace** 把手机随手拍摄的一段环绕视频，重建成可以自由漫游、永久归你所有的 3D 空间记忆——无论是毕业前最后一晚的寝室、搬离前的实验室，还是旅途转角的小店。电脑负责重建与开放归档，手机自动缓存几 MB 的 `.spz` 模型，离线或飞行模式也能秒开漫游、聆听环境声并留下 3D 记忆锚点。
 
+## 升级与恢复
+
+请一起更新电脑与手机。旧版空间可直接读取。新版本会写入额外字段，严格校验旧格式的程序需要同步升级。升级前请停止节点，独立备份整个相册和数据目录。未完成的原片可能保存在 `vault/_captures/` 或旧版 `data/recordings/`。
+
+- 在电脑侧栏的「待恢复原片」重试中断的计算。进入「重新生成」可恢复模型历史版本。若相机轨迹无法可靠对齐，打开「锚点列表」，选择「待定位」并点选新位置。
+- 手机长按相册卡片，可离线重命名或导出 ZIP 分享包。分享前检查锚点文字和照片内容。原片和精确位置字段不会打包。
+- 默认关闭 Colab。主动选择云端训练会发送抽帧图片及稀疏点云，可能消耗付费配额。异常退出后请核对会话状态。
+
+[归档与备份说明](docs/VAULT_SPEC.md) · [跨端接口](docs/CONTRACTS.md) · [34 项整改与验收记录](docs/RELIABILITY.zh-CN.md)
+
 ## 为什么选择 KeepSpace？
 
 - **十年后依然能打开（Vault-First 零锁死）**：每个空间都是 `vault/{id}/` 下独立自包含的普通文件夹，内含开放 `manifest.json`、标准 Niantic **SPZ v3** / `.ply` 模型、`ambient.m4a` 环境音、封面图、照片附件与原始视频 `raw/`。即便删除 SQLite 数据库重启服务，全部相册也能 100% 自动扫描恢复。
@@ -105,6 +115,8 @@ chmod +x start.sh && ./start.sh
 ### Docker 一键自托管（Linux / NAS）
 
 ```bash
+# 在 .env 中设置 ADVERTISED_HOST 为宿主机局域网 IP，PORT 为外部端口。
+# 确保 KEEPSPACE_UID / KEEPSPACE_GID 对两个挂载目录可写。
 docker compose up -d --build
 docker compose logs -f keepspace-worker
 ```
@@ -235,20 +247,22 @@ cd apps/mobile && npm install && npx expo start --android
 ### 3. 运行全栈自动化测试套件
 
 ```powershell
-# Worker 严格单测与安全回归（277 项通过，0 警告）
+# Worker 严格单测与安全回归（警告视为错误）
 apps/worker/.venv/Scripts/pytest.exe apps/worker/tests -v -W error
 
 # 端到端闭环验证（断点续传 -> 重建 -> 锚点附件 -> 删 SQLite 零丢失恢复，6/6）
 apps/worker/.venv/Scripts/python.exe scripts/e2e_verify.py
 
-# Viewer 单测（17/17）+ 无头浏览器 WebGL2 全链路验收（81/81）
+# Viewer 单测+ 无头浏览器 WebGL2 全链路验收（81/81）
 npm --prefix packages/viewer run verify
 
-# Desktop Rust 单元测试（13/13）与格式校验
-cd apps/desktop/src-tauri && cargo test && cargo fmt --check
+# Desktop Rust 单元测试与格式校验
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 
 # Mobile TypeScript 与 Expo Doctor（18/18）
-cd apps/mobile && npx tsc --noEmit && npx expo-doctor
+npm --prefix apps/mobile test
+npm --prefix apps/mobile run typecheck
 ```
 
 ---

@@ -40,9 +40,12 @@ export interface WorkspaceProps {
   /** Exposes the unsaved-pin-draft guard so App can confirm before switching spaces. */
   canLeaveRef?: MutableRef<(() => boolean) | null>;
   photoUrl(path: string): string;
-  onSavePins(pins: MemoryPin[]): Promise<void>;
+  onSavePins(pins: MemoryPin[], base?: MemoryPin): Promise<void>;
   onUploadPhoto(file: File): Promise<string>;
   onSetDefaultView(camera: CameraPose): Promise<void>;
+  presets?: import("../../api/types").PairingInfo["presets"];
+  versionsApi: import("../../api/client").ApiClient;
+  onRestore(updated: SpaceDetail): void;
   onReconstruct(req: ReconstructRequest): Promise<void>;
   onRenameSpace(edit: SpaceEdit): Promise<void>;
   onDeleteSpace(): Promise<void>;
@@ -73,6 +76,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const dirtyRef = useRef(false);
   const space = p.space;
   const pins = space?.pins ?? [];
+  const relocating = useRef<string | null>(null);
   const spaceIdRef = useRef<string | null>(space?.id ?? null);
   spaceIdRef.current = space?.id ?? null;
   const modeRef = useRef<ViewerMode>(mode);
@@ -98,9 +102,23 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
 
   const { engine, state } = useViewerEngine(host, {
     onPinPlaced: (position) => {
+      if (state.error || state.phase !== "ready") {
+        engine.current?.setDraftPin(null);
+        toast("请先加载当前版本再放置锚点", "warn");
+        return;
+      }
       if (!confirmDiscard()) {
         // Keep the draft that is being written; drop the marker of the rejected tap.
         engine.current?.setDraftPin(sheet?.kind === "create" ? sheet.position : null);
+        return;
+      }
+      const id = relocating.current;
+      if (id && pins.some(pin => pin.id === id)) {
+        relocating.current = null;
+        void p.onSavePins(pins.map(pin => pin.id === id ? { ...pin, position } : pin))
+          .then(() => toast("锚点已重新定位", "success"), error => toast(String(error), "error"));
+        engine.current?.setDraftPin(null);
+        setMode("orbit");
         return;
       }
       setSheet({ kind: "create", position });
@@ -144,7 +162,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
       splatUrl,
       ambientAudioUrl: audioUrlRef.current,
       initialCamera: space.initial_camera,
-      pins: space.pins,
+      coordinateFrame: space.coordinate_frame_id,
+      pins: space.pins.filter(pin => !space.unplaced_pins?.[pin.id]),
     }, { keepView: true });
   }, [engine, space, splatUrlKey, audioUrlKey, reloadKey]);
 
@@ -155,6 +174,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   }, [engine, nothingSelected]);
 
   const setMode = useCallback((m: ViewerMode, reset = false) => {
+    if (m !== "pin") relocating.current = null;
     setModeState(m);
     engine.current?.setMode(m, reset);
   }, [engine]);
@@ -272,12 +292,12 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const savePin = async (pin: MemoryPin): Promise<void> => {
+  const savePin = async (pin: MemoryPin, base?: MemoryPin): Promise<void> => {
     const targetSpaceId = space?.id ?? null;
     if (!targetSpaceId) return;
     const exists = pins.some((x) => x.id === pin.id);
     if (!exists && pins.length >= 100) throw new Error("已达到单空间 100 个锚点上限");
-    await p.onSavePins(exists ? pins.map((x) => (x.id === pin.id ? pin : x)) : [...pins, pin]);
+    await p.onSavePins(exists ? pins.map((x) => (x.id === pin.id ? pin : x)) : [...pins, pin], base);
     if (spaceIdRef.current !== targetSpaceId) return;
     dirtyRef.current = false;
     engine.current?.setDraftPin(null);
@@ -303,6 +323,14 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
 
   const pickPin = (pin: MemoryPin): void => {
     if (!confirmDiscard()) return;
+    if (space?.unplaced_pins?.[pin.id]) {
+      relocating.current = pin.id;
+      setPanel(null);
+      setSheet(null);
+      setMode("pin");
+      toast("请点击物体表面，重新定位「" + pin.title + "」", "info");
+      return;
+    }
     engine.current?.focusPin(pin.id, { offsetPx: sheetOffset() });
     setSheet({ kind: "view", pinId: pin.id });
   };
@@ -370,6 +398,9 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
           <span class="num">{loadingPct === null ? "载入中…" : `正在载入空间 ${loadingPct}%`}</span>
         </div>
       )}
+      {space && state.phase === "ready" && state.error && (
+        <button type="button" class="ks-hint ks-glass" onClick={() => setReloadKey(k => k + 1)}>新版加载失败，正在显示旧模型 · 重试</button>
+      )}
       {space && state.phase === "error" && (
         <div class="ks-loading ks-loading--error" role="alert">
           <Icon name="alert" size={22} />
@@ -411,6 +442,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
             <HudButton icon="camera" label="设为默认封面视角" onClick={() => void saveView()} disabled={!p.canWrite && !p.demo} />
             <HudButton icon={fullscreen ? "exitFullscreen" : "fullscreen"} label={fullscreen ? "退出全屏 (F)" : "全屏 (F)"} onClick={toggleFullscreen} />
           </div>
+          {!clean && mode !== "pin" && !panel && Object.keys(space.unplaced_pins ?? {}).length > 0 &&
+            <button class="ks-hint ks-glass" type="button" onClick={() => setPanel("pins")}>部分锚点需重新定位 · 查看列表</button>}
           {mode === "pin" && !sheet && (
             <div class="ks-hint ks-glass"><Icon name="pin" size={14} />点击物体表面，钉下一段记忆 · Esc 退出</div>
           )}
@@ -422,13 +455,16 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
           )}
 
           {panel === "pins" && !clean && (
-            <PinList pins={pins} selectedId={viewPin?.id ?? null} onPick={pickPin} onClose={() => setPanel(null)} onStartPin={() => { setPanel(null); setMode("pin"); }} />
+            <PinList pins={pins.map(pin => space.unplaced_pins?.[pin.id] ? { ...pin, title: "待定位 · " + pin.title } : pin)} selectedId={viewPin?.id ?? null} onPick={pickPin} onClose={() => setPanel(null)} onStartPin={() => { setPanel(null); setMode("pin"); }} />
           )}
           {panel === "reconstruct" && !clean && (
             <ReconstructDrawer
               space={space}
               engines={p.engines}
               defaultEngine={p.defaultEngine}
+              presets={p.presets}
+              api={p.versionsApi}
+              onRestore={p.onRestore}
               disabledReason={noRawReason}
               onClose={() => setPanel(null)}
               onSubmit={async (req) => {

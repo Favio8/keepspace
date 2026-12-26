@@ -1,3 +1,4 @@
+import type { DecodeBudget } from "./splatData";
 /**
  * Binary PLY loader for standard 3DGS exports (INRIA / Brush / gsplat / KeepSpace MockEngine).
  * Handles any property order, extra properties (normals, …) and both endiannesses.
@@ -112,7 +113,7 @@ function shProperties(props: PlyProperty[]): { degree: ShDegree; props: PlyPrope
 const safeRgbByte = (v: number): number => (Number.isFinite(v) ? Math.round(clamp01(v / 255) * 255) : 0);
 
 /** Accepts an ArrayBuffer or any Uint8Array view without copying. */
-export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
+export function loadPly(input: ArrayBuffer | Uint8Array, budget?: DecodeBudget): SplatData {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const header = parsePlyHeader(bytes);
   let offset = header.headerLength;
@@ -130,7 +131,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   if (header.elements.some((e) => e.name === "chunk")) {
     throw new Error("Compressed (chunked) PLY is not supported; export standard 3DGS PLY or .spz");
   }
-  const n = vertex.count;
+  let n = vertex.count;
   if (n > MAX_SPLAT_COUNT) throw new Error(`PLY vertex count ${n} exceeds safety limit (${MAX_SPLAT_COUNT})`);
   const stride = vertex.stride;
   if (offset + n * stride > bytes.length) {
@@ -153,6 +154,12 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const hasDc = dc.every(Boolean);
   const hasRgb = rgb.every(Boolean);
   const shInfo = hasDc ? shProperties(props) : null;
+  if (shInfo && budget && shInfo.degree > budget.maxDegree) {
+    shInfo.degree = budget.maxDegree;
+    shInfo.props = shInfo.props.slice(0, shCoeffs(budget.maxDegree) * 3);
+  }
+  const inputCount = n;
+  n = Math.min(inputCount, budget?.maxPoints ?? inputCount);
   const shProps = shInfo?.props ?? null;
   const shStride = shProps?.length ?? 0;
 
@@ -166,7 +173,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
   const le = header.littleEndian;
   const absOffset = bytes.byteOffset + offset;
 
-  if (le && stride % 4 === 0 && props.every((p) => p.type === "float")) {
+  if (n === inputCount && le && stride % 4 === 0 && props.every((p) => p.type === "float")) {
     const strideF = stride / 4;
     const k = (p: PlyProperty | null): number => (p ? p.offset / 4 : -1);
     const kx = k(pos[0]!), ky = k(pos[1]!), kz = k(pos[2]!);
@@ -236,7 +243,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array): SplatData {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const get = (p: PlyProperty, base: number): number => readValue(view, p.type, base + p.offset, le);
     for (let i = 0; i < n; i++) {
-      const base = offset + i * stride;
+      const base = offset + Math.floor(i * inputCount / n) * stride;
       centers[i * 3] = get(pos[0]!, base);
       centers[i * 3 + 1] = get(pos[1]!, base);
       centers[i * 3 + 2] = get(pos[2]!, base);

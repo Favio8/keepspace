@@ -44,7 +44,7 @@ import {
   testAndSaveConnection,
   unpair,
 } from '../services/nodeService';
-import { bumpVault, deleteSpace, deleteSpaceAssets, downloadSpace, syncAll, syncStore } from '../services/syncService';
+import { bumpVault, resolveMetadata, deleteSpace, deleteSpaceAssets, downloadSpace, syncAll, syncStore } from '../services/syncService';
 import { useStore } from '../state/store';
 import { dirtySpaceIds, listPendingSync } from '../storage/database';
 import { listCachedSpaces } from '../storage/localVault';
@@ -161,6 +161,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const [manualOpen, setManualOpen] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [metadataIds, setMetadataIds] = useState<string[]>([]);
   const [cache, setCache] = useState<CachedSpaceInfo[]>([]);
   const [pending, setPending] = useState({ rows: 0, spaces: 0 });
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -207,6 +208,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       // One walk of the vault: the total is the sum of the per-space sizes.
       const [list, rows, dirty] = await Promise.all([listCachedSpaces(), listPendingSync(), dirtySpaceIds()]);
       setCache(list.sort((a, b) => b.sizeBytes - a.sizeBytes));
+      setMetadataIds(rows.filter(r => r.kind !== 'pins').map(r => r.spaceId));
       setPending({ rows: rows.length, spaces: dirty.size });
     } catch {
       // Cache stats are informational only.
@@ -503,7 +505,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         showsVerticalScrollIndicator={false}
       >
         <Text style={styles.heading}>节点与设置</Text>
-        <Text style={styles.sub}>你的电脑负责生成 3D 空间 · 数据只在你的设备之间流动</Text>
+        <Text style={styles.sub}>本地计算保留在电脑 · 选用云端时会发送抽帧图片与稀疏点云</Text>
 
         {/* Connection */}
         <View style={[styles.card, styles.hero]}>
@@ -765,6 +767,14 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                     </View>
                   ) : (
                     <>
+                      {online && metadataIds.includes(c.id) && <SmallBtn icon="git-compare-outline"
+                        a11yLabel="选择标题和视角版本" onPress={() => {
+                          const choose = (local: boolean) => void resolveMetadata(c.id, local).catch(e => Alert.alert('同步失败', String(e)));
+                          Alert.alert('标题和视角冲突', '仅处理未同步的标题和默认视角，锚点及照片继续保留。', [
+                            { text:'取消',style:'cancel' },{text:'保留手机版本',onPress:()=>choose(true)},
+                            {text:'使用电脑版本',onPress:()=>choose(false)},
+                          ]);
+                        }} />}
                       <SmallBtn icon="download-outline" label="重下" onPress={() => void redownload(c)} disabled={!online || clearingAll} />
                       {c.hasSplat ? (
                         <SmallBtn icon="layers-outline" label="清除" tone="danger" onPress={() => clearAssets(c)} disabled={clearingAll} />

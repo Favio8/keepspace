@@ -361,7 +361,16 @@ def build_ambient_audio_cmd(
     """Build FFmpeg command for 15-30s -16 LUFS crossfaded AAC ambient audio."""
     effective_dur = min(30.0, duration) if duration is not None else 20.0
     fade_len = min(1.5, max(0.2, effective_dur / 4.0))
-    fade_out_start = max(0.0, effective_dur - fade_len)
+    # Rotate the loop by fade_len, mixing the tail into the removed head.
+    # The wrap boundary now joins two consecutive source samples.
+    length = max(0.05, effective_dur)
+    fade = min(fade_len, length / 4)
+    filters = (
+        f"atrim=duration={length:.6f},asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,"
+        f"asplit=2[body][head];[body]atrim=start={fade:.6f},asetpts=PTS-STARTPTS[b];"
+        f"[head]atrim=end={fade:.6f},asetpts=PTS-STARTPTS[h];"
+        f"[b][h]acrossfade=d={fade:.6f}:c1=tri:c2=tri"
+    )
     return [
         ffmpeg_bin,
         "-y",
@@ -370,15 +379,7 @@ def build_ambient_audio_cmd(
         "error",
         "-i",
         str(video_path),
-        "-t",
-        f"{effective_dur:.2f}",
-        "-vn",
-        "-af",
-        (
-            f"loudnorm=I=-16:TP=-1.5:LRA=11,"
-            f"afade=t=in:st=0:d={fade_len:.2f},"
-            f"afade=t=out:st={fade_out_start:.2f}:d={fade_len:.2f}"
-        ),
+        "-vn", "-af", filters,
         "-c:a",
         "aac",
         "-b:a",

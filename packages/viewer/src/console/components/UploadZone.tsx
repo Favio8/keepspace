@@ -109,7 +109,8 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   // The demo `mock` engine is only offered when nothing real exists (or it is the node default,
   // so the preselected engine never silently changes).
   const shownEngines = visibleEngines(engines, defaultEngine);
-  const [engine, setEngine] = useState<EngineName | null>(() => defaultEngine ?? shownEngines[0] ?? null);
+  const local = shownEngines.includes("brush") ? "brush" : shownEngines.includes("mock") ? "mock" : null;
+  const [engine, setEngine] = useState<EngineName | null>(local);
   const [audio, setAudio] = useState(true);
   const [duration, setDuration] = useState<number | null | undefined>(undefined);
 
@@ -117,7 +118,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   useEffect(() => {
     if (shownEngines.length === 0) return;
     if (engine === null || !shownEngines.includes(engine)) {
-      setEngine(defaultEngine && shownEngines.includes(defaultEngine) ? defaultEngine : shownEngines[0] ?? null);
+      setEngine(local);
     }
   }, [shownKey, engine, defaultEngine]);
 
@@ -133,10 +134,11 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   const tooShort = typeof duration === "number" && duration < 10;
   // duration === undefined → still probing metadata; wait so duration_sec is sent to /init.
   const probing = duration === undefined;
-  const valid = title.trim().length > 0 && title.length <= 60 && !tooLong && !probing;
+  const valid = !!engine && title.trim().length > 0 && title.length <= 60 && !tooLong && !probing;
 
   const submit = (): void => {
     if (!valid) return;
+    if (engine === "gsplat" && !window.confirm("使用 Colab 云端 GPU 训练？将发送抽帧图片和稀疏点云，可能消耗付费算力。")) return;
     onConfirm({
       title: title.trim(),
       captured_at: isoWithOffset(captured),

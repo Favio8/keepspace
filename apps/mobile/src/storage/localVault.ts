@@ -96,6 +96,15 @@ export function toManifest(source: Manifest): Manifest {
   return {
     schema_version: '1.0',
     id: source.id,
+    revision: source.revision,
+    model_version: source.model_version,
+    coordinate_frame_id: source.coordinate_frame_id,
+    publication: source.publication,
+    base_pins: source.base_pins,
+    base_title: source.base_title,
+    base_camera: source.base_camera,
+    unplaced_pins: source.unplaced_pins,
+    model_sha256: source.model_sha256,
     title: source.title,
     captured_at: source.captured_at,
     location: source.location,
@@ -135,42 +144,23 @@ async function readJson(uri: string): Promise<unknown> {
 async function readManifestUnlocked(spaceId: string, allowRecovery: boolean): Promise<Manifest | null> {
   const dir = spaceDir(spaceId);
   const main = `${dir}${MANIFEST}`;
-  const tmp = `${dir}${MANIFEST_TMP}`;
-  try {
-    if (await fileExists(main)) {
-      const parsed = await readJson(main);
-      if (isManifest(parsed)) return parsed;
+  const candidates = allowRecovery ? [main, dir + MANIFEST_TMP, main + '.previous'] : [main];
+  for (const path of candidates) {
+    try {
+      if (!(await fileExists(path))) continue;
+      const parsed = await readJson(path);
+      if (!isManifest(parsed) || parsed.id !== spaceId) continue;
+      if (path !== main) await FileSystem.moveAsync({ from: path, to: main }).catch(() => undefined);
+      return parsed;
+    } catch {
+      // A damaged or unreadable copy does not invalidate the next candidate.
     }
-    // Recovery path: a crash between "remove old" and "rename tmp" leaves only the tmp file.
-    if (allowRecovery && (await fileExists(tmp))) {
-      const parsed = await readJson(tmp);
-      if (isManifest(parsed)) {
-        await FileSystem.moveAsync({ from: tmp, to: main });
-        return parsed;
-      }
-    }
-  } catch {
-    return null;
   }
   return null;
 }
 
 export async function readManifest(spaceId: string): Promise<Manifest | null> {
-  const dir = spaceDir(spaceId);
-  const main = `${dir}${MANIFEST}`;
-  try {
-    if (await fileExists(main)) {
-      const parsed = await readJson(main);
-      if (isManifest(parsed)) return parsed;
-    }
-    const tmp = `${dir}${MANIFEST_TMP}`;
-    if (await fileExists(tmp)) {
-      return await withManifestLock(spaceId, () => readManifestUnlocked(spaceId, true));
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return withManifestLock(spaceId, () => readManifestUnlocked(spaceId, true));
 }
 
 export async function writeManifestAtomic(manifest: Manifest): Promise<void> {
@@ -184,9 +174,17 @@ export async function writeManifestAtomic(manifest: Manifest): Promise<void> {
     // Android File.renameTo -> rename(2): atomically replaces the destination.
     await FileSystem.moveAsync({ from: tmp, to: main });
   } catch {
-    // Platforms whose move refuses to overwrite: remove then rename; readManifest() recovers from tmp.
-    await FileSystem.deleteAsync(main, { idempotent: true });
-    await FileSystem.moveAsync({ from: tmp, to: main });
+    // Keep the previous document if a platform refuses overwrite or storage is full.
+    const backup = main + '.previous';
+    if (await fileExists(main)) await FileSystem.moveAsync({ from: main, to: backup });
+    try {
+      await FileSystem.moveAsync({ from: tmp, to: main });
+    } catch (error) {
+      if (!(await fileExists(main)) && await fileExists(backup))
+        await FileSystem.moveAsync({ from: backup, to: main });
+      throw error;
+    }
+    await FileSystem.deleteAsync(backup, { idempotent: true }).catch(() => undefined);
   }
 }
 
@@ -334,8 +332,8 @@ export async function renameAttachment(spaceId: string, fromRel: string, toRel: 
   const from = spaceFileUri(spaceId, fromRel);
   const to = spaceFileUri(spaceId, toRel);
   await ensureDir(`${spaceDir(spaceId)}attachments/`);
-  await FileSystem.deleteAsync(to, { idempotent: true });
-  await FileSystem.moveAsync({ from, to });
+  // Keep the referenced file through the manifest commit. Pruning removes the old name later.
+  if (!(await fileExists(to))) await FileSystem.copyAsync({ from, to });
 }
 
 /** Files younger than this are never pruned (they may belong to a pin save that is in flight). */

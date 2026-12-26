@@ -78,6 +78,8 @@ class ReconstructionMeta(BaseModel):
 
     engine: EngineName
     preset: Literal["fast", "balanced", "high", "custom"]
+    partial: bool = False
+    registration_ratio: float | None = None
     frames_used: int = Field(..., ge=0)
     splat_count: int = Field(..., ge=0)
     psnr: float | None = None
@@ -92,6 +94,18 @@ class CameraPose(BaseModel):
     target: list[float] = Field(..., min_length=3, max_length=3)
     up: list[float] = Field(..., min_length=3, max_length=3)
     fov: float = Field(..., ge=20.0, le=120.0)
+
+
+    @model_validator(mode="after")
+    def valid_orientation(self):
+        view = [a - b for a, b in zip(self.target, self.position)]
+        length, up = math.hypot(*view), math.hypot(*self.up)
+        if min(length, up) <= 1e-9 or not math.isfinite(length + up):
+            raise ValueError("Camera requires a viewing direction and a nonzero up vector")
+        cosine = sum(a / length * (b / up) for a, b in zip(view, self.up))
+        if abs(cosine) >= 1 - 1e-12:
+            raise ValueError("Camera up vector parallel to viewing direction")
+        return self
 
 
 class MemoryPin(BaseModel):
@@ -109,6 +123,15 @@ class SpaceManifest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal["1.0"] = "1.0"
+    revision: int = Field(default=0, ge=0)
+    model_version: str | None = None
+    coordinate_frame_id: str | None = None
+    publication: Literal["preview", "final"] = "final"
+    unplaced_pins: dict[str, str] = Field(default_factory=dict)
+    model_sha256: str | None = None
+    capture_id: str | None = None
+    raw_sha256: str | None = None
+    completed_job_id: str | None = None
     id: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     title: str = Field(..., min_length=1, max_length=60)
     captured_at: IsoTimestamp
@@ -125,6 +148,7 @@ class SpaceManifest(BaseModel):
 
 
 class HealthResponse(BaseModel):
+    node_id: str | None = None
     status: Literal["ok"] = "ok"
     version: str
     engine: str
@@ -158,6 +182,7 @@ class RemoteSettingsPatch(BaseModel):
 
 
 class PairingInfoResponse(BaseModel):
+    node_id: str | None = None
     node_name: str
     lan_ip: str
     port: int
@@ -169,6 +194,8 @@ class PairingInfoResponse(BaseModel):
     engine: str
     mock_mode: bool
     available_engines: list[str]
+    presets: dict[str, dict[str, dict[str, int]]] = Field(default_factory=dict)
+    cloud_cleanup_pending: bool = False
     gpu_info: str
     cpu_percent: float
     memory_percent: float
@@ -247,6 +274,7 @@ class UploadCompleteRequest(BaseModel):
 
 
 class UploadCompleteResponse(BaseModel):
+    archived: bool = False
     upload_id: str
     job_id: str
     space_id: str
@@ -304,6 +332,9 @@ class JobCancelResponse(BaseModel):
 
 
 class SpaceSummary(BaseModel):
+    revision: int = 0
+    model_version: str | None = None
+    publication: str = "final"
     id: str
     title: str
     captured_at: str
@@ -336,6 +367,7 @@ class SpaceDetail(SpaceManifest):
 
 
 class SpaceUpdateRequest(BaseModel):
+    base_revision: int | None = Field(None, ge=0)
     title: SpaceTitle | None = None
     location: SpaceLocation | None = None
     initial_camera: CameraPose | None = None
@@ -346,9 +378,31 @@ class SpaceDeleteResponse(BaseModel):
     space_id: str
 
 
+class PinChange(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    source_frame: str | None = Field(None, max_length=128)
+    before: MemoryPin | None
+    after: MemoryPin | None
+
+
 class PinsUpdateRequest(BaseModel):
-    # Length > 100 validated in route handler to emit 400 ERR_PIN_LIMIT_EXCEEDED
-    pins: list[MemoryPin]
+    base_revision: int | None = Field(None, ge=0)
+    pins: list[MemoryPin] | None = None
+    changes: list[PinChange] | None = Field(None, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_edits(self):
+        if (self.pins is None) == (self.changes is None):
+            raise ValueError("Provide either pins or changes")
+        items = self.pins or self.changes or []
+        if len({item.id for item in items}) != len(items):
+            raise ValueError("Duplicate pin ids")
+        if self.changes is not None and self.base_revision is None:
+            raise ValueError("Incremental edits require base_revision")
+        for op in self.changes or []:
+            if any(pin and pin.id != op.id for pin in (op.before, op.after)):
+                raise ValueError("Inconsistent pin id")
+        return self
 
 
 class AttachmentUploadResponse(BaseModel):

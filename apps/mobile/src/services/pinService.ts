@@ -85,6 +85,7 @@ export async function savePin(spaceId: string, draft: PinDraft): Promise<Manifes
 
     const updated = await updateManifest(spaceId, (m) => ({
       ...m,
+      base_pins: m.base_pins ?? before.pins,
       pins: previous ? m.pins.map((p) => (p.id === pin.id ? pin : p)) : [...m.pins, pin],
     }));
 
@@ -116,6 +117,7 @@ export async function deletePin(spaceId: string, pinId: string): Promise<Manifes
     await markDirty(spaceId, 'pins');
     const updated = await updateManifest(spaceId, (m) => ({
       ...m,
+      base_pins: m.base_pins ?? before.pins,
       pins: m.pins.filter((p) => p.id !== pinId),
     }));
     requestResyncIfBusy();
@@ -141,10 +143,21 @@ export async function saveDefaultCamera(spaceId: string, camera: CameraPose): Pr
   const fov = Math.min(MANIFEST_LIMITS.fovMax, Math.max(MANIFEST_LIMITS.fovMin, camera.fov));
   const next = await withSpaceLock(spaceId, async () => {
     await markDirty(spaceId, 'camera');
-    const updated = await updateManifest(spaceId, (m) => ({ ...m, initial_camera: { ...camera, fov } }));
+    const updated = await updateManifest(spaceId, (m) => ({ ...m, base_camera: m.base_camera ?? m.initial_camera, initial_camera: { ...camera, fov } }));
     requestResyncIfBusy();
     return updated;
   });
   scheduleSync();
   return next;
+}
+
+
+export async function renameSpace(spaceId: string, title: string): Promise<void> {
+  const value = title.trim();
+  if (!value || value.length > MANIFEST_LIMITS.titleMax) throw new Error('请输入 1 至 60 个字符');
+  await withSpaceLock(spaceId, async () => {
+    await markDirty(spaceId, 'meta');
+    await updateManifest(spaceId, current => ({ ...current, base_title: current.base_title ?? current.title, title: value }));
+  });
+  scheduleSync();
 }

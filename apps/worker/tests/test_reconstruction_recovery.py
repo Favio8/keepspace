@@ -171,3 +171,20 @@ def test_centered_full_subject_beats_clipped_middle_view(offset):
     np.testing.assert_allclose(cam.position, expected)
     np.testing.assert_allclose(cam.target, np.zeros(3), atol=1e-10)
     assert cam.fov == pytest.approx(np.degrees(2 * np.arctan(.5)))
+
+
+def test_strict_mode_rejects_partial(cascade):
+    ctx, simulate, _ = cascade
+    ctx.settings.sfm_allow_partial = False
+    with pytest.raises(EngineError):
+        simulate(100, [(45, 3000), None, None, None])
+
+
+def test_usable_model_preferred_over_more_frames(tmp_path):
+    for name, frames, points in [("0", 50, 1800), ("1", 45, 3000)]:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "images.bin").write_bytes(struct.pack("<Q", frames))
+        (folder / "points3D.bin").write_bytes(struct.pack("<Q", points))
+    _, frames, _ = filters.select_and_promote_best_colmap_model(tmp_path, usable=lambda n,p: n >= 42 and p >= 2500)
+    assert frames == 45

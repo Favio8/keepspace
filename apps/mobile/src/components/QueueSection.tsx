@@ -6,6 +6,7 @@
  * headline, one concrete fixing tip and "重新拍摄 / 查看电脑 / 忽略" actions; dismissals persist
  * in SQLite. Unpaired phones get a direct "去配对" path instead of a misleading "waiting for network".
  */
+import { shareAsync } from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -135,7 +136,7 @@ function UploadCard({
   const canResume = paired && (manual || (netPaused && online));
   const canReconnect = paired && netPaused && !online;
   const canRemoteUpload = paired && remoteHold;
-  const canRetry = paired && s === 'failed';
+  const canRetry = paired && s === 'failed' && task.totalSize <= 2 ** 31;
 
   const confirmRemove = (): void => {
     Alert.alert('移除上传任务？', '手机上的这段录像将被删除，已传到电脑的部分不受影响。', [
@@ -212,6 +213,10 @@ function UploadCard({
           {canResume ? (
             <IconAction icon="play" label="继续" tone="primary" onPress={() => void resumeTask(task.id)} />
           ) : null}
+          {(s === 'failed' || s === 'paused') && (
+            <IconAction icon="share-outline" label="导出原片" tone="primary" onPress={() =>
+              void shareAsync(task.fileUri, { mimeType: 'video/mp4' }).catch(() => showToast('导出失败', { tone: 'warn' }))} />
+          )}
           {canRetry ? (
             <IconAction icon="refresh" label="重试" tone="primary" onPress={() => void resumeTask(task.id)} />
           ) : null}

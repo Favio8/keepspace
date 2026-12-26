@@ -517,7 +517,7 @@ function PinList({ manifest, onSelect }: { manifest: Manifest; onSelect: (id: st
                 <View style={styles.pinMark} />
                 <View style={{ flex: 1 }}>
                   <Text style={styles.listTitle} numberOfLines={1}>
-                    {item.title}
+                    {manifest.unplaced_pins?.[item.id] ? '待电脑定位 · ' : item.id.startsWith('conflict_') ? '冲突副本 · ' : ''}{item.title}
                   </Text>
                   <Text style={styles.metaMono}>{formatDateTime(item.created_at)}</Text>
                 </View>
