@@ -21,6 +21,18 @@ English · **[简体中文](README.zh-CN.md)**
 
 **KeepSpace** turns a short handheld phone video into a walk-through 3D memory you own forever — your college dorm before graduation, a lab before moving out, or a street corner from a trip. Your PC reconstructs and archives each space in an open folder format; your phone syncs compact `.spz` scenes for instant offline viewing, ambient soundscapes, and 3D Memory Pins.
 
+## Download KeepSpace 1.0.0 Preview 1
+
+| Platform | Download | Signing |
+| --- | --- | --- |
+| Windows x64 | [Windows installer (.exe, 25.25 MiB)][windows-installer] | Unsigned |
+| Android | [Test APK (86.16 MiB)][android-apk] | Signed with an Android debug certificate |
+
+[Release notes and SHA-256 checksums](https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.1)
+
+[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_x64-setup.exe
+[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_Android-test.apk
+
 ## Upgrading and recovery
 
 Update the desktop and phone together. Existing albums remain readable. Strict older clients require an upgrade to accept the added metadata fields. Stop the Worker and back up the entire vault and data directory first. Pending recordings can live under `vault/_captures/` or the legacy `data/recordings/`.
@@ -79,7 +91,7 @@ flowchart LR
 
 ### Windows Desktop App (Zero Dependency)
 
-Download and run **`KeepSpace_1.0.0_x64-setup.exe`** (~25 MB). No Python, Node.js, Rust, or Git installation is required.
+[Download the Windows x64 installer][windows-installer] and run it. No Python, Node.js, Rust, or Git installation is required.
 
 1. Launch **KeepSpace** from the Desktop shortcut or Start Menu.
 2. On first run, KeepSpace automatically seeds an interactive demo 3D room so you can orbit, toggle ambient audio, and place 3D Memory Pins immediately.
@@ -150,6 +162,8 @@ Defaults for the balanced preset: **80 frames**, **1280 px** long edge, **500k m
 ---
 
 ## Mobile Companion & Remote Access
+
+[Download the Android test APK][android-apk] and install it on your phone or tablet. Open **Phone Pairing & Remote Access** on your PC, then scan the QR code in the Android app.
 
 - **Guided 3D Capture** (`apps/mobile`): Real-time gyroscope speed/shake HUD, persistent **ambient audio recording toggle**, GPS auto-titling, and engine/quality preset selector.
 - **Resumable Chunked Sync**: 5 MiB chunks with per-chunk & whole-file SHA-256 verification, automatic backoff recovery on transient drops or `410 ERR_UPLOAD_EXPIRED`, and optional Wi-Fi-only upload guard when away from home.

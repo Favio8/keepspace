@@ -21,6 +21,18 @@
 
 **KeepSpace** 把手机随手拍摄的一段环绕视频，重建成可以自由漫游、永久归你所有的 3D 空间记忆——无论是毕业前最后一晚的寝室、搬离前的实验室，还是旅途转角的小店。电脑负责重建与开放归档，手机自动缓存几 MB 的 `.spz` 模型，离线或飞行模式也能秒开漫游、聆听环境声并留下 3D 记忆锚点。
 
+## 下载 KeepSpace 1.0.0 预览版 1
+
+| 平台 | 直接下载 | 签名状态 |
+| --- | --- | --- |
+| Windows x64 | [Windows 安装包（EXE，25.25 MiB）][windows-installer] | 未签名 |
+| Android | [安卓测试版（APK，86.16 MiB）][android-apk] | 使用 Android 调试证书签名 |
+
+[查看发布说明和 SHA-256 校验值](https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.1)
+
+[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_x64-setup.exe
+[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_Android-test.apk
+
 ## 升级与恢复
 
 请一起更新电脑与手机。旧版空间可直接读取。新版本会写入额外字段，严格校验旧格式的程序需要同步升级。升级前请停止节点，独立备份整个相册和数据目录。未完成的原片可能保存在 `vault/_captures/` 或旧版 `data/recordings/`。
@@ -81,7 +93,7 @@ flowchart LR
 
 ### Windows 桌面安装版（零依赖开箱即用）
 
-下载并双击运行 **`KeepSpace_1.0.0_x64-setup.exe`**（仅约 25 MB）。无需安装 Python、Node.js、Rust 或克隆代码仓库。
+[下载 Windows x64 安装包][windows-installer]，双击运行即可。无需安装 Python、Node.js、Rust 或克隆代码仓库。
 
 1. 从桌面快捷方式或开始菜单打开 **KeepSpace**。
 2. 首次启动会自动在空相册中放入交互式演示 3D 空间（「大四 402 寝室」），立即可体验 3D 漫游、环境音与记忆锚点。
@@ -150,6 +162,8 @@ powershell -ExecutionPolicy Bypass -File scripts/install_engines.ps1
 ---
 
 ## 移动伴侣与出门远程访问
+
+[下载安卓测试版 APK][android-apk] 并安装到手机或平板。在电脑端打开「手机配对与出门远程」，再用安卓端扫描二维码完成配对。
 
 - **引导拍摄**（`apps/mobile`）：实时陀螺仪移速/抖动提示、可持久化的**环境声录制开关**、GPS 自动地点命名以及引擎/画质预设切换。
 - **分片断点续传**：5 MiB 分片 + 逐片/整文件 SHA-256 校验，遇网络波动或 `410 ERR_UPLOAD_EXPIRED` 自动退避重建会话续传，支持开启「仅在家中 Wi-Fi 上传」防流量偷跑。
