@@ -163,6 +163,10 @@ export class ChunkedUpload {
       this.emit({ phase: "finalizing", message: "校验并合并分片…" });
       const digest = fileHash.hex();
       const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest, this.ctrl.signal));
+      if (done?.archived !== true || done.upload_id !== uploadId || done.sha256 !== digest ||
+          !done.job_id || !done.space_id || this.target !== (this.api.nodeId ?? this.api.baseUrl)) {
+        throw new Error("电脑尚未确认原片归档。请保留原片，检查节点后重试。");
+      }
       safeStorage()?.removeItem(this.key);
       this.emit({ phase: "done", message: "上传完成，已加入重建队列" });
       return done;

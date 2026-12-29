@@ -31,7 +31,9 @@ export interface SidebarProps {
   resolveUrl(path: string | null): string | null;
   onSelect(id: string): void;
   onOpenPairing(): void;
-  captures: { capture_id: string; title: string; engine: string }[];
+  captures: { capture_id: string; title: string; engine: string; has_preview?:boolean }[];
+  reviewFolders: string[];
+  onPurgeCapture(id:string): void;
   onRetryCapture(id: string, engine: string): void;
   onCancelJob(id: string): Promise<void>;
   onCancelUpload(key: string): void;
@@ -126,15 +128,22 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           onSelect={p.onSelect}
           onPickVideo={online ? p.onPickVideo : null}
         />
-        {p.captures.length > 0 && <section class="ks-queue">
+        {p.reviewFolders.length > 0 && <details class="ks-queue ks-recovery">
+          <summary>需人工检查 · {p.reviewFolders.length} 个目录</summary>
+          <p>这些文件已保留。请先备份，再检查目录及原片。</p>
+          {p.reviewFolders.map(path=><code key={path}>{path}</code>)}
+        </details>}
+        {p.captures.length > 0 && <section class="ks-queue ks-recovery">
           <h3>待恢复原片</h3>
           {p.captures.map(c => <p key={c.capture_id}>
-            {c.title}
+            <strong>{c.title}</strong>
             {(p.pairing?.available_engines ?? [c.engine]).map(engine =>
               <button key={engine} class="ks-link" type="button"
                 onClick={() => p.onRetryCapture(c.capture_id, engine)}>
                 {engine === "brush" ? "本地重试" : engine === "gsplat" ? "云端重试" : "生成演示"}
               </button>)}
+            {!c.has_preview && <button class="ks-link ks-link--danger" type="button"
+              onClick={()=>p.onPurgeCapture(c.capture_id)}>删除原片</button>}
           </p>)}
         </section>}
         <UploadZone disabled={!online} disabledReason={disabledReason} onPick={p.onPickVideo} />

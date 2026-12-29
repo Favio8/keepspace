@@ -30,6 +30,8 @@ export type SplatFormat = "ply" | "spz" | "splat";
 // --- Host (Mobile / Parent) -> Viewer ---
 
 export interface LoadSpacePayload {
+  requestId?: string;
+  coordinateFrame?: string | null;
   spaceId: string;
   splatUrl: string;
   /** Optional base64-encoded splat binary for strict offline Android WebView environments */
@@ -94,6 +96,7 @@ export type ViewerErrorCode =
   | "ERR_INVALID_MESSAGE";
 
 export interface ErrorPayload {
+  requestId?: string;
   code: ViewerErrorCode;
   message: string;
   recoverable: boolean;
@@ -111,6 +114,8 @@ export type HostToViewerMessage =
     };
 
 export type ViewerToHostMessage =
+  | { protocol: BridgeProtocolVersion; type: "MODEL_LOADED"; payload: {spaceId:string;requestId:string}; timestamp:number }
+  | { protocol: BridgeProtocolVersion; type: "FIRST_FRAME"; payload: {spaceId:string;requestId:string}; timestamp:number }
   | { protocol: BridgeProtocolVersion; type: "READY"; payload: ReadyPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: "PIN_PLACED"; payload: PinPlacedPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: "PIN_SELECTED"; payload: PinSelectedPayload; timestamp: number }
@@ -126,4 +131,4 @@ export type ViewerToHostType = ViewerToHostMessage["type"];
 export type ViewerToHostPayload<T extends ViewerToHostType> = Extract<ViewerToHostMessage, { type: T }>["payload"];
 
 export const HOST_TO_VIEWER_TYPES = ["LOAD_SPACE", "TOGGLE_AUDIO", "SET_MODE", "CAMERA_SAVE_DEFAULT"] as const;
-export const VIEWER_TO_HOST_TYPES = ["READY", "PIN_PLACED", "PIN_SELECTED", "CAMERA_SAVE_DEFAULT", "ERROR"] as const;
+export const VIEWER_TO_HOST_TYPES = ["READY", "MODEL_LOADED", "FIRST_FRAME", "PIN_PLACED", "PIN_SELECTED", "CAMERA_SAVE_DEFAULT", "ERROR"] as const;

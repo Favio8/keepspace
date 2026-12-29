@@ -91,6 +91,7 @@ export interface Reconstruction {
 }
 
 export interface SpaceSummary {
+  snapshot_id?: string;
   revision?: number;
   model_version?: string | null;
   coordinate_frame_id?: string | null;
@@ -115,6 +116,8 @@ export interface ModelVersion {
 }
 
 export interface SpaceDetail {
+  snapshot_id?: string;
+  applied_changes?: Record<string, {pin_id:string; outcome:string}>;
   unplaced_pins?: Record<string, string>;
   revision?: number;
   model_version?: string | null;
@@ -191,6 +194,7 @@ export interface UploadStatus {
 }
 
 export interface UploadCompleteResponse {
+  archived: boolean;
   upload_id: string;
   job_id: string;
   space_id: string;

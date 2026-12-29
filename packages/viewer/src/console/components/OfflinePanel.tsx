@@ -56,7 +56,7 @@ export function OfflinePanel({ conn, error, baseUrl, desktop, desktopState, onRe
   const body = unauthorized
     ? "这台设备不是节点本机。请在电脑端终端或控制台的「配对手机」中复制 Token 粘贴到下方。"
     : desktopStarting
-      ? "正在冷启动本机算力节点，首次启动可能需要数秒，就绪后会自动连接。"
+      ? desktopState?.message ?? "正在启动本机算力节点，就绪后会自动连接。"
       : desktopError
         ? "本机算力节点未能正常就绪，可尝试重启算力节点或查看运行日志。"
         : `请确认电脑上的 Worker 已启动（${portNote}），并与本机处于同一网络。`;

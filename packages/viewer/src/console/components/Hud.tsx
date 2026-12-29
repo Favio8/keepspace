@@ -7,8 +7,9 @@ import { engineLabel, formatCount, formatDate, formatPsnr } from "../format";
 import { Icon, type IconName } from "./Icon";
 
 export interface SpaceEdit {
-  title: string;
-  locationName: string;
+  base_revision?: number;
+  title?: string;
+  locationName?: string;
 }
 
 interface HudInfoProps {
@@ -19,7 +20,7 @@ interface HudInfoProps {
   /** null = editing allowed; otherwise the reason shown on the disabled buttons. */
   readOnlyReason: string | null;
   onRename(edit: SpaceEdit): Promise<void>;
-  onDelete(): Promise<void>;
+  onDelete(purgeOriginal: boolean): Promise<void>;
 }
 
 const TITLE_MAX = 60;
@@ -36,6 +37,7 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
   const [tech, setTech] = useState(false);
   const titleInput = useRef<HTMLInputElement>(null);
   const busyRef = useRef(false);
+  const opened = useRef(space);
   const aliveRef = useRef(true);
   const readOnly = readOnlyReason !== null;
 
@@ -53,15 +55,11 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
   }, [space.id, readOnly]);
   useEffect(() => setTech(false), [space.id]);
   useEffect(() => {
-    if (!confirm) return;
-    const t = window.setTimeout(() => setConfirm(false), 3500);
-    return () => window.clearTimeout(t);
-  }, [confirm]);
-  useEffect(() => {
     if (editing) titleInput.current?.select();
   }, [editing]);
 
   const startEdit = (): void => {
+    opened.current = space;
     setTitle(space.title);
     setLoc(space.location?.name ?? "");
     setConfirm(false);
@@ -73,7 +71,10 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
     busyRef.current = true;
     setBusy(true);
     try {
-      await onRename({ title: title.trim(), locationName: loc.trim() });
+      const delta: SpaceEdit = {base_revision:opened.current.revision};
+      if (title.trim() !== opened.current.title) delta.title = title.trim();
+      if (loc.trim() !== (opened.current.location?.name ?? "")) delta.locationName = loc.trim();
+      if (delta.title !== undefined || delta.locationName !== undefined) await onRename(delta);
       if (aliveRef.current) setEditing(false);
     } catch {
       /* the caller already toasted the reason; keep the form open for another try */
@@ -82,13 +83,14 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
       if (aliveRef.current) setBusy(false);
     }
   };
-  const remove = async (): Promise<void> => {
+  const remove = async (purgeOriginal = false): Promise<void> => {
     if (busyRef.current) return;
     if (!confirm) return setConfirm(true);
     busyRef.current = true;
     setBusy(true);
     try {
-      await onDelete();
+      if (purgeOriginal && !window.confirm("永久删除当前空间、原片和所有历史版本？此操作无法撤销。")) return;
+      await onDelete(purgeOriginal);
     } finally {
       busyRef.current = false;
       if (aliveRef.current) {
@@ -162,16 +164,24 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
           <button
             type="button"
             class={`ks-hud-mini ks-hud-mini--danger${confirm ? " is-confirm" : ""}`}
-            onClick={() => void remove()}
+            onClick={() => setConfirm(!confirm)}
             disabled={readOnly || busy}
-            aria-label={confirm ? "确认永久删除此空间" : "删除空间"}
-            title={readOnlyReason ?? (confirm ? "再次点击将永久删除整个空间档案" : "删除空间")}
+            aria-label={confirm ? "取消删除" : "删除空间"}
+            title={readOnlyReason ?? (confirm ? "取消删除" : "选择删除方式")}
           >
             <Icon name="trash" size={14} />
-            {confirm && <span>{busy ? "删除中…" : "确认删除？"}</span>}
+            {confirm && <span>{busy ? "删除中…" : "取消"}</span>}
           </button>
         </div>
       </div>
+      {confirm && <div class="ks-delete-options">
+        <p>将移除模型、历史版本、锚点和照片。{space.has_raw_video ? "保留的原片可在侧栏恢复生成。" : ""}</p>
+        <button type="button" class="ks-hud-chip" disabled={busy} onClick={() => void remove()}>
+          {space.has_raw_video ? "删除空间，保留原片" : "确认删除空间"}
+        </button>
+        {(space.has_raw_video || space.publication === "preview") &&
+          <button type="button" class="ks-hud-chip" disabled={busy} onClick={() => void remove(true)}>连同原片永久删除</button>}
+      </div>}
       <div class="ks-hud-info__meta">
         <span class="num">{formatDate(space.captured_at)}</span>
         {space.location?.name && (

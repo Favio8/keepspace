@@ -38,6 +38,7 @@ const clampIters = (raw: string, fallback: number): number => {
 
 export function ReconstructDrawer({ space, presets, api, onRestore, engines, defaultEngine, disabledReason, onSubmit, onClose }: Props): JSX.Element {
   const [history, setHistory] = useState<ModelVersion[]>([]);
+  const [restoreCamera,setRestoreCamera] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const versionsPath = "/api/spaces/" + encodeURIComponent(space.id) + "/versions";
   useEffect(() => {
@@ -113,13 +114,16 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
       </header>
       {history.length > 0 && <details class="ks-dfield">
         <summary>历史版本 · {history.length}</summary>
+        <label><input type="checkbox" checked={restoreCamera} onChange={e => setRestoreCamera(e.currentTarget.checked)} />
+          同坐标系时也恢复历史视角</label>
         {history.map(v => <button type="button" class="ks-btn ks-btn--glass ks-btn--sm" disabled={busy}
           key={v.version} onClick={async () => {
             if (busyRef.current) return;
             busyRef.current = true;
             setBusy(true);
             try {
-              onRestore(await api.request<SpaceDetail>(versionsPath + "/" + v.version + "/restore", {method: "POST"}));
+              const path = versionsPath + "/" + v.version + "/restore" + (restoreCamera ? "?restore_camera=true" : "");
+              onRestore(await api.request<SpaceDetail>(path, {method: "POST"}));
               onClose();
             } catch (e) { setHistoryError(String(e)); }
             finally { busyRef.current = false; if (aliveRef.current) setBusy(false); }

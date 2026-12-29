@@ -31,6 +31,82 @@ export function isGzip(bytes: Uint8Array): boolean {
   return bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
+/** SPZ stores one plane per attribute. Sample the same source rows in every
+ * plane as gzip emits them. Peak storage excludes the full decompressed scene
+ * and the concatenation copy, even when a row straddles two output chunks. */
+export function compactSpz(input: Uint8Array, budget: DecodeBudget): Uint8Array {
+  const header = new Uint8Array(16);
+  const view = new DataView(header.buffer);
+  let output = new Uint8Array(0);
+  let offset = 0,
+    expected = 16,
+    count = 0,
+    retained = 0;
+  const planes: { start: number; width: number; dest: number; take: number; row: number }[] = [];
+  const unpack = new Gunzip((chunk) => {
+    const end = offset + chunk.length;
+    if (offset < 16) {
+      header.set(chunk.subarray(0, 16 - offset), offset);
+      if (end >= 16) {
+        const version = view.getUint32(4, true);
+        count = view.getUint32(8, true);
+        const degree = header[12]!;
+        if (
+          view.getUint32(0, true) !== SPZ_MAGIC ||
+          (version !== 2 && version !== 3) ||
+          count === 0 ||
+          count > MAX_SPLAT_COUNT ||
+          degree > 3 ||
+          header[13]! > 24
+        ) {
+          throw new Error("Invalid SPZ header");
+        }
+        retained = Math.min(count, budget.maxPoints);
+        const retainedDegree = Math.min(degree, budget.maxDegree);
+        let dest = 16;
+        for (const width of [9, 1, 3, 3, version === 3 ? 4 : 3, shBytesPerSplat(degree)]) {
+          const take = planes.length === 5 ? shBytesPerSplat(retainedDegree) : width;
+          planes.push({ start: expected, width, dest, take, row: 0 });
+          expected += width * count;
+          dest += take * retained;
+        }
+        if (expected > MAX_SPZ_UNCOMPRESSED_BYTES) throw new Error("SPZ exceeds decoder limit");
+        view.setUint32(8, retained, true);
+        header[12] = retainedDegree;
+        output = new Uint8Array(dest);
+        output.set(header);
+      }
+    }
+    if (end > expected) throw new Error("Unexpected SPZ trailing bytes");
+    for (const plane of planes) {
+      if (!plane.take || plane.start >= end || plane.row === retained) continue;
+      if (retained === count && plane.take === plane.width) {
+        const a = Math.max(offset, plane.start),
+          b = Math.min(end, plane.start + plane.width * count);
+        if (b > a) output.set(chunk.subarray(a - offset, b - offset), plane.dest + a - plane.start);
+        if (b === plane.start + plane.width * count) plane.row = count;
+        continue;
+      }
+      while (plane.row < retained) {
+        const start = plane.start + Math.floor((plane.row * count) / retained) * plane.width;
+        if (start >= end) break;
+        const last = Math.min(start + plane.take, end);
+        for (let src = Math.max(offset, start); src < last; src++)
+          output[plane.dest + plane.row * plane.take + src - start] = chunk[src - offset]!;
+        if (last < start + plane.take) break;
+        plane.row++;
+      }
+    }
+    offset = end;
+  });
+  for (let start = 0; start < input.length; start += GUNZIP_FEED_CHUNK) {
+    const end = Math.min(input.length, start + GUNZIP_FEED_CHUNK);
+    unpack.push(input.subarray(start, end), end === input.length);
+  }
+  if (offset !== expected || !output.length) throw new Error("Incomplete SPZ payload");
+  return output;
+}
+
 /** Streams gzip decompression with a hard output byte limit (protects against zip bombs). */
 function safeGunzip(input: Uint8Array, maxBytes = MAX_SPZ_UNCOMPRESSED_BYTES): Uint8Array {
   const chunks: Uint8Array[] = [];
@@ -61,7 +137,7 @@ function safeGunzip(input: Uint8Array, maxBytes = MAX_SPZ_UNCOMPRESSED_BYTES): U
 
 export function loadSpz(buffer: ArrayBuffer | Uint8Array, budget?: DecodeBudget): SplatData {
   const input = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  const raw = isGzip(input) ? safeGunzip(input, budget ? 104 * 1024 * 1024 : MAX_SPZ_UNCOMPRESSED_BYTES) : input;
+  const raw = isGzip(input) ? (budget ? compactSpz(input,budget) : safeGunzip(input)) : input;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   if (raw.byteLength < 16 || view.getUint32(0, true) !== SPZ_MAGIC) throw new Error("Not an SPZ file (bad magic)");
   const version = view.getUint32(4, true);

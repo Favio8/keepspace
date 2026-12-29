@@ -18,7 +18,8 @@ import { PinList } from "./PinList";
 import { ReconstructDrawer } from "./ReconstructDrawer";
 import { Toasts } from "./Toasts";
 
-type Sheet = { kind: "create"; position: Vec3 } | { kind: "view"; pinId: string } | { kind: "edit"; pinId: string } | null;
+type Sheet = { kind: "create"; position: Vec3; frame: string } | { kind: "view"; pinId: string }
+  | { kind: "edit"; pinId: string; opened: MemoryPin; frame: string } | null;
 type Panel = "pins" | "reconstruct" | null;
 
 /** Right-hand pin sheet footprint (380 px wide + 28 px margin). */
@@ -40,7 +41,7 @@ export interface WorkspaceProps {
   /** Exposes the unsaved-pin-draft guard so App can confirm before switching spaces. */
   canLeaveRef?: MutableRef<(() => boolean) | null>;
   photoUrl(path: string): string;
-  onSavePins(pins: MemoryPin[], base?: MemoryPin): Promise<void>;
+  onSavePins(pins: MemoryPin[], base?: MemoryPin, reposition?:string, draftFrame?:string): Promise<void>;
   onUploadPhoto(file: File): Promise<string>;
   onSetDefaultView(camera: CameraPose): Promise<void>;
   presets?: import("../../api/types").PairingInfo["presets"];
@@ -48,7 +49,7 @@ export interface WorkspaceProps {
   onRestore(updated: SpaceDetail): void;
   onReconstruct(req: ReconstructRequest): Promise<void>;
   onRenameSpace(edit: SpaceEdit): Promise<void>;
-  onDeleteSpace(): Promise<void>;
+  onDeleteSpace(purgeOriginal:boolean): Promise<void>;
 }
 
 const typing = (e: KeyboardEvent): boolean => {
@@ -81,7 +82,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   spaceIdRef.current = space?.id ?? null;
   const modeRef = useRef<ViewerMode>(mode);
   modeRef.current = mode;
-  const viewPin = sheet && sheet.kind !== "create" ? pins.find((x) => x.id === sheet.pinId) ?? null : null;
+  const viewPin = sheet?.kind === "edit" ? sheet.opened :
+    sheet?.kind === "view" ? pins.find((x) => x.id === sheet.pinId) ?? null : null;
   const sheetVisible = sheet?.kind === "create" || (sheet !== null && viewPin !== null);
   const editing = sheet?.kind === "create" || (sheet?.kind === "edit" && viewPin !== null);
 
@@ -115,13 +117,13 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
       const id = relocating.current;
       if (id && pins.some(pin => pin.id === id)) {
         relocating.current = null;
-        void p.onSavePins(pins.map(pin => pin.id === id ? { ...pin, position } : pin))
+        void p.onSavePins(pins.map(pin => pin.id === id ? { ...pin, position } : pin),undefined,id)
           .then(() => toast("锚点已重新定位", "success"), error => toast(String(error), "error"));
         engine.current?.setDraftPin(null);
         setMode("orbit");
         return;
       }
-      setSheet({ kind: "create", position });
+      setSheet({ kind: "create", position, frame:space?.coordinate_frame_id ?? "legacy" });
     },
     onPinSelected: (pin) => {
       if (!confirmDiscard()) {
@@ -297,7 +299,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
     if (!targetSpaceId) return;
     const exists = pins.some((x) => x.id === pin.id);
     if (!exists && pins.length >= 100) throw new Error("已达到单空间 100 个锚点上限");
-    await p.onSavePins(exists ? pins.map((x) => (x.id === pin.id ? pin : x)) : [...pins, pin], base);
+    await p.onSavePins(exists ? pins.map((x) => (x.id === pin.id ? pin : x)) : [...pins, pin], base,
+      undefined,sheet && "frame" in sheet ? sheet.frame : undefined);
     if (spaceIdRef.current !== targetSpaceId) return;
     dirtyRef.current = false;
     engine.current?.setDraftPin(null);
@@ -338,7 +341,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const saveView = async (): Promise<void> => {
     const e = engine.current;
     const targetSpaceId = space?.id ?? null;
-    if (!e || !targetSpaceId) return;
+    if (!e || !targetSpaceId || state.phase !== "ready" || state.error || e.loadedSpaceId !== targetSpaceId) return;
     const cam = e.getCameraPose();
     try {
       await p.onSetDefaultView(cam);
@@ -439,7 +442,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
             />
             <ExposureControl value={exposure} onChange={setExposure} />
             <HudButton icon="reset" label="复位视角 (R)" onClick={() => engine.current?.resetCamera()} />
-            <HudButton icon="camera" label="设为默认封面视角" onClick={() => void saveView()} disabled={!p.canWrite && !p.demo} />
+            <HudButton icon="camera" label="设为默认封面视角" onClick={() => void saveView()}
+              disabled={(!p.canWrite && !p.demo) || state.phase !== "ready" || !!state.error} />
             <HudButton icon={fullscreen ? "exitFullscreen" : "fullscreen"} label={fullscreen ? "退出全屏 (F)" : "全屏 (F)"} onClick={toggleFullscreen} />
           </div>
           {!clean && mode !== "pin" && !panel && Object.keys(space.unplaced_pins ?? {}).length > 0 &&
@@ -515,7 +519,8 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
               pin={viewPin}
               photoUrl={p.photoUrl}
               onClose={closeSheet}
-              onEdit={() => setSheet({ kind: "edit", pinId: viewPin.id })}
+              onEdit={() => setSheet({ kind: "edit", pinId: viewPin.id, opened:viewPin,
+                frame:space.unplaced_pins?.[viewPin.id] ?? space.coordinate_frame_id ?? "legacy" })}
               onDelete={() => deletePin(viewPin.id)}
               onFocus={() => engine.current?.focusPin(viewPin.id, { offsetPx: sheetOffset() })}
               onOpenPhoto={(index) => setLightbox({ pinId: viewPin.id, index })}

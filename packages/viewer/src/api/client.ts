@@ -146,7 +146,13 @@ export class ApiClient {
 
     const baseCandidates = candidateBaseUrls(this.preferred);
     const candidates = desktopUrl
-      ? [...new Set(this.preferred ? [trimSlash(this.preferred), trimSlash(desktopUrl), ...baseCandidates] : [trimSlash(desktopUrl), ...baseCandidates])]
+      ? [
+          ...new Set(
+            this.preferred
+              ? [trimSlash(this.preferred), trimSlash(desktopUrl), ...baseCandidates]
+              : [trimSlash(desktopUrl), ...baseCandidates],
+          ),
+        ]
       : baseCandidates;
 
     if (candidates.length === 1) {
@@ -325,7 +331,11 @@ export class ApiClient {
       text = await res.text();
     } catch (err) {
       const aborted = opts.signal?.aborted;
-      throw new ApiError(0, aborted ? "ERR_ABORTED" : "ERR_OFFLINE", aborted ? "Request aborted" : `Worker unreachable (${String(err)})`);
+      throw new ApiError(
+        0,
+        aborted ? "ERR_ABORTED" : "ERR_OFFLINE",
+        aborted ? "Request aborted" : `Worker unreachable (${String(err)})`,
+      );
     } finally {
       window.clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
@@ -340,7 +350,12 @@ export class ApiClient {
     }
     if (!res.ok) {
       const env = (data as ApiErrorBody | null)?.error;
-      throw new ApiError(res.status, env?.code ?? `HTTP_${res.status}`, env?.message ?? res.statusText, env?.details ?? {});
+      throw new ApiError(
+        res.status,
+        env?.code ?? `HTTP_${res.status}`,
+        env?.message ?? res.statusText,
+        env?.details ?? {},
+      );
     }
     return data as T;
   }
@@ -382,25 +397,58 @@ export class ApiClient {
   patchSpace(id: string, patch: SpacePatch): Promise<SpaceDetail> {
     return this.request(`/api/spaces/${encodeURIComponent(id)}`, { method: "PATCH", json: patch });
   }
-  deleteSpace(id: string): Promise<{ deleted: boolean; space_id: string }> {
-    return this.request(`/api/spaces/${encodeURIComponent(id)}`, { method: "DELETE" });
-  }
-  async savePins(space: SpaceDetail, pins: MemoryPin[]): Promise<SpaceDetail> {
-    const path = "/api/spaces/" + encodeURIComponent(space.id) + "/pins";
-    const old = new Map(space.pins.map(p => [p.id, p]));
-    const next = new Map(pins.map(p => [p.id, p]));
-    const changes = [...new Set([...old.keys(), ...next.keys()])]
-      .map(id => ({id, before: old.get(id) ?? null, after: next.get(id) ?? null}))
-      .filter(op => JSON.stringify(op.before) !== JSON.stringify(op.after));
-    const submit = (revision: number) => this.request<SpaceDetail>(path, {
-      method: "PATCH", json: {base_revision: revision, changes},
+  deleteSpace(id: string, purgeOriginal = false): Promise<{ deleted: boolean; space_id: string }> {
+    return this.request(`/api/spaces/${encodeURIComponent(id)}` + (purgeOriginal ? "?purge_original=true" : ""), {
+      method: "DELETE",
     });
+  }
+  async savePins(
+    space: SpaceDetail,
+    pins: MemoryPin[],
+    reposition?: string,
+    draftFrame?: string,
+  ): Promise<SpaceDetail> {
+    const path = "/api/spaces/" + encodeURIComponent(space.id) + "/pins";
+    const old = new Map(space.pins.map((p) => [p.id, p]));
+    const next = new Map(pins.map((p) => [p.id, p]));
+    const changes = [...new Set([...old.keys(), ...next.keys()])]
+      .map((id) => ({
+        id,
+        before: old.get(id) ?? null,
+        after: next.get(id) ?? null,
+        source_frame: draftFrame ?? space.coordinate_frame_id ?? "legacy",
+        reposition: id === reposition,
+      }))
+      .filter((op) => op.reposition || JSON.stringify(op.before) !== JSON.stringify(op.after))
+      .map((op) => ({
+        ...op,
+        operation_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join(""),
+      }));
+    const node = this.nodeId;
+    const submit = (revision: number) =>
+      this.request<SpaceDetail>(path, {
+        method: "PATCH",
+        json: { base_revision: revision, changes },
+      }).then((saved) => {
+        if (node !== this.nodeId) throw new Error("节点已切换，请核实保存结果");
+        for (const op of changes) {
+          const ack = saved.applied_changes?.[op.operation_id];
+          if (!ack) throw new Error("节点未确认编辑，请更新电脑节点");
+          if (op.reposition && (ack.pin_id !== op.id || saved.unplaced_pins?.[op.id]))
+            throw new Error("锚点已变化，请重新定位");
+          if (ack.outcome === "kept_remote") throw new Error("另一端修改过这个锚点，已保留最新内容");
+        }
+        return saved;
+      });
     try {
       return await submit(space.revision ?? 0);
     } catch (error) {
       if (!(error instanceof ApiError) || error.code !== "ERR_REVISION_CONFLICT") throw error;
+      if (node !== this.nodeId) throw new Error("节点已切换");
       const latest = await this.getSpace(space.id);
-      if (latest.coordinate_frame_id !== space.coordinate_frame_id)
+      if (node !== this.nodeId || latest.coordinate_frame_id !== space.coordinate_frame_id)
         throw new Error("重建后空间坐标已变化，请重新定位锚点");
       return submit(latest.revision ?? 0);
     }
@@ -408,7 +456,11 @@ export class ApiClient {
   uploadAttachment(id: string, file: File): Promise<AttachmentResponse> {
     const form = new FormData();
     form.append("file", file, file.name);
-    return this.request(`/api/spaces/${encodeURIComponent(id)}/attachments`, { method: "POST", body: form, timeoutMs: 120_000 });
+    return this.request(`/api/spaces/${encodeURIComponent(id)}/attachments`, {
+      method: "POST",
+      body: form,
+      timeoutMs: 120_000,
+    });
   }
   reconstruct(id: string, req: ReconstructRequest): Promise<{ job_id: string; space_id: string; status: string }> {
     return this.request(`/api/spaces/${encodeURIComponent(id)}/reconstruct`, { method: "POST", json: req });
@@ -434,7 +486,13 @@ export class ApiClient {
     if (signal) opts.signal = signal;
     return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`, opts);
   }
-  uploadChunk(uploadId: string, index: number, data: ArrayBuffer, sha256: string, signal?: AbortSignal): Promise<{ received_chunks: number[] }> {
+  uploadChunk(
+    uploadId: string,
+    index: number,
+    data: ArrayBuffer,
+    sha256: string,
+    signal?: AbortSignal,
+  ): Promise<{ received_chunks: number[] }> {
     const opts: RequestOptions = {
       method: "PUT",
       body: data,

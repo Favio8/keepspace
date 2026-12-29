@@ -626,6 +626,11 @@ html.ks-console-root body {
 }
 
 .ks-queue { padding: 14px 18px 18px; }
+.ks-recovery { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.ks-recovery p { margin: 8px 0; }
+.ks-recovery code,.ks-recovery strong { display: block; }
+.ks-recovery button { margin-right: 10px; padding-block: 6px; }
+.ks-recovery summary { cursor: pointer; font-weight: 600; }
 .ks-queue.is-folded { padding: 0; }
 
 /* Idle queue: a single 38 px summary bar, click to expand. */

@@ -73,6 +73,9 @@
   padding: 14px 18px;
   border-radius: var(--radius-lg);
 }
+.ks-delete-options { max-width: 320px; display: grid; gap: 8px; margin: 12px 0; }
+.ks-delete-options p { font-size: 13px; line-height: 1.55; margin: 0; }
+.ks-delete-options button + button { color: #fecaca; }
 
 .ks-hud-info__head {
   display: flex;

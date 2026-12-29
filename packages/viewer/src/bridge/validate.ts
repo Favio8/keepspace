@@ -66,6 +66,8 @@ function asLoadSpace(p: Obj): LoadSpacePayload | string {
   const fmt = p.splatFormat;
   if (fmt !== undefined && !FORMATS.includes(fmt as SplatFormat)) return "splatFormat must be ply | spz | splat";
   const out: LoadSpacePayload = {
+    requestId: isStr(p.requestId) ? p.requestId : undefined,
+    coordinateFrame: isStr(p.coordinateFrame) ? p.coordinateFrame : undefined,
     spaceId: p.spaceId,
     splatUrl: p.splatUrl,
     initialCamera: camera,

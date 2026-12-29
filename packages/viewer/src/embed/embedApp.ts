@@ -12,7 +12,7 @@ import {
   type ViewerErrorCode,
 } from "../bridge/protocol";
 import { parseHostMessage } from "../bridge/validate";
-import { decodeBase64QuantumInto, SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
+import { decodeBase64QuantumInto, inputLimit, SUPPORTED_FORMATS } from "../viewer/splat/loadSplat";
 import { ViewerEngine } from "../viewer/viewerEngine";
 import "../styles/viewer.css";
 import "../styles/embed.css";
@@ -59,6 +59,7 @@ export class ChunkedReceiver {
 
   start(totalBytes: number): void {
     const size = Number.isFinite(totalBytes) && totalBytes > 0 ? Math.floor(totalBytes) : 1 << 20;
+    if (size > inputLimit()) throw new Error("Mobile model too large");
     this.buf = new Uint8Array(size);
     this.length = 0;
     this.carry = "";
@@ -105,7 +106,8 @@ export class ChunkedReceiver {
   private ensure(size: number): void {
     const buf = this.buf!;
     if (size <= buf.byteLength) return;
-    const grown = new Uint8Array(Math.max(size, buf.byteLength * 2));
+    if (size > inputLimit()) throw new Error("Mobile model too large");
+    const grown = new Uint8Array(Math.min(inputLimit(),Math.max(size, buf.byteLength * 2)));
     grown.set(buf.subarray(0, this.length));
     this.buf = grown;
   }
@@ -131,6 +133,7 @@ export function startEmbed(root: HTMLElement): void {
   };
 
   let pendingSpaceId = "";
+  let requestId = "";
   let hideTimer = 0;
   // Declared before `new ViewerEngine` to avoid TDZ crash when WebGL2 is unavailable synchronously.
   let bridge: HostBridge | null = null;
@@ -151,6 +154,7 @@ export function startEmbed(root: HTMLElement): void {
       if (clamped !== null) bar.style.transform = `scaleX(${Math.max(0.04, clamped * 0.9)})`;
       postHost({
         ks_host: "load",
+        requestId,
         loaded: typeof loaded === "number" ? loaded : (clamped ?? 0),
         total: total !== undefined ? total : (clamped !== null ? 1 : null),
         done: false,
@@ -158,7 +162,10 @@ export function startEmbed(root: HTMLElement): void {
         ok: true,
       });
     },
-    onLoaded: () => {
+    onLoaded: info => {
+      if (requestId) bridge?.post("MODEL_LOADED",{spaceId:info.spaceId, requestId});
+    },
+    onFirstFrame: info => {
       loader.classList.remove("is-indeterminate");
       bar.style.transform = "scaleX(1)";
       window.clearTimeout(hideTimer);
@@ -166,7 +173,8 @@ export function startEmbed(root: HTMLElement): void {
         hideTimer = 0;
         loader.classList.remove("is-active");
       }, 350);
-      postHost({ ks_host: "load", loaded: 1, total: 1, done: true, phase: "end", ok: true });
+      if (requestId) bridge?.post("FIRST_FRAME",{spaceId:info.spaceId,requestId});
+      postHost({ ks_host: "load", requestId, loaded: 1, total: 1, done: true, phase: "end", ok: true });
     },
     onSwayChange: (on) => postHost({ ks_host: "sway", ok: true, on }),
     onPinPlaced: (position, screenPoint) => bridge?.post("PIN_PLACED", { spaceId: activeSpaceId(), position, screenPoint }),
@@ -177,7 +185,7 @@ export function startEmbed(root: HTMLElement): void {
         hideTimer = 0;
         loader.classList.remove("is-active", "is-indeterminate");
       }
-      if (bridge) bridge.post("ERROR", { code, message, recoverable });
+      if (bridge) bridge.post("ERROR", { code, message, recoverable, requestId });
       else earlyErrors.push({ code, message, recoverable });
     },
   });
@@ -189,6 +197,7 @@ export function startEmbed(root: HTMLElement): void {
       case "LOAD_SPACE":
         stream.reset();
         pendingSpaceId = msg.payload.spaceId;
+        requestId = msg.payload.requestId ?? "";
         void engine.loadSpace(msg.payload);
         break;
       case "TOGGLE_AUDIO":
@@ -282,6 +291,7 @@ export function startEmbed(root: HTMLElement): void {
     }
     if (bytes.byteLength === 0) throw streamError("__ksStreamFinish: no bytes received");
     pendingSpaceId = parsed.message.payload.spaceId;
+    requestId = parsed.message.payload.requestId ?? "";
     await engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes }, { rethrow: true });
     return true;
   };

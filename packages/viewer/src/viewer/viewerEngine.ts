@@ -36,6 +36,7 @@ export interface ViewerEvents {
   onLoadStart?(spaceId: string): void;
   onLoadProgress?(fraction: number | null, loaded?: number, total?: number | null): void;
   onLoaded?(info: LoadedInfo): void;
+  onFirstFrame?(info: LoadedInfo): void;
   onClear?(): void;
   onPinPlaced?(position: Vec3, screenPoint: { x: number; y: number }): void;
   onPinSelected?(pin: MemoryPin): void;
@@ -105,6 +106,7 @@ export class ViewerEngine {
   /** Identity of an in-flight download/decode, kept separate from `loaded`. */
   private inFlightTarget: { spaceId: string; splatUrl: string; freshBinary: boolean } | null = null;
   private pendingPayload: LoadSpaceRequest | null = null;
+  private awaitingFrame: SplatMesh | null = null;
   private currentFrame?: string | null;
   private initialCamera: CameraPose | null = null;
   private audioKey: string | null = null;
@@ -425,6 +427,7 @@ export class ViewerEngine {
       if (this.pendingPickIndex && !this.rig.introActive && !this.fade && !this.pendingFade) {
         this.schedulePickIndex();
       }
+      this.awaitingFrame = mesh;
       this.events.onLoaded?.(info);
     } catch (err) {
       if (token !== this.loadToken || isAbortError(err)) return;
@@ -692,7 +695,9 @@ export class ViewerEngine {
   private resize(): void {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
-    const ratio = ViewerEngine.fullRatio();
+    const budget = deviceBudget();
+    const pixels = !budget ? Infinity : budget.maxPoints <= 250000 ? 1_200_000 : 2_500_000;
+    const ratio = Math.min(ViewerEngine.fullRatio(),Math.sqrt(pixels/(w*h)));
     if (this.sized && w === this.width && h === this.height && ratio === this.maxRatio) return;
     this.width = w;
     this.height = h;
@@ -860,6 +865,12 @@ export class ViewerEngine {
         this.gl.endQuery(ext.TIME_ELAPSED_EXT);
         this.timerQueries.push(query);
       }
+      if (mesh && this.awaitingFrame === mesh && this.loaded && !this.pendingFade &&
+          mesh.hasSorted && mesh.opacity > 0 && mesh.visibleCount > 0 && !this.gl.isContextLost()) {
+        this.awaitingFrame = null;
+        if (this.gl.getError() === this.gl.NO_ERROR) this.events.onFirstFrame?.(this.loaded.info);
+        else this.events.onError?.("ERR_LOAD_FAILED","首帧绘制失败，请降低模型精度",true);
+      }
       this.pins.update(this.rig.camera, this.width, this.height);
     } else {
       this.lastFrameAt = 0;
@@ -932,6 +943,7 @@ export class ViewerEngine {
   }
 
   private disposeMesh(): void {
+    this.awaitingFrame = null;
     this.occlusionQueue = null;
     window.clearTimeout(this.pickIndexTimer);
     this.pickIndexTimer = 0;

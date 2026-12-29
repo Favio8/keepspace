@@ -17,6 +17,8 @@ export const SUPPORTED_FORMATS: SplatFormat[] = ["ply", "spz", "splat"];
 
 /** Payloads at or above this byte size decode off the main thread in the inline DecodeWorker. */
 const WORKER_DECODE_THRESHOLD = 128 * 1024;
+export const inputLimit = (): number => deviceBudget() ? 32 * 1024 * 1024 : Infinity;
+const budgetError = (): Error => new Error("模型超过手机内存预算，请重新下载手机副本");
 
 export interface SplatSource {
   url?: string;
@@ -171,11 +173,21 @@ export function xhrArrayBuffer(url: string, onProgress?: ProgressFn, signal?: Ab
     const cleanup = (): void => signal?.removeEventListener("abort", onAbort);
     xhr.open("GET", url, true);
     xhr.responseType = "arraybuffer";
-    xhr.onprogress = (e) => onProgress?.(e.loaded, e.lengthComputable ? e.total : null);
+    const limit = inputLimit();
+    xhr.onprogress = (e) => {
+      if (e.loaded > limit || (e.lengthComputable && e.total > limit)) {
+        cleanup();
+        reject(budgetError());
+        xhr.abort();
+        return;
+      }
+      onProgress?.(e.loaded, e.lengthComputable ? e.total : null);
+    };
     xhr.onload = () => {
       cleanup();
       if ((xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) && xhr.response instanceof ArrayBuffer) {
-        resolve(xhr.response);
+        if (xhr.response.byteLength > limit) reject(budgetError());
+        else resolve(xhr.response);
       } else reject(new Error(`HTTP ${xhr.status} while loading ${url}`));
     };
     xhr.onerror = () => {
@@ -212,6 +224,11 @@ export async function fetchArrayBuffer(url: string, onProgress?: ProgressFn, sig
   if (!res.ok) throw new Error(`HTTP ${res.status} while fetching ${url}`);
   const lenHeader = res.headers.get("content-length");
   const total = lenHeader && Number(lenHeader) > 0 ? Number(lenHeader) : null;
+  const limit = inputLimit();
+  if (total !== null && total > limit) {
+    await res.body?.cancel();
+    throw budgetError();
+  }
   if (!res.body || !onProgress) return res.arrayBuffer();
   const reader = res.body.getReader();
 
@@ -221,8 +238,9 @@ export async function fetchArrayBuffer(url: string, onProgress?: ProgressFn, sig
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (loaded + value.byteLength > limit) { await reader.cancel(); throw budgetError(); }
       if (loaded + value.byteLength > out.byteLength) {
-        const grown = new Uint8Array(Math.max(out.byteLength * 2, loaded + value.byteLength));
+        const grown = new Uint8Array(Math.min(limit, Math.max(out.byteLength * 2, loaded + value.byteLength)));
         grown.set(out.subarray(0, loaded));
         out = grown;
       }
@@ -239,6 +257,7 @@ export async function fetchArrayBuffer(url: string, onProgress?: ProgressFn, sig
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (loaded + value.byteLength > limit) { await reader.cancel(); throw budgetError(); }
     chunks.push(value);
     loaded += value.byteLength;
     onProgress(loaded, null);
@@ -294,7 +313,15 @@ async function decodeAsync(format: SplatFormat, bytes: Uint8Array, signal?: Abor
   return new Promise<SplatData>((resolve, reject) => {
     let ready = false;
     let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      if (!ready) return fallbackSync();
+      settled = true;
+      cleanup();
+      reject(new Error("模型解码超时，请重试"));
+    }, 25000);
     const cleanup = (): void => {
+      clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
       worker.onmessage = null;
       worker.onerror = null;
@@ -368,6 +395,7 @@ export async function loadSplatSource(
     bytes = source.bytes;
     onProgress?.(bytes.byteLength, bytes.byteLength);
   } else if (source.base64) {
+    if (source.base64.length > Math.ceil(inputLimit()/3)*4+256) throw budgetError();
     bytes = base64ToBytes(source.base64);
     onProgress?.(bytes.byteLength, bytes.byteLength);
   } else if (source.url) {
@@ -377,6 +405,7 @@ export async function loadSplatSource(
   }
   throwIfAborted(signal);
   const totalBytes = bytes.byteLength;
+  if (totalBytes > inputLimit()) throw budgetError();
   const head = bytes.subarray(0, Math.min(16, totalBytes));
   const byExt = source.url ? formatFromUrl(source.url) : null;
   const bySize: SplatFormat | null = looksLikeSplat(bytes) ? "splat" : null;

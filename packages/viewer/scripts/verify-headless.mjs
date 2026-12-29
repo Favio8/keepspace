@@ -25,15 +25,18 @@
  * 无第三方依赖的无头浏览器端到端校验。
  */
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+if (process.env.KS_WORKER_URL) throw new Error("Live gallery testing is disabled. Use --with-worker for a disposable Mock node.");
+const scratch = resolve(root, "../../tmp");
+mkdirSync(scratch, { recursive:true });
 const outDir = join(root, ".verify");
 mkdirSync(outDir, { recursive: true });
 
@@ -161,12 +164,13 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-const profile = join(tmpdir(), `ks-verify-${Date.now()}`);
+const profile = mkdtempSync(join(scratch,"viewer-browser-"));
 const chrome = spawn(CHROME, [
   "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
   "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
   "--window-size=1440,900", "about:blank",
 ], { stdio: ["ignore", "ignore", "pipe"] });
+process.on("exit",()=>{ if (chrome.exitCode === null) chrome.kill(); });
 const wsUrl = await new Promise((resolveUrl, reject) => {
   let buf = "";
   chrome.stderr.on("data", (d) => {
@@ -183,6 +187,10 @@ await new Promise((r) => browserWs.addEventListener("open", r));
 let seq = 0;
 const pending = new Map();
 const listeners = [];
+browserWs.addEventListener("close",event=>{
+  for (const item of pending.values()) item.reject(new Error("Test browser closed ("+event.code+")"));
+  pending.clear();
+});
 browserWs.addEventListener("message", (e) => {
   const msg = JSON.parse(e.data);
   if (msg.id && pending.has(msg.id)) {
@@ -194,7 +202,12 @@ browserWs.addEventListener("message", (e) => {
 const send = (method, params = {}, sessionId) =>
   new Promise((ok, reject) => {
     const id = ++seq;
-    pending.set(id, { resolve: ok, reject });
+    const timeout = setTimeout(()=>{
+      pending.delete(id);
+      reject(new Error("Browser command timed out: "+method));
+    },30000);
+    pending.set(id, { resolve: value=>{clearTimeout(timeout);ok(value);},
+      reject: err=>{clearTimeout(timeout);reject(err);} });
     browserWs.send(JSON.stringify({ id, method, params, sessionId }));
   });
 
@@ -680,6 +693,7 @@ async function veilLevel(page, back, name) {
   return { v: (rgb[0] + rgb[1] + rgb[2]) / 3, rgb, err };
 }
 
+if (!process.argv.includes("--worker-only")) {
 // ---------------- 1. single-file embed.html + bridge ----------------
 {
   const html = readFileSync(join(root, "dist-embed/embed.html"), "utf8");
@@ -688,11 +702,13 @@ async function veilLevel(page, back, name) {
   const ready = await p.waitFor("window.__out.find(m=>m.type==='READY')");
   check("READY emitted", ready.protocol === "keepspace-bridge/v1" && ready.payload.embed === true, JSON.stringify(ready.payload));
   const sendHost = (type, payload) => p.evaluate(`document.dispatchEvent(new MessageEvent("message",{data:${JSON.stringify(JSON.stringify({ protocol: "keepspace-bridge/v1", type, payload, timestamp: Date.now() }))}}))`);
-  await p.evaluate(`window.__load = ${JSON.stringify({ spaceId: manifest.id, splatUrl: "offline://demo/scene.ply", splatFormat: "ply", initialCamera: manifest.initial_camera, pins: manifest.pins })}; window.__load.splatBase64 = ${JSON.stringify(plyB64)}; 0`);
+  await p.evaluate(`window.__load = ${JSON.stringify({ requestId:"first-demo", spaceId: manifest.id, splatUrl: "offline://demo/scene.ply", splatFormat: "ply", initialCamera: manifest.initial_camera, pins: manifest.pins })}; window.__load.splatBase64 = ${JSON.stringify(plyB64)}; 0`);
   await p.evaluate(`window.dispatchEvent(new MessageEvent("message",{data:JSON.stringify({protocol:"keepspace-bridge/v1",type:"LOAD_SPACE",payload:window.__load,timestamp:Date.now()})}))`);
   await new Promise((r) => setTimeout(r, 2500));
   const loadErr = await p.evaluate("window.__out.find(m=>m.type==='ERROR')");
   check("LOAD_SPACE via splatBase64 without errors", !loadErr, loadErr ? JSON.stringify(loadErr.payload) : "");
+  const lifecycle = await p.evaluate("window.__out.filter(m=>m.payload?.requestId==='first-demo').map(m=>m.type)");
+  check("MODEL_LOADED precedes FIRST_FRAME on the same request",lifecycle.join(",")==="MODEL_LOADED,FIRST_FRAME");
   const shot = await p.screenshot("embed-orbit.png");
   const lit = await p.litRatio(shot, [0, 0, 1440, 900]);
   check("splats render visibly", lit > 0.15, `${(lit * 100).toFixed(1)}% of pixels lit`);
@@ -1026,18 +1042,27 @@ async function veilLevel(page, back, name) {
       !!first && vlen(firstOff) / initDist > 1.004 && vlen(firstOff) / initDist <= 1.0501 && angleDeg(firstOff, initOffset) > 0.2 && angleDeg(firstOff, initOffset) <= 2.6 && !landed.intro && exact,
       first ? `start ×${(vlen(firstOff) / initDist).toFixed(4)} dist, ${angleDeg(firstOff, initOffset).toFixed(2)}° side → landed ${JSON.stringify(landed.camera.position)} vs ${JSON.stringify(camInit.position)}` : "intro never started");
 
+    // Capture the pose at dispatch. Under load several frames can elapse between
+    // a CDP poll and mousePressed, so the remaining travel is not a reliable test.
+    await p.mouse("mouseMoved", 720, 450, 0);
+    await p.evaluate(`window.addEventListener("pointerdown", () => {
+      window.__poseAtPress = window.KeepSpaceViewer.inspect();
+    }, { capture: true, once: true }); 0`);
     await streamInto(p, plyBytes, "intro_b", "ply", camInit, 0);
     const running = await pollIntro();
-    await p.mouse("mouseMoved", 720, 450, 0);
     await p.mouse("mousePressed", 720, 450);
     const afterPress = await inspect();
+    const beforePress = await p.evaluate("window.__poseAtPress");
     await sleep(350);
     const held = await inspect();
     await p.mouse("mouseReleased", 720, 450);
-    const heldDist = vlen(vsub(held.camera.position, held.camera.target));
+    const drift = beforePress ? Math.max(...[afterPress, held].flatMap(({ camera }) => [
+      maxDiff(camera.position, beforePress.camera.position),
+      maxDiff(camera.target, beforePress.camera.target),
+    ])) : Infinity;
     check("pointer down cancels the micro-dolly immediately (camera stays where it was, user in control)",
-      !!running && afterPress.intro === false && heldDist / initDist > 1.001,
-      `intro ${running ? "running" : "missing"} → after pointerdown intro=${afterPress.intro}, camera stays at ×${(heldDist / initDist).toFixed(4)} dist (not snapped to 1.0000)`);
+      !!running && beforePress?.intro === true && afterPress.intro === false && !held.intro && drift < 1e-5,
+      `intro at press=${beforePress?.intro} → after press=${afterPress.intro}, maximum pose drift ${drift.toExponential(2)}`);
 
     await p.cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await streamInto(p, plyBytes, "intro_reduced", "ply", camInit, 0);
@@ -1447,79 +1472,211 @@ async function veilLevel(page, back, name) {
   await p.close();
 }
 
-// ---------------- 3. Optional: live Worker integration (KS_WORKER_URL=http://127.0.0.1:8787) ----------------
-const workerUrl = process.env.KS_WORKER_URL;
-if (workerUrl) {
-  const api = async (path, init = {}) => {
-    const info = await (await fetch(`${workerUrl}/api/pairing/info`)).json();
-    const res = await fetch(`${workerUrl}${path}`, { ...init, headers: { "X-KeepSpace-Token": info.token, ...(init.headers ?? {}) } });
-    return res.json();
-  };
-  const p = await openPage(`${workerUrl}/`);
-  await p.waitFor("document.querySelector('.ks-telemetry__toggle')", 15000);
-  const mock = await p.evaluate("!!document.querySelector('.ks-pill--mock')");
-  check("console online via same-origin discovery + localhost token bootstrap", true, mock ? "demo pill shown" : "no mock pill");
-  await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
-  const before = (await api("/api/spaces")).spaces;
-  const first = before[0];
-  check("space list + first space loaded from Worker", before.length > 0, `${before.length} space(s), selected ${first.id}`);
-  await new Promise((r) => setTimeout(r, 1200));
-  await p.screenshot("worker-console.png");
+}
+// Only a subprocess created here, bound to its own ephemeral socket, may receive test writes.
+if (process.argv.includes("--with-worker") || process.argv.includes("--worker-only")) {
+  const python =
+    process.env.KS_TEST_PYTHON ||
+    resolve(root, "../../apps/worker/.venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const marker = join(profile, "test-running");
+  writeFileSync(marker, "1");
+  const child = spawn(python, ["-B", "-u", resolve(root, "../../scripts/isolated_viewer_worker.py"), marker], {
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const exited = once(child, "exit");
+  try {
+    const workerUrl = await new Promise((ok, fail) => {
+      const timeout = setTimeout(() => fail(new Error("Isolated Worker startup timed out")), 30000);
+      let data = "";
+      child.stdout.on("data", (part) => {
+        data += part;
+        const m = data.match(/KS_TEST_PORT=(\d+)\s/);
+        if (m) {
+          clearTimeout(timeout);
+          ok("http://127.0.0.1:" + m[1]);
+        }
+      });
+      child.once("error", fail);
+      child.once("exit", () => {
+        clearTimeout(timeout);
+        fail(new Error("Worker exited early"));
+      });
+    });
+    for (let i = 0; i < 150; i++) {
+      if (
+        await fetch(workerUrl + "/api/health", { signal: AbortSignal.timeout(3000) }).then(
+          (r) => r.ok,
+          () => false,
+        )
+      )
+        break;
+      if (i === 149) throw new Error("Worker did not become ready");
+      await sleep(200);
+    }
+    const api = async (path, init = {}) => {
+      const info = await (
+        await fetch(`${workerUrl}/api/pairing/info`, { signal: AbortSignal.timeout(15000) })
+      ).json();
+      const res = await fetch(`${workerUrl}${path}`, {
+        ...init,
+        signal: AbortSignal.timeout(15000),
+        headers: { "X-KeepSpace-Token": info.token, ...(init.headers ?? {}) },
+      });
+      return res.json();
+    };
+    const demoPath = "/api/spaces/demo_scene";
+    const geo = { name: null, lat: 31.23, lng: 121.47 };
+    await api(demoPath, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ location: geo }),
+    });
+    const p = await openPage(`${workerUrl}/`, null, {
+      block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"],
+    });
+    await p.waitFor("document.querySelector('.ks-telemetry__toggle')", 15000);
+    const mock = await p.evaluate("!!document.querySelector('.ks-pill--mock')");
+    check(
+      "console online via same-origin discovery + localhost token bootstrap",
+      true,
+      mock ? "demo pill shown" : "no mock pill",
+    );
+    await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
+    const before = (await api("/api/spaces")).spaces;
+    if (before.length !== 1 || before[0]?.id !== "demo_scene") throw new Error("Unexpected test gallery");
+    const first = before[0];
+    check(
+      "space list + first space loaded from Worker",
+      before.length > 0,
+      `${before.length} space(s), selected ${first.id}`,
+    );
+    await new Promise((r) => setTimeout(r, 1200));
+    await p.screenshot("worker-console.png");
+    await p.evaluate(`document.querySelector('[aria-label="编辑标题与地点"]').click()`);
+    await p.waitFor("document.querySelector('.ks-hud-edit input')");
+    await p.evaluate(
+      `(()=>{const input=document.querySelector('.ks-hud-edit input');input.value="Title only";input.dispatchEvent(new Event("input",{bubbles:true}));})()`,
+    );
+    await p.evaluate("document.querySelector('.ks-hud-edit button[type=submit]').click()");
+    await p.waitFor("document.querySelector('.ks-hud-info__title')?.textContent==='Title only'");
+    const renamed = await api(demoPath);
+    check(
+      "title-only changes preserve unnamed GPS coordinates",
+      renamed.location?.lat === geo.lat && renamed.location?.lng === geo.lng,
+    );
 
-  // Pin creation through the UI → PATCH /api/spaces/{id}/pins
-  await p.evaluate("document.querySelectorAll('.ks-tool')[1].click()");
-  await new Promise((r) => setTimeout(r, 200));
-  await p.click(860, 520);
-  await p.waitFor("document.querySelector('.ks-sheet input')", 5000);
-  await p.evaluate(`(() => { const i = document.querySelector('.ks-sheet input'); i.value = 'E2E 测试锚点'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await p.evaluate("[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('保存')).click()");
-  await p.waitFor("document.querySelector('.ks-pincard__title')", 8000);
-  const detail = await api(`/api/spaces/${encodeURIComponent(first.id)}`);
-  const saved = detail.pins.find((x) => x.title === "E2E 测试锚点");
-  check("pin persisted to manifest.json via PATCH pins", !!saved, saved ? JSON.stringify(saved.position) : "");
-  await p.screenshot("worker-pin-card.png");
-  if (saved) {
-    await p.evaluate("[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('删除')).click()");
-    await p.evaluate("[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('确认删除')).click()");
-    await p.waitFor("!document.querySelector('.ks-pincard__title')", 8000);
-    const after = await api(`/api/spaces/${encodeURIComponent(first.id)}`);
-    check("pin deleted through UI", !after.pins.some((x) => x.id === saved.id));
+    // Pin creation through the UI → PATCH /api/spaces/{id}/pins
+    await p.evaluate("document.querySelectorAll('.ks-tool')[1].click()");
+    await new Promise((r) => setTimeout(r, 200));
+    await p.click(860, 520);
+    await p.waitFor("document.querySelector('.ks-sheet input')", 5000);
+    await p.evaluate(
+      `(() => { const i = document.querySelector('.ks-sheet input'); i.value = 'E2E 测试锚点'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    );
+    await p.evaluate(
+      "[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('保存')).click()",
+    );
+    await p.waitFor("document.querySelector('.ks-pincard__title')", 8000);
+    const detail = await api(`/api/spaces/${encodeURIComponent(first.id)}`);
+    const saved = detail.pins.find((x) => x.title === "E2E 测试锚点");
+    check("pin persisted to manifest.json via PATCH pins", !!saved, saved ? JSON.stringify(saved.position) : "");
+    await p.screenshot("worker-pin-card.png");
+    if (saved) {
+      await p.evaluate(
+        "[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('删除')).click()",
+      );
+      await p.evaluate(
+        "[...document.querySelectorAll('.ks-sheet__foot button')].find(b=>b.textContent.includes('确认删除')).click()",
+      );
+      await p.waitFor("!document.querySelector('.ks-pincard__title')", 8000);
+      const after = await api(`/api/spaces/${encodeURIComponent(first.id)}`);
+      check("pin deleted through UI", !after.pins.some((x) => x.id === saved.id));
+    }
+
+    // 12 MiB fake capture → 3 × 5 MiB chunks → complete → mock job runs to COMPLETED
+    // Do not mirror multi-megabyte POST bodies into the test driver's CDP transport.
+    await p.cdp("Network.disable");
+    const stamp = `ks-e2e-${Date.now()}`;
+    const fake = join(profile, `${stamp}.mp4`);
+    const buf = Buffer.alloc(12 * 1024 * 1024);
+    for (let i = 0; i < buf.length; i += 4) buf.writeUInt32LE((i * 2654435761) >>> 0, i);
+    writeFileSync(fake, buf);
+    await p.setFiles(".ks-dropzone input[type=file]", [fake]);
+    await p.waitFor("document.querySelector('.ks-modal .ks-filechip')", 5000);
+    await new Promise((r) => setTimeout(r, 4500)); // duration probe times out for random bytes
+    await p.evaluate(
+      "[...document.querySelectorAll('.ks-modal__foot button')].find(b=>b.textContent.includes('开始上传')).click()",
+    );
+    const t0 = Date.now();
+    const done = await p
+      .waitFor(
+        `[...document.querySelectorAll('.ks-job--completed .ks-job__title')].map(e=>e.textContent).find(t=>t.includes('${stamp}'))`,
+        30000,
+      )
+      .catch((e) => {
+        console.error(e.message);
+        return null;
+      });
+    const jobs = (await api("/api/jobs?limit=5")).jobs;
+    const job = jobs.find((j) => j.title.includes(stamp));
+    check(
+      "chunked upload → job COMPLETED (UI + API)",
+      !!done && job?.status === "COMPLETED",
+      `${job?.status ?? "no job"} in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+    await p.screenshot("worker-after-upload.png");
+
+    if (job) {
+      await p.evaluate(
+        `document.querySelectorAll('.ks-card')[[...document.querySelectorAll('.ks-card__title')].findIndex(e=>e.textContent.includes('${stamp}'))].click()`,
+      );
+      await p.waitFor(`document.querySelector('.ks-hud-info__title')?.textContent.includes('${stamp}')`, 10000);
+      await p.evaluate("document.querySelectorAll('.ks-tool')[4].click()");
+      await p.waitFor("document.querySelector('.ks-drawer')", 3000);
+      await p.screenshot("worker-reconstruct-drawer.png");
+      await p.evaluate(
+        "[...document.querySelectorAll('.ks-drawer button')].find(b=>b.textContent.includes('重新生成')).click()",
+      );
+      await new Promise((r) => setTimeout(r, 1500));
+      const recJobs = (await api("/api/jobs?limit=5")).jobs.filter((j) => j.space_id === job.space_id);
+      check(
+        "reconstruct from drawer enqueues a new job",
+        recJobs.length >= 2,
+        `${recJobs.length} jobs for ${job.space_id}`,
+      );
+      await p.waitFor(
+        `[...document.querySelectorAll('.ks-job--completed .ks-job__title')].filter(t=>t.textContent.includes('${stamp}')).length>=2`,
+        30000,
+      );
+      await p.evaluate("document.querySelector('.ks-hud-mini--danger').click()");
+      await p.waitFor("document.querySelector('.ks-delete-options button')");
+      await p.evaluate("document.querySelector('.ks-delete-options button').click()");
+      await p.waitFor("document.querySelector('.ks-recovery strong')", 10000);
+      const retained = await api("/api/captures");
+      check(
+        "default space deletion preserves a retryable original",
+        retained.captures?.some((c) => c.space_id === job.space_id),
+      );
+    }
+    const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
+    check("no page exceptions (worker console)", exceptions.length === 0, exceptions.join(" | "));
+    await p.close();
+  } finally {
+    rmSync(marker, { force: true });
+    const timeout = setTimeout(() => child.kill(), 20000);
+    const [code] = await exited;
+    clearTimeout(timeout);
+    if (code !== 0) throw new Error("Isolated Worker cleanup failed");
   }
-
-  // 12 MiB fake capture → 3 × 5 MiB chunks → complete → mock job runs to COMPLETED
-  const stamp = `ks-e2e-${Date.now()}`;
-  const fake = join(tmpdir(), `${stamp}.mp4`);
-  const buf = Buffer.alloc(12 * 1024 * 1024);
-  for (let i = 0; i < buf.length; i += 4) buf.writeUInt32LE((i * 2654435761) >>> 0, i);
-  writeFileSync(fake, buf);
-  await p.setFiles(".ks-dropzone input[type=file]", [fake]);
-  await p.waitFor("document.querySelector('.ks-modal .ks-filechip')", 5000);
-  await new Promise((r) => setTimeout(r, 4500)); // duration probe times out for random bytes
-  await p.evaluate("[...document.querySelectorAll('.ks-modal__foot button')].find(b=>b.textContent.includes('开始上传')).click()");
-  const t0 = Date.now();
-  const done = await p.waitFor(`[...document.querySelectorAll('.ks-job--completed .ks-job__title')].map(e=>e.textContent).find(t=>t.includes('${stamp}'))`, 90000).catch(() => null);
-  const jobs = (await api("/api/jobs?limit=5")).jobs;
-  const job = jobs.find((j) => j.title.includes(stamp));
-  check("chunked upload → job COMPLETED (UI + API)", !!done && job?.status === "COMPLETED", `${job?.status ?? "no job"} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-  await p.screenshot("worker-after-upload.png");
-
-  if (job) {
-    await p.evaluate(`document.querySelectorAll('.ks-card')[[...document.querySelectorAll('.ks-card__title')].findIndex(e=>e.textContent.includes('${stamp}'))].click()`);
-    await p.waitFor(`document.querySelector('.ks-hud-info__title')?.textContent.includes('${stamp}')`, 10000);
-    await p.evaluate("document.querySelectorAll('.ks-tool')[4].click()");
-    await p.waitFor("document.querySelector('.ks-drawer')", 3000);
-    await p.screenshot("worker-reconstruct-drawer.png");
-    await p.evaluate("[...document.querySelectorAll('.ks-drawer button')].find(b=>b.textContent.includes('重新生成')).click()");
-    await new Promise((r) => setTimeout(r, 1500));
-    const recJobs = (await api("/api/jobs?limit=5")).jobs.filter((j) => j.space_id === job.space_id);
-    check("reconstruct from drawer enqueues a new job", recJobs.length >= 2, `${recJobs.length} jobs for ${job.space_id}`);
-  }
-  const exceptions = p.logs.filter((l) => l.startsWith("EXCEPTION"));
-  check("no page exceptions (worker console)", exceptions.length === 0, exceptions.join(" | "));
-  await p.close();
 }
 
-chrome.kill();
+const closed = once(chrome,"exit");
+void send("Browser.close").catch(()=>chrome.kill());
+const killTimer=setTimeout(()=>chrome.kill(),5000);
+await closed;
+clearTimeout(killTimer);
+rmSync(profile,{recursive:true,force:true,maxRetries:8,retryDelay:150});
 server.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed. Screenshots: ${outDir}`);

@@ -83,16 +83,27 @@ export function App(): JSX.Element {
   const uploads = useUploads(api);
   type Capture = { capture_id: string; title: string; engine: string };
   const [captures, setCaptures] = useState<Capture[]>([]);
+  const [reviewFolders,setReviewFolders] = useState<string[]>([]);
+  const [captureRefresh, refreshCaptures] = useState(0);
   useEffect(() => {
-    if (!online) { setCaptures([]); return; }
+    if (!online) { setCaptures([]); setReviewFolders([]); return; }
     let alive = true;
-    const reload = () => api.request<{ captures: Capture[] }>("/api/captures").then(r => {
+    const reload = () => api.request<{ captures: Capture[]; recovery_folders?:string[] }>("/api/captures").then(r => {
       if (alive && Array.isArray(r?.captures)) setCaptures(r.captures);
+      if (alive) setReviewFolders(r.recovery_folders ?? []);
     }, () => undefined);
     void reload();
     const timer = window.setInterval(() => !document.hidden && void reload(), 20000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [api, online, worker.jobs.length, worker.jobs.filter(j => j.status === "FAILED" || j.status === "CANCELLED").length]);
+  }, [api, online, captureRefresh, worker.jobs.length, worker.jobs.filter(j => j.status === "FAILED" || j.status === "CANCELLED").length]);
+  const purgeCapture = async (id:string) => {
+    const item = captures.find(c => c.capture_id === id);
+    if (!item || !window.confirm(`永久删除「${item.title}」的待恢复原片？此操作无法撤销。`)) return;
+    try {
+      await api.request("/api/captures/" + encodeURIComponent(id), {method:"DELETE",timeoutMs:120000});
+      setCaptures(prev=>prev.filter(c=>c.capture_id!==id));
+    } catch (error) { toast(errText(error),"error"); }
+  };
   const retryCapture = async (id: string, engine: string) => {
     if (engine === "gsplat" &&
         !window.confirm("重试将发送抽帧图片和稀疏点云到 Colab，并使用云端 GPU 配额。继续？")) return;
@@ -217,13 +228,14 @@ export function App(): JSX.Element {
   const currentSummary = worker.spaces.find(s => s.id === selectedId);
   useEffect(() => {
     if (!online || !detail || detail.id !== selectedId || currentSummary?.revision === undefined ||
-        currentSummary.revision <= (detail.revision ?? 0)) return;
+        (currentSummary.revision <= (detail.revision ?? 0) &&
+          (!currentSummary.snapshot_id || currentSummary.snapshot_id === detail.snapshot_id))) return;
     let live = true;
     api.getSpace(detail.id).then(d => {
-      if (live) setDetail(prev => prev?.id === d.id && (prev.revision ?? 0) < (d.revision ?? 0) ? d : prev);
+      if (live) setDetail(prev => prev === detail && prev.id === d.id && prev.snapshot_id !== d.snapshot_id ? d : prev);
     }, () => undefined);
     return () => { live = false; };
-  }, [api, online, selectedId, detail, currentSummary?.revision]);
+  }, [api, online, selectedId, detail, currentSummary?.revision, currentSummary?.snapshot_id]);
 
   // Mirror the selection in `?space=` (shareable / reload-safe) without adding history entries.
   useEffect(() => {
@@ -350,12 +362,12 @@ export function App(): JSX.Element {
     else if (selectedRef.current === next.id) setDetail(next);
   };
 
-  const savePins = async (pins: MemoryPin[], base?: MemoryPin): Promise<void> => {
+  const savePins = async (pins: MemoryPin[], base?: MemoryPin, reposition?: string, draftFrame?: string): Promise<void> => {
     if (!space) return;
     if (demoActive) return updateSpace({ ...space, pins });
     try {
-      const original = base ? { ...space, pins: space.pins.map(pin => pin.id === base.id ? base : pin) } : space;
-      const saved = await api.savePins(original, pins);
+      const original = base ? { ...space, pins: [...space.pins.filter(pin => pin.id !== base.id),base] } : space;
+      const saved = await api.savePins(original, pins, reposition, draftFrame);
       updateSpace(saved);
       if (saved.pins.some(pin => pin.id.startsWith("conflict_") && !pins.some(p => p.id === pin.id)))
         toast("同一锚点有其他修改，已保留冲突副本", "warn");
@@ -376,13 +388,12 @@ export function App(): JSX.Element {
     updateSpace(await api.patchSpace(space.id, { base_revision: space.revision, initial_camera: camera }));
   };
 
-  const renameSpace = async ({ title, locationName }: SpaceEdit): Promise<void> => {
+  const renameSpace = async ({ title, locationName, base_revision }: SpaceEdit): Promise<void> => {
     if (!space || demoActive) throw new Error("read-only");
-    const loc = locationName
-      ? { name: locationName, lat: space.location?.lat ?? null, lng: space.location?.lng ?? null }
-      : null;
+    const loc = locationName === undefined ? undefined :
+      { name:locationName || null,lat:space.location?.lat ?? null,lng:space.location?.lng ?? null };
     try {
-      updateSpace(await api.patchSpace(space.id, { base_revision: space.revision, title, location: loc }));
+      updateSpace(await api.patchSpace(space.id, { base_revision, title, location: loc }));
       void worker.refreshSpaces();
       toast("空间信息已更新", "success");
     } catch (err) {
@@ -391,11 +402,11 @@ export function App(): JSX.Element {
     }
   };
 
-  const deleteSpace = async (): Promise<void> => {
+  const deleteSpace = async (purgeOriginal: boolean): Promise<void> => {
     if (!space || demoActive) return;
     const { id, title } = space;
     try {
-      await api.deleteSpace(id);
+      await api.deleteSpace(id,purgeOriginal);
     } catch (err) {
       if (err instanceof ApiError && err.code === "ERR_SPACE_BUSY") {
         toast(`「${title}」还有正在进行的重建任务，完成或取消后才能删除`, "warn", 5500);
@@ -404,7 +415,8 @@ export function App(): JSX.Element {
       }
       return;
     }
-    toast(`已永久删除「${title}」`, "info", 4000);
+    refreshCaptures(n=>n+1);
+    toast(`已移除「${title}」${space.has_raw_video && !purgeOriginal ? "，原片已保留" : ""}`, "info", 4000);
     if (selectedRef.current === id) {
       const next = worker.spaces.find((s) => s.id !== id && !failedIds.current.has(s.id));
       setDetail(null);
@@ -498,6 +510,8 @@ export function App(): JSX.Element {
         onSelect={selectSpace}
         onOpenPairing={() => setPairingOpen(true)}
         captures={captures}
+        reviewFolders={reviewFolders}
+        onPurgeCapture={purgeCapture}
         onRetryCapture={retryCapture}
         onCancelJob={cancelJob}
         onCancelUpload={uploads.cancel}

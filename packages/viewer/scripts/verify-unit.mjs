@@ -8,6 +8,7 @@
  * 5. `SplatSorter` oscillation (A -> B -> A) & dolly-back re-evaluation while in-flight
  */
 import { createHash, createHmac } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -574,36 +575,108 @@ try {
     const { pickSplat } = await loadTsModule("src/viewer/picking.ts");
     const { allocSplatData, computeBounds } = await loadTsModule("src/viewer/splat/splatData.ts");
     const d = allocSplatData(1);
-    d.centers.set([0,0,-2]);
+    d.centers.set([0, 0, -2]);
     d.rotations[0] = 1;
-    d.scales.fill(.05);
+    d.scales.fill(0.05);
     d.colors[3] = 30;
     d.bounds = computeBounds(d.centers, 1);
-    check("isolated low-opacity floater is not a pin surface", !pickSplat(d, [0,0,0],[0,0,-1]));
+    check("isolated low-opacity floater is not a pin surface", !pickSplat(d, [0, 0, 0], [0, 0, -1]));
     const { loadSpz } = await loadTsModule("src/viewer/splat/spzLoader.ts");
-    const raw = new Uint8Array(16+10*65);
+    const raw = new Uint8Array(16 + 10 * 65);
     const header = new DataView(raw.buffer);
-    header.setUint32(0,0x5053474e,true);
-    header.setUint32(4,3,true);
-    header.setUint32(8,10,true);
-    raw[12]=3; raw[13]=12; raw.fill(128,16);
-    const small = loadSpz(raw,{maxPoints:5,maxDegree:1});
-    check("mobile SPZ limits apply before output allocation", small.count===5 && small.shDegree===1 && small.sh.length===45);
+    header.setUint32(0, 0x5053474e, true);
+    header.setUint32(4, 3, true);
+    header.setUint32(8, 10, true);
+    raw[12] = 3;
+    raw[13] = 12;
+    raw.fill(128, 16);
+    const small = loadSpz(raw, { maxPoints: 5, maxDegree: 1 });
+    check(
+      "mobile SPZ limits apply before output allocation",
+      small.count === 5 && small.shDegree === 1 && small.sh.length === 45,
+    );
+    for (const version of [2, 3])
+      for (const degree of [0, 1, 2, 3]) {
+        const count = 8191;
+        const size = 16 + count * (16 + (version === 2 ? 3 : 4) + 3 * ((degree + 1) ** 2 - 1));
+        const input = new Uint8Array(size);
+        const head = new DataView(input.buffer);
+        [0x5053474e, version, count].forEach((x, i) => head.setUint32(i * 4, x, true));
+        input[12] = degree;
+        input[13] = 12;
+        let state = 7;
+        for (let i = 16; i < input.length; i++) {
+          state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+          input[i] = state >>> 24;
+        }
+        input.fill(200, 16 + 9 * count, 16 + 10 * count);
+        const limit = { maxPoints: 2999, maxDegree: 1 };
+        const expected = loadSpz(input, limit);
+        const actual = loadSpz(gzipSync(input), limit);
+        const equal = ["centers", "rotations", "colors", "scales", "sh"].every((k) =>
+          expected[k]
+            ? actual[k]?.length === expected[k].length && expected[k].every((v, i) => actual[k][i] === v)
+            : !actual[k],
+        );
+        check("streaming SPZ v" + version + " SH" + degree + " preserves sampled rows at plane boundaries", equal);
+      }
   }
   {
     const { resumeKey, ChunkedUpload } = await loadTsModule("src/api/uploader.ts");
-    const file = new File(["desk"], "desk.mp4", {lastModified:100});
-    const key = await resumeKey("node",file,{engine:"brush"});
-    check("resume fingerprint binds node and engine", key !== await resumeKey("other",file,{engine:"brush"}) &&
-      key !== await resumeKey("node",file,{engine:"gsplat"}));
-    const prev=globalThis.window;
-    const memory=new Map([[key,"upl_old"]]);
-    globalThis.window={localStorage:{getItem:k=>memory.get(k),removeItem:k=>memory.delete(k)}};
-    const api={baseUrl:"test",nodeId:"node",uploadStatus:async()=>({upload_id:"upl_old",status:"completed",total_size:4,chunk_size:1024,total_chunks:1,received_chunks:[0]}),
-      uploadComplete:async id=>({upload_id:id,job_id:"correct"})};
-    const done=await new ChunkedUpload(api,file,{engine:"brush"},()=>{}).start();
-    check("resumed committed web upload replays receipt",done.job_id==="correct"&&!memory.size);
-    globalThis.window=prev;
+    const file = new File(["desk"], "desk.mp4", { lastModified: 100 });
+    const key = await resumeKey("node", file, { engine: "brush" });
+    check(
+      "resume fingerprint binds node and engine",
+      key !== (await resumeKey("other", file, { engine: "brush" })) &&
+        key !== (await resumeKey("node", file, { engine: "gsplat" })),
+    );
+    const prev = globalThis.window;
+    const memory = new Map([[key, "upl_old"]]);
+    globalThis.window = { localStorage: { getItem: (k) => memory.get(k), removeItem: (k) => memory.delete(k) } };
+    const api = {
+      baseUrl: "test",
+      nodeId: "node",
+      uploadStatus: async () => ({
+        upload_id: "upl_old",
+        status: "completed",
+        total_size: 4,
+        chunk_size: 1024,
+        total_chunks: 1,
+        received_chunks: [0],
+      }),
+      uploadComplete: async (id, sha256) => ({
+        archived: true,
+        upload_id: id,
+        sha256,
+        space_id: "s",
+        job_id: "correct",
+      }),
+    };
+    const done = await new ChunkedUpload(api, file, { engine: "brush" }, () => {}).start();
+    check("resumed committed web upload replays receipt", done.job_id === "correct" && !memory.size);
+    for (const invalid of [
+      { archived: false },
+      { sha256: "different" },
+      { upload_id: "different" },
+      { job_id: "" },
+    ]) {
+      memory.set(key, "upl_old");
+      api.uploadComplete = async (id, sha256) => ({
+        archived: true,
+        upload_id: id,
+        sha256,
+        space_id: "s",
+        job_id: "correct",
+        ...invalid,
+      });
+      let phase = "";
+      await new ChunkedUpload(api, file, { engine: "brush" }, (p) => (phase = p.phase)).start().catch(() => {});
+      check(
+        "invalid acknowledgement keeps resume state " + Object.keys(invalid)[0],
+        phase === "error" && memory.has(key),
+      );
+    }
+    globalThis.window = prev;
   }
 } finally {
   for (const f of tmpFiles) {
