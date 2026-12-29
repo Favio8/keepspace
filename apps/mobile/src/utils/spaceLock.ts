@@ -5,6 +5,23 @@
  * share the exact concurrency and photo-preservation rules without circular imports.
  */
 
+import type { MemoryPin } from '../types/contracts';
+
+/** Same field rules as the Worker, for the open editor and for capacity conflicts. */
+export function mergeDraft(opened: MemoryPin, draft: MemoryPin, current?: MemoryPin): MemoryPin | null {
+  if (!current) return null;
+  const result = { ...current };
+  for (const field of ['title', 'note', 'photos', 'position', 'created_at'] as const) {
+    const base = JSON.stringify(opened[field]);
+    const next = JSON.stringify(draft[field]);
+    if (next === base) continue;
+    const remote = JSON.stringify(current[field]);
+    if (remote !== base && remote !== next) return null;
+    Object.assign(result, { [field]: draft[field] });
+  }
+  return result;
+}
+
 const spaceLocks = new Map<string, Promise<unknown>>();
 
 /**

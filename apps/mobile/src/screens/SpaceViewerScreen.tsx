@@ -18,6 +18,7 @@ import {
   ActivityIndicator,
   Animated,
   AppState,
+  Alert,
   BackHandler,
   Platform,
   Pressable,
@@ -33,16 +34,15 @@ import { PinBottomSheet, type PinSheetState } from '../components/PinBottomSheet
 import { showToast } from '../components/Toast';
 import { getClient, isOnline } from '../services/nodeService';
 import { saveDefaultCamera } from '../services/pinService';
-import { bumpVault, syncStore } from '../services/syncService';
+import { bumpVault, downloadSpace, syncStore } from '../services/syncService';
 import { useStore } from '../state/store';
-import { fileSize, localAudioUri, readManifest, spaceFileUri } from '../storage/localVault';
+import { fileSize, localAsset, localAudioUri, readManifest, spaceFileUri } from '../storage/localVault';
 import { colors, mono, radius, spacing, TOUCH_MIN } from '../theme/tokens';
 import type { Manifest, SplatFormat, ViewerMode, ViewerToHostMessage } from '../types/contracts';
 import { formatBytes, formatDate } from '../utils/format';
 import { randomId } from '../utils/ids';
 import {
   hostMessage,
-  LOAD_HOOK_SCRIPT,
   parseHostControl,
   parseViewerMessage,
   streamProbeScript,
@@ -77,17 +77,14 @@ const TAP_DEBOUNCE_MS = 260;
 const LOAD_FALLBACK_MS = 1200;
 const AUDIO_GAIN = 0.8;
 const RAMP_MS = 300;
-/** After READY, a viewer that never starts a splat XHR within this window is treated as loaded. */
-const LOAD_IDLE_MS = 4000;
+/** Network completion is not a rendered frame. A timeout offers a retry. */
+const LOAD_IDLE_MS = 30000;
 /** Never keep the loading veil longer than this without any progress signal. */
 const LOAD_STALL_MS = 30000;
 const KEEP_AWAKE_TAG = 'keepspace-viewer';
 const DISPOSE_WEBVIEW_SCRIPT = 'try{window.__ksDispose&&window.__ksDispose();}catch(e){}true;';
 
-/**
- * Native loading veil state. The frozen bridge has no "splat loaded" event, so `fetch` progress comes
- * from the host XHR hook (LOAD_HOOK_SCRIPT) and `stream` progress from our own chunked fallback.
- */
+/** Only FIRST_FRAME with the active request ID releases the native veil. */
 type LoadState =
   | { phase: 'boot' | 'fetch' | 'stream'; pct: number | null }
   | { phase: 'done' }
@@ -186,8 +183,6 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const swayHintShown = useRef(false);
   const { width: winW } = useWindowDimensions();
   const veil = useRef(new Animated.Value(1)).current;
-  /** Remote http splat URL once the user chose "在线加载" for a splat above the offline cap. */
-  const splatUrlOverride = useRef<string | null>(null);
   const loadIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadStallTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -197,6 +192,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const readyRef = useRef(false);
   const base64Tried = useRef(false);
   const lastViewerEventAt = useRef(0);
+  const [loadError,setLoadError] = useState<string | null>(null);
+  const loadRequest = useRef({id:"",url:"",ready:false});
   const cameraRequest = useRef<string | null>(null);
   const soundRef = useRef<Audio.Sound | null>(null);
   const rampToken = useRef(0);
@@ -267,7 +264,16 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     loadStallTimer.current = null;
   }, []);
 
+  const failLoading = useCallback((message: string) => {
+    clearLoadTimers();
+    if (!mountedRef.current) return;
+    loadRequest.current.ready = false;
+    setLoadError(message);
+    setCrashed(true);
+  },[clearLoadTimers]);
+
   const finishLoading = useCallback(() => {
+    loadRequest.current.ready = true;
     clearLoadTimers();
     setLoad((prev) => (prev.phase === 'tooLarge' ? prev : { phase: 'done' }));
   }, [clearLoadTimers]);
@@ -278,18 +284,18 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       if (loadIdleTimer.current) clearTimeout(loadIdleTimer.current);
       loadIdleTimer.current = null;
       if (loadStallTimer.current) clearTimeout(loadStallTimer.current);
-      loadStallTimer.current = setTimeout(finishLoading, LOAD_STALL_MS);
+      loadStallTimer.current = setTimeout(()=>failLoading('模型加载超时，请检查缓存或重试'), LOAD_STALL_MS);
       setLoad({ phase, pct: pct === null ? null : Math.max(0, Math.min(1, pct)) });
     },
-    [finishLoading],
+    [failLoading],
   );
 
   /** LOAD_SPACE was just sent for a fresh mount: wait for the XHR hook, but not forever. */
   const armLoadWatch = useCallback(() => {
     clearLoadTimers();
-    setLoad((prev) => (prev.phase === 'boot' ? { phase: 'fetch', pct: null } : prev));
-    loadIdleTimer.current = setTimeout(finishLoading, LOAD_IDLE_MS);
-  }, [clearLoadTimers, finishLoading]);
+    setLoad({phase:'fetch',pct:null});
+    loadIdleTimer.current = setTimeout(()=>failLoading("未收到首帧，请重试"), LOAD_IDLE_MS);
+  }, [clearLoadTimers, failLoading]);
 
   // ---- load manifest + viewer file -------------------------------------------------------
   useEffect(() => {
@@ -329,15 +335,21 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     webRef.current?.injectJavaScript(swayScript(next));
   }, []);
 
-  const splatUrlFor = useCallback((m: Manifest): string => splatUrlOverride.current ?? (spaceFileUri(m.id, m.assets.splat) + '?v=' +
+  const splatUrlFor = useCallback((m: Manifest): string => (spaceFileUri(m.id, localAsset(m,'splat')) + '?v=' +
     encodeURIComponent(m.model_version ?? m.reconstruction.created_at)), []);
 
   const sendLoad = useCallback(
     (m: Manifest, splatBase64?: string) => {
+      const url = splatUrlFor(m);
+      if (url !== loadRequest.current.url || splatBase64) {
+        loadRequest.current = {id:randomId('load',24),url,ready:false};
+        cameraRequest.current = null;
+        armLoadWatch();
+      }
       post(
         hostMessage('LOAD_SPACE', {
           spaceId: m.id,
-          splatUrl: splatUrlFor(m),
+          splatUrl: splatUrlFor(m), requestId:loadRequest.current.id, coordinateFrame:m.coordinate_frame_id,
           ...(splatBase64 ? { splatBase64 } : {}),
           splatFormat: splatFormatOf(m.assets.splat),
           // Ambient audio is played natively (expo-av) so it survives WebView autoplay policies.
@@ -348,7 +360,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         }),
       );
     },
-    [post, splatUrlFor],
+    [post, splatUrlFor, armLoadWatch],
   );
 
   // Hot-reload manifest when background sync updates local files (e.g. att_LOCAL -> att_SERVER
@@ -364,7 +376,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         if (prev && JSON.stringify(prev) === JSON.stringify(m)) return;
         if (prev && prev.model_version !== m.model_version) {
           base64Tried.current = false;
-          splatUrlOverride.current = null;
+          cameraRequest.current = null;
         }
         manifestRef.current = m;
         setManifest(m);
@@ -442,7 +454,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       if (s) void s.unloadAsync().catch(() => undefined);
     };
     // Only (re)load audio when the space itself changes, not on pin edits.
-  }, [manifest?.id, manifest?.assets.ambient_audio, ramp]);
+  }, [manifest?.id, manifest?.assets.ambient_audio, manifest?.cached_assets?.ambient_audio, ramp]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => {
@@ -518,12 +530,8 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         return;
       }
       if (c.ks_host === 'load') {
-        if (c.phase === 'end') {
-          // A failed XHR is followed by ERR_LOAD_FAILED -> chunked stream fallback; keep the veil.
-          if (c.ok) finishLoading();
-        } else {
+        if (c.requestId === loadRequest.current.id && c.phase !== 'end' && !loadRequest.current.ready)
           reportLoad('fetch', c.total ? c.loaded / c.total : null);
-        }
         return;
       }
       if (c.ks_host === 'stream_error') {
@@ -537,14 +545,14 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       waiters.current.delete(key);
       w.resolve(c);
     },
-    [finishLoading, rejectWaiters, reportLoad],
+    [rejectWaiters, reportLoad],
   );
 
   const loadMessage = useCallback(
     (m: Manifest): string =>
       hostMessage('LOAD_SPACE', {
         spaceId: m.id,
-        splatUrl: splatUrlFor(m),
+        splatUrl: splatUrlFor(m), requestId:loadRequest.current.id, coordinateFrame:m.coordinate_frame_id,
         splatFormat: splatFormatOf(m.assets.splat),
         ambientAudioUrl: null,
         initialCamera: m.initial_camera,
@@ -564,9 +572,10 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
   const streamSplat = useCallback(
     async (m: Manifest, uri: string, size: number, gen: number): Promise<void> => {
       const token = randomId('stm');
+      const request = loadRequest.current.id;
       const total = Math.max(1, Math.ceil(size / STREAM_SLICE_BYTES));
       const step = async (seq: number, expr: string, timeoutMs = STREAM_STEP_TIMEOUT_MS): Promise<void> => {
-        if (!mountedRef.current || genRef.current !== gen) throw new Error('aborted');
+        if (!mountedRef.current || genRef.current !== gen || request !== loadRequest.current.id) throw new Error('aborted');
         const ack = waitControl(`${token}:${seq}`, timeoutMs);
         webRef.current?.injectJavaScript(streamStepScript(token, seq, expr));
         await ack;
@@ -597,17 +606,18 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       }
       // Decoding + GPU upload of the assembled splat happens here; allow it more time.
       await step(seq, `window.__ksStreamFinish(${loadMessage(m)})`, STREAM_STEP_TIMEOUT_MS * 4);
-      if (genRef.current === gen) finishLoading();
+
     },
-    [finishLoading, loadMessage, reportLoad, waitControl],
+    [loadMessage, reportLoad, waitControl],
   );
 
   const tryBase64Fallback = useCallback(async (): Promise<FallbackResult> => {
     const m = manifestRef.current;
-    if (!m || base64Tried.current || splatUrlOverride.current) return 'unavailable';
+    if (!m || base64Tried.current) return 'unavailable';
     base64Tried.current = true;
     const gen = genRef.current;
-    const uri = spaceFileUri(m.id, m.assets.splat);
+    const request = loadRequest.current.id;
+    const uri = spaceFileUri(m.id, localAsset(m,'splat'));
     const size = await fileSize(uri);
     if (size <= 0) return 'unavailable';
     if (size > STREAM_MAX_BYTES) return 'tooLarge';
@@ -619,7 +629,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       (c) => c.ks_host === 'stream_probe' && c.ok,
       () => false,
     );
-    if (genRef.current !== gen) return 'unavailable';
+    if (genRef.current !== gen || request !== loadRequest.current.id) throw new Error('aborted');
     if (canStream) {
       await streamSplat(m, uri, size, gen);
       return 'streamed';
@@ -627,36 +637,46 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
     // Viewer without the stream API: the single-message path is only safe for tiny files.
     if (size > SINGLE_MESSAGE_MAX_BYTES) return 'tooLarge';
     const b64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
-    if (!mountedRef.current || genRef.current !== gen) return 'unavailable';
+    if (!mountedRef.current || genRef.current !== gen || request !== loadRequest.current.id) throw new Error('aborted');
     sendLoad(m, b64);
     return 'single';
   }, [sendLoad, streamSplat, waitControl]);
 
-  /** Splat above the offline stream cap: load it from the node's signed /vault route. */
+  /** A legacy full-size cache may exceed the current renderer's input budget. */
   const loadFromNode = useCallback(() => {
     const m = manifestRef.current;
     const client = getClient();
-    if (!m || !client || !isOnline()) {
-      showToast('需要连接电脑节点', { detail: '连上家中 Wi-Fi 或远程连接后重试' });
+    if (!m || !client?.owns(m.id) || !isOnline()) {
+      showToast('请连接原电脑节点后重试');
       return;
     }
-    splatUrlOverride.current = client.signedVaultUrl(m.id, m.assets.splat);
-    setLoad({ phase: 'fetch', pct: null });
-    armLoadWatch();
-    sendLoad(m);
-  }, [armLoadWatch, sendLoad]);
+    Alert.alert('下载手机副本？','将用电脑当前版本替换本地缓存，未经同步的编辑会保留。',[
+      {text:'取消',style:'cancel'},
+      {text:'下载',onPress:()=>{
+        const gen = genRef.current;
+        setLoad({phase:'fetch',pct:null});
+        void downloadSpace(client,m.id,{force:true,splat:'always',compact:true}).then(next=>{
+          if (!mountedRef.current || gen !== genRef.current) return;
+          base64Tried.current=false;
+          manifestRef.current=next;
+          setManifest(next);
+          sendLoad(next);
+          bumpVault();
+        }).catch(e=>{
+          if (mountedRef.current && gen === genRef.current) failLoading(e instanceof Error ? e.message : '下载失败');
+        });
+      }}
+    ]);
+  }, [failLoading,sendLoad]);
 
-  /** Fresh WebView: resets the handshake, the fallback guard, signed URL override and any in-flight stream. */
+  /** Fresh WebView: resets the handshake, the fallback guard and any in-flight stream. */
   const remount = useCallback(() => {
     disposeWebView();
     genRef.current += 1;
+    loadRequest.current = {id:'',url:'',ready:false};
+    setLoadError(null);
     readyRef.current = false;
     base64Tried.current = false;
-    if (splatUrlOverride.current) {
-      const m = manifestRef.current;
-      const client = getClient();
-      splatUrlOverride.current = m && client && isOnline() ? client.signedVaultUrl(m.id, m.assets.splat) : null;
-    }
     if (loadFallbackTimer.current) clearTimeout(loadFallbackTimer.current);
     loadFallbackTimer.current = null;
     if (swayTimer.current) clearTimeout(swayTimer.current);
@@ -703,24 +723,31 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           setViewerReady(true);
           if (m) {
             sendLoad(m);
-            armLoadWatch();
           }
           break;
+        case 'MODEL_LOADED':
+        case 'FIRST_FRAME':
+          if (!m || m.id !== msg.payload.spaceId || msg.payload.requestId !== loadRequest.current.id) return;
+          if (msg.type === 'FIRST_FRAME') finishLoading();
+          else reportLoad('fetch',1);
+          break;
         case 'PIN_PLACED':
+          if (!loadRequest.current.ready) return;
           if (!m || msg.payload.spaceId !== m.id) return;
           setHudVisible(true);
-          setSheet({ kind: 'create', position: msg.payload.position });
+          setSheet({ kind: 'create', position: msg.payload.position, frame:m.coordinate_frame_id ?? 'legacy' });
           break;
         case 'PIN_SELECTED':
+          if (!loadRequest.current.ready) return;
           if (!m || msg.payload.spaceId !== m.id) return;
           setHudVisible(true);
           setSheet({ kind: 'view', pinId: msg.payload.pinId });
           break;
         case 'CAMERA_SAVE_DEFAULT': {
           if (!m || msg.payload.spaceId !== m.id) return;
-          if (cameraRequest.current && msg.payload.requestId && msg.payload.requestId !== cameraRequest.current) return;
+          if (!loadRequest.current.ready || !cameraRequest.current || msg.payload.requestId !== cameraRequest.current) return;
           cameraRequest.current = null;
-          saveDefaultCamera(m.id, msg.payload.camera)
+          saveDefaultCamera(m.id, msg.payload.camera, m.coordinate_frame_id ?? 'legacy')
             .then((next) => {
               manifestRef.current = next;
               setManifest(next);
@@ -735,44 +762,30 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
         }
         case 'ERROR': {
           const { code, message } = msg.payload;
+          if (msg.payload.requestId && msg.payload.requestId !== loadRequest.current.id) return;
           if (code === 'ERR_NO_SURFACE_HIT') {
             showToast('请点击实体物体表面放置记忆');
           } else if (code === 'ERR_LOAD_FAILED') {
-            if (splatUrlOverride.current) {
-              splatUrlOverride.current = null;
-              void (async () => {
-                const bytes = m ? await fileSize(spaceFileUri(m.id, m.assets.splat)) : 0;
-                if (!mountedRef.current) return;
-                clearLoadTimers();
-                setLoad({ phase: 'tooLarge', bytes });
-                console.warn('[viewer] online load failed', message);
-                showToast('在线加载失败', { tone: 'warn', detail: '请检查电脑节点连接后重试' });
-              })();
-              break;
-            }
             tryBase64Fallback()
               .then(async (result) => {
-                if (result === 'streamed') {
-                  finishLoading();
-                  return;
-                }
+                if (result === 'streamed') return;
                 if (result === 'single') {
                   armLoadWatch();
                   return;
                 }
                 if (result === 'tooLarge') {
-                  const bytes = m ? await fileSize(spaceFileUri(m.id, m.assets.splat)) : 0;
+                  const bytes = m ? await fileSize(spaceFileUri(m.id, localAsset(m,'splat'))) : 0;
                   clearLoadTimers();
                   setLoad({ phase: 'tooLarge', bytes });
                   return;
                 }
-                finishLoading();
+                failLoading('加载失败，请重试或重新下载模型');
                 console.warn('[viewer] load failed', message);
-                showToast('空间暂时打不开', { tone: 'warn', detail: '请返回相册后重试，或连上电脑在线加载' });
+                showToast('空间暂时打不开', { tone: 'warn', detail: '请返回相册后重试，或连上电脑下载手机副本' });
               })
               .catch((e: unknown) => {
                 if (e instanceof Error && /aborted|remount|unmounted|crashed/.test(e.message)) return;
-                finishLoading();
+                failLoading('无法读取手机副本，请重新下载');
                 console.warn('[viewer] load fallback failed', e instanceof Error ? e.message : message);
                 showToast('空间暂时打不开', { tone: 'warn', detail: '请返回相册后重试，或连上电脑在线加载' });
               });
@@ -786,7 +799,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           break;
       }
     },
-    [armLoadWatch, autoRemount, clearLoadTimers, finishLoading, sendLoad, tryBase64Fallback],
+    [armLoadWatch, autoRemount, clearLoadTimers, finishLoading, failLoading,reportLoad, sendLoad, tryBase64Fallback],
   );
 
   const onHostTap = useCallback(() => {
@@ -853,7 +866,6 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
       if (!m || readyRef.current || genRef.current !== gen || loadFallbackSentGen.current === gen) return;
       loadFallbackSentGen.current = gen;
       sendLoad(m);
-      armLoadWatch();
     }, LOAD_FALLBACK_MS);
   }, [armLoadWatch, sendLoad]);
 
@@ -921,7 +933,6 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           setSupportMultipleWindows={false}
           overScrollMode="never"
           androidLayerType="hardware"
-          injectedJavaScriptBeforeContentLoaded={LOAD_HOOK_SCRIPT}
           injectedJavaScript={TAP_SCRIPT}
           onMessage={onMessage}
           onLoadEnd={onLoadEnd}
@@ -938,7 +949,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           </View>
           <Text style={styles.crashTitle}>3D 场景暂时无法显示</Text>
           <Text style={styles.fatal}>
-            渲染进程已连续中断 {MAX_AUTO_REMOUNTS} 次，可能是模型过大或设备内存紧张。记忆锚点与照片都安全保存在手机上。
+            {loadError ?? `渲染进程已连续中断 ${MAX_AUTO_REMOUNTS} 次，请重试或下载精简副本。`}
           </Text>
           <Pressable onPress={retryAfterCrash} style={styles.fatalBtn} accessibilityRole="button">
             <Text style={styles.fatalBtnText}>重新加载 3D 场景</Text>
@@ -957,14 +968,14 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           <Text style={styles.crashTitle}>模型太大，无法离线回放</Text>
           <Text style={styles.fatal}>
             这个空间的 3D 模型有 {formatBytes(load.bytes)}，超过手机离线回放上限 {formatBytes(STREAM_MAX_BYTES)}。
-            连上电脑节点即可在线加载；或在电脑端重新生成轻量化版本后再缓存到手机。记忆锚点与照片不受影响。
+            连接电脑后可下载适合手机的版本，电脑上的原模型会保留。
           </Text>
           <Pressable
             onPress={loadFromNode}
             style={({ pressed }) => [styles.fatalBtn, pressed && styles.pressed]}
             accessibilityRole="button"
           >
-            <Text style={styles.fatalBtnText}>从电脑节点在线加载</Text>
+            <Text style={styles.fatalBtnText}>下载手机副本</Text>
           </Pressable>
           <Pressable onPress={handleClose} style={styles.crashGhost} accessibilityRole="button">
             <Text style={styles.crashGhostText}>返回相册</Text>
@@ -1069,6 +1080,7 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
               icon="bookmark-outline"
               label="保存为默认视角"
               onPress={() => {
+                if (!loadRequest.current.ready) return;
                 const requestId = randomId('cam');
                 cameraRequest.current = requestId;
                 post(hostMessage('CAMERA_SAVE_DEFAULT', { requestId }));
@@ -1126,13 +1138,21 @@ export function SpaceViewerScreen({ spaceId, onClose }: SpaceViewerScreenProps):
           onClose={() => setSheet(null)}
           onChange={setSheet}
           onPersisted={(next, action) => {
+            const previous = manifestRef.current;
             manifestRef.current = next;
             setManifest(next);
             sendLoad(next); // same spaceId + splatUrl -> in-place pin refresh, no geometry reload
             bumpVault();
             const curSheet = sheetRef.current;
             if (action === 'saved') {
-              const saved = curSheet?.kind === 'edit' ? curSheet.pinId : next.pins[next.pins.length - 1]?.id;
+              if ((next.pending_pins?.length ?? 0) > (previous?.pending_pins?.length ?? 0)) {
+                showToast('已保存到待处理草稿', {tone:'warn',detail:'腾出锚点位置后可移入空间'});
+                setSheet({kind:'list'});
+                setViewerMode('orbit');
+                return;
+              }
+              const added = next.pins.find(p=>!previous?.pins.some(old=>old.id===p.id));
+              const saved = added?.id ?? (curSheet?.kind === 'edit' ? curSheet.pinId : next.pins[next.pins.length - 1]?.id);
               showToast('记忆已保存', {
                 tone: 'success',
                 detail: isOnline() ? '已保存在手机 · 同步中' : '已保存在手机 · 连上电脑后同步',

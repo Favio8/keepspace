@@ -15,6 +15,7 @@ import { Image } from 'react-native';
 import { MANIFEST_LIMITS, type Manifest } from '../types/contracts';
 import type { CachedSpaceInfo } from '../types/local';
 import { randomId } from '../utils/ids';
+import { finishDocument, pendingWrite, pendingWriteIds, stageDocument } from './database';
 
 const MAX_PIN_PHOTO_EDGE = 2048;
 
@@ -70,7 +71,8 @@ function isObj(v: unknown): v is Record<string, unknown> {
 
 export function isManifest(value: unknown): value is Manifest {
   if (!isObj(value)) return false;
-  if (value.schema_version !== '1.0' || typeof value.id !== 'string' || typeof value.title !== 'string') return false;
+  if (value.schema_version !== '1.0' || typeof value.id !== 'string' || typeof value.title !== 'string')
+    return false;
   if (typeof value.captured_at !== 'string') return false;
   if (value.location !== null && !isObj(value.location)) return false;
   const assets = value.assets;
@@ -79,24 +81,43 @@ export function isManifest(value: unknown): value is Manifest {
   if (!isObj(cam) || !isVec3(cam.position) || !isVec3(cam.target) || !isVec3(cam.up)) return false;
   if (typeof cam.fov !== 'number') return false;
   if (!isObj(value.reconstruction)) return false;
-  if (!Array.isArray(value.pins)) return false;
-  return value.pins.every(
-    (p: unknown) =>
-      isObj(p) &&
-      typeof p.id === 'string' &&
-      isVec3(p.position) &&
-      typeof p.title === 'string' &&
-      typeof p.note === 'string' &&
-      Array.isArray(p.photos),
+  if (!Array.isArray(value.pins) || value.pins.length > MANIFEST_LIMITS.pinsMax) return false;
+  if (value.pending_pins !== undefined && !Array.isArray(value.pending_pins)) return false;
+  const all = [...value.pins, ...(Array.isArray(value.pending_pins) ? value.pending_pins : [])];
+  return (
+    new Set(all.map((p) => p?.id)).size === all.length &&
+    all.every(
+      (p: unknown) =>
+        isObj(p) &&
+        typeof p.id === 'string' &&
+        isVec3(p.position) &&
+        typeof p.title === 'string' &&
+        typeof p.note === 'string' &&
+        Array.isArray(p.photos) &&
+        p.photos.length <= MANIFEST_LIMITS.pinPhotosMax &&
+        p.photos.every((ph) => typeof ph === 'string'),
+    )
   );
 }
 
 /** Strips computed API fields (`urls`, `has_raw_video`) so only locked manifest keys are persisted. */
 export function toManifest(source: Manifest): Manifest {
+  const all = [...source.pins, ...(source.pending_pins ?? [])];
+  if (
+    source.pins.length > MANIFEST_LIMITS.pinsMax ||
+    all.some((p) => p.photos.length > MANIFEST_LIMITS.pinPhotosMax) ||
+    new Set(all.map((p) => p.id)).size !== all.length
+  ) {
+    throw new Error('锚点重复或容量超限，已保留原有记录');
+  }
   return {
     schema_version: '1.0',
     id: source.id,
     revision: source.revision,
+    snapshot_id: source.snapshot_id,
+    pending_pins: source.pending_pins?.length ? source.pending_pins : undefined,
+    cached_assets: source.cached_assets,
+    mobile_copy: source.mobile_copy,
     model_version: source.model_version,
     coordinate_frame_id: source.coordinate_frame_id,
     publication: source.publication,
@@ -121,12 +142,12 @@ export function toManifest(source: Manifest): Manifest {
       up: [...source.initial_camera.up],
       fov: Math.min(MANIFEST_LIMITS.fovMax, Math.max(MANIFEST_LIMITS.fovMin, source.initial_camera.fov)),
     },
-    pins: source.pins.slice(0, MANIFEST_LIMITS.pinsMax).map((p) => ({
+    pins: source.pins.map((p) => ({
       id: p.id,
       position: [...p.position],
       title: p.title,
       note: p.note,
-      photos: p.photos.slice(0, MANIFEST_LIMITS.pinPhotosMax),
+      photos: [...p.photos],
       created_at: p.created_at,
     })),
   };
@@ -142,6 +163,14 @@ async function readJson(uri: string): Promise<unknown> {
 }
 
 async function readManifestUnlocked(spaceId: string, allowRecovery: boolean): Promise<Manifest | null> {
+  const edit = pendingWrite(spaceId);
+  if (edit) {
+    const doc: unknown = JSON.parse(edit.document);
+    if (!isManifest(doc) || doc.id !== spaceId) throw new Error('待恢复的编辑无法读取，请保留本机数据');
+    await writeManifestAtomic(doc);
+    await finishDocument(spaceId, edit.rev);
+    return doc;
+  }
   const dir = spaceDir(spaceId);
   const main = `${dir}${MANIFEST}`;
   const candidates = allowRecovery ? [main, dir + MANIFEST_TMP, main + '.previous'] : [main];
@@ -163,6 +192,26 @@ export async function readManifest(spaceId: string): Promise<Manifest | null> {
   return withManifestLock(spaceId, () => readManifestUnlocked(spaceId, true));
 }
 
+export async function recoverEdits(): Promise<void> {
+  for (const id of pendingWriteIds()) {
+    try {
+      await readManifest(id);
+    } catch {
+      /* Retain the journal. Reads of this space retry without blocking other albums. */
+    }
+  }
+}
+
+export function commitDocument(doc: Manifest, change: Parameters<typeof stageDocument>[1]): Promise<Manifest> {
+  return withManifestLock(doc.id, async () => {
+    const clean = toManifest(doc);
+    await stageDocument(clean, change);
+    const written = await readManifestUnlocked(doc.id, true);
+    if (!written) throw new Error('编辑已写入恢复日志，请重新打开空间');
+    return written;
+  });
+}
+
 export async function writeManifestAtomic(manifest: Manifest): Promise<void> {
   const dir = spaceDir(manifest.id);
   await ensureDir(dir);
@@ -180,7 +229,7 @@ export async function writeManifestAtomic(manifest: Manifest): Promise<void> {
     try {
       await FileSystem.moveAsync({ from: tmp, to: main });
     } catch (error) {
-      if (!(await fileExists(main)) && await fileExists(backup))
+      if (!(await fileExists(main)) && (await fileExists(backup)))
         await FileSystem.moveAsync({ from: backup, to: main });
       throw error;
     }
@@ -239,9 +288,24 @@ export async function listLocalSpaceIds(): Promise<string[]> {
     });
 }
 
+/** Limit concurrent native bridge calls even when thousands of cards are mirrored. */
+export async function mapVaultItems<T, R>(items: T[], read: (value: T) => Promise<R>): Promise<R[]> {
+  const result: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(items.length, 8) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        result[index] = await read(items[index]);
+      }
+    }),
+  );
+  return result;
+}
+
 export async function listLocalManifests(): Promise<Manifest[]> {
   const ids = await listLocalSpaceIds();
-  const manifests = await Promise.all(ids.map((id) => readManifest(id)));
+  const manifests = await mapVaultItems(ids, (id) => readManifest(id).catch(() => null));
   return manifests
     .filter((m): m is Manifest => m !== null)
     .sort((a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at));
@@ -251,9 +315,15 @@ export async function listLocalManifests(): Promise<Manifest[]> {
 // assets
 // ---------------------------------------------------------------------------
 
+export function localAsset(manifest: Manifest, key: 'splat'): string;
+export function localAsset(manifest: Manifest, key: 'cover' | 'ambient_audio' | 'splat'): string | null;
+export function localAsset(manifest: Manifest, key: 'cover' | 'ambient_audio' | 'splat'): string | null {
+  return manifest.cached_assets?.[key] ?? manifest.assets[key];
+}
+
 export async function localCoverUri(manifest: Manifest): Promise<string | null> {
   if (!manifest.assets.cover || !isSafeRelativePath(manifest.assets.cover)) return null;
-  const uri = spaceFileUri(manifest.id, manifest.assets.cover);
+  const uri = spaceFileUri(manifest.id, localAsset(manifest, 'cover')!);
   if (!(await fileExists(uri))) return null;
   const ver = manifest.reconstruction?.created_at;
   return ver ? `${uri}?v=${encodeURIComponent(ver)}` : uri;
@@ -261,11 +331,11 @@ export async function localCoverUri(manifest: Manifest): Promise<string | null> 
 
 export async function hasLocalSplat(manifest: Manifest): Promise<boolean> {
   if (!isSafeRelativePath(manifest.assets.splat)) return false;
-  return fileExists(spaceFileUri(manifest.id, manifest.assets.splat));
+  return (await fileSize(spaceFileUri(manifest.id, localAsset(manifest, 'splat')))) > 0;
 }
 
 export async function localAudioUri(manifest: Manifest): Promise<string | null> {
-  const rel = manifest.assets.ambient_audio;
+  const rel = localAsset(manifest, 'ambient_audio');
   if (!rel || !isSafeRelativePath(rel)) return null;
   const uri = spaceFileUri(manifest.id, rel);
   return (await fileExists(uri)) ? uri : null;
@@ -294,9 +364,7 @@ export async function importAttachment(spaceId: string, sourceUri: string): Prom
     let rendered: Awaited<ReturnType<typeof ctx.renderAsync>> | null = null;
     try {
       if (dims && Math.max(dims.width, dims.height) > MAX_PIN_PHOTO_EDGE) {
-        ctx.resize(
-          dims.width >= dims.height ? { width: MAX_PIN_PHOTO_EDGE } : { height: MAX_PIN_PHOTO_EDGE },
-        );
+        ctx.resize(dims.width >= dims.height ? { width: MAX_PIN_PHOTO_EDGE } : { height: MAX_PIN_PHOTO_EDGE });
       }
       rendered = await ctx.renderAsync();
       const saved = await rendered.saveAsync({ compress: 0.85, format: SaveFormat.JPEG });
@@ -348,7 +416,8 @@ export async function pruneAttachments(manifest: Manifest, keep: ReadonlySet<str
   const info = await FileSystem.getInfoAsync(dir);
   if (!info.exists || !info.isDirectory) return 0;
   const referenced = new Set<string>();
-  for (const pin of manifest.pins) for (const ph of pin.photos) referenced.add(ph);
+  for (const pin of [...manifest.pins, ...(manifest.pending_pins ?? [])])
+    for (const ph of pin.photos) referenced.add(ph);
   const nowSec = Date.now() / 1000;
   let removed = 0;
   for (const name of await FileSystem.readDirectoryAsync(dir)) {
@@ -370,24 +439,32 @@ export async function pruneAttachments(manifest: Manifest, keep: ReadonlySet<str
 // ---------------------------------------------------------------------------
 
 async function dirSize(uri: string): Promise<number> {
-  const info = await FileSystem.getInfoAsync(uri);
-  if (!info.exists) return 0;
-  if (!info.isDirectory) return info.size;
-  const children = await FileSystem.readDirectoryAsync(uri);
-  const sizes = await Promise.all(
-    children.map((name) => dirSize(`${uri.replace(/\/?$/, '/')}${encodeURIComponent(name)}`)),
-  );
-  return sizes.reduce((a, b) => a + b, 0);
+  // listCachedSpaces already walks multiple spaces concurrently. Keep a single
+  // native call in flight per walk, even for albums with hundreds of photos.
+  const stack = [uri];
+  let total = 0;
+  while (stack.length) {
+    const current = stack.pop()!;
+    const info = await FileSystem.getInfoAsync(current);
+    if (!info.exists) continue;
+    if (!info.isDirectory) {
+      total += info.size;
+      continue;
+    }
+    const prefix = current.replace(/\/?$/, '/');
+    for (const name of await FileSystem.readDirectoryAsync(current)) {
+      stack.push(prefix + encodeURIComponent(name));
+    }
+  }
+  return total;
 }
 
 export async function listCachedSpaces(): Promise<CachedSpaceInfo[]> {
   const manifests = await listLocalManifests();
-  return Promise.all(
-    manifests.map(async (m) => {
-      const [sizeBytes, hasSplat] = await Promise.all([dirSize(spaceDir(m.id)), hasLocalSplat(m)]);
-      return { id: m.id, title: m.title, sizeBytes, hasSplat };
-    }),
-  );
+  return mapVaultItems(manifests, async (m) => {
+    const [sizeBytes, hasSplat] = await Promise.all([dirSize(spaceDir(m.id)), hasLocalSplat(m)]);
+    return { id: m.id, title: m.title, sizeBytes, hasSplat };
+  });
 }
 
 /** Walks the whole vault folder. Prefer summing `listCachedSpaces()` when that list is loaded anyway. */
@@ -406,7 +483,7 @@ export async function deleteSpaceCache(spaceId: string): Promise<void> {
  * Returns the number of bytes freed.
  */
 export async function deleteSpaceAssets(manifest: Manifest): Promise<number> {
-  const rels = [manifest.assets.splat, manifest.assets.ambient_audio];
+  const rels = [localAsset(manifest, 'splat'), localAsset(manifest, 'ambient_audio')];
   const sizes = await Promise.all(
     rels
       .filter((r): r is string => typeof r === 'string' && isSafeRelativePath(r))

@@ -35,7 +35,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { deletePin, savePin } from '../services/pinService';
+import { deletePin, promoteDraft, savePin } from '../services/pinService';
 import { spaceFileUri } from '../storage/localVault';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import { MANIFEST_LIMITS, type Manifest, type MemoryPin, type Vec3 } from '../types/contracts';
@@ -43,9 +43,9 @@ import { formatDateTime } from '../utils/format';
 import { resolveAttachmentRemap } from '../utils/spaceLock';
 
 export type PinSheetState =
-  | { kind: 'create'; position: Vec3 }
+  | { kind: 'create'; position: Vec3; frame: string }
   | { kind: 'view'; pinId: string }
-  | { kind: 'edit'; pinId: string }
+  | { kind: 'edit'; pinId: string; opened: MemoryPin; frame: string }
   | { kind: 'list' };
 
 export interface PinBottomSheetProps {
@@ -239,12 +239,14 @@ function PhotoLightbox({ uris, index, onClose }: { uris: string[]; index: number
 function PinForm({
   spaceId,
   position,
+  frame,
   pin,
   onCancel,
   onSaved,
 }: {
   spaceId: string;
   position: Vec3;
+  frame: string;
   pin: MemoryPin | null;
   onCancel: () => void;
   onSaved: (m: Manifest) => void;
@@ -284,7 +286,7 @@ function PinForm({
     setSaving(true);
     setError(null);
     try {
-      const next = await savePin(spaceId, { id: pin?.id ?? null, position, title, note, photos });
+      const next = await savePin(spaceId, { id: pin?.id ?? null, opened:pin ?? undefined, frame, position, title, note, photos });
       onSaved(next);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -485,7 +487,8 @@ function PinDetail({
 // list
 // ---------------------------------------------------------------------------
 
-function PinList({ manifest, onSelect }: { manifest: Manifest; onSelect: (id: string) => void }): JSX.Element {
+function PinList({ manifest, onSelect, onPersisted }: { manifest: Manifest; onSelect: (id: string) => void;
+  onPersisted:PinBottomSheetProps['onPersisted'] }): JSX.Element {
   const pins = useMemo(
     () => [...manifest.pins].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)),
     [manifest.pins],
@@ -498,6 +501,25 @@ function PinList({ manifest, onSelect }: { manifest: Manifest; onSelect: (id: st
           {pins.length}/{MANIFEST_LIMITS.pinsMax}
         </Text>
       </View>
+      {manifest.pending_pins?.length ? <View>
+        <Text style={styles.sheetTitle}>待处理草稿 · {manifest.pending_pins.length}</Text>
+        <Text style={styles.listEmptyHint}>草稿保存在手机上。腾出位置后，可将它移入空间并同步。</Text>
+        {manifest.pending_pins.map(p => <View key={p.id}>
+          <Text style={styles.listTitle}>{p.title} · {p.photos.length} 张照片</Text>
+          <Text style={styles.noteEmpty}>{p.note}</Text>
+          <View style={styles.listRow}>
+            <Pressable accessibilityRole="button" onPress={() => void promoteDraft(manifest.id,p.id)
+              .then(m=>onPersisted(m,'saved')).catch(e=>Alert.alert('暂时无法移入',String(e)))}>
+              <Text style={styles.listTitle}>移入锚点</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={()=>Alert.alert('放弃此草稿？','这份尚未同步的内容将被移除。',[
+              {text:'取消',style:'cancel'},{text:'放弃草稿',style:'destructive',onPress:()=>void deletePin(manifest.id,p.id)
+                .then(m=>onPersisted(m,'deleted')).catch(e=>Alert.alert('删除失败',String(e)))},
+            ])}><Text style={styles.noteEmpty}>放弃草稿</Text></Pressable>
+          </View>
+        </View>)}
+        <View style={styles.sep}/>
+      </View> : null}
       {pins.length === 0 ? (
         <View style={styles.listEmpty}>
           <Ionicons name="location-outline" size={26} color={colors.stoneLight} />
@@ -676,6 +698,7 @@ export function PinBottomSheet({
       <PinForm
         key={`create-${view.position.join(',')}`}
         spaceId={spaceId}
+        frame={view.frame}
         position={view.position}
         pin={null}
         onCancel={onClose}
@@ -683,18 +706,17 @@ export function PinBottomSheet({
       />
     );
   } else if (view.kind === 'edit') {
-    const pin = pinById(view.pinId);
-    body = pin ? (
+    const pin = view.opened;
+    body = (
       <PinForm
         key={`edit-${pin.id}`}
         spaceId={spaceId}
+        frame={view.frame}
         position={pin.position}
         pin={pin}
         onCancel={() => onChange({ kind: 'view', pinId: pin.id })}
         onSaved={(m) => safePersisted(m, 'saved')}
       />
-    ) : (
-      <Text style={styles.noteEmpty}>该记忆已被删除</Text>
     );
   } else if (view.kind === 'view') {
     const pin = pinById(view.pinId);
@@ -703,7 +725,8 @@ export function PinBottomSheet({
         key={pin.id}
         spaceId={spaceId}
         pin={pin}
-        onEdit={() => onChange({ kind: 'edit', pinId: pin.id })}
+        onEdit={() => onChange({ kind: 'edit', pinId: pin.id, opened:pin,
+          frame:manifest.unplaced_pins?.[pin.id] ?? manifest.coordinate_frame_id ?? 'legacy' })}
         onBackToList={() => onChange({ kind: 'list' })}
         onDelete={() =>
           Alert.alert('删除这条记忆？', '锚点、文字和照片将从这个空间移除。', [
@@ -724,7 +747,7 @@ export function PinBottomSheet({
       <Text style={styles.noteEmpty}>该记忆已被删除</Text>
     );
   } else {
-    body = <PinList manifest={manifest} onSelect={(id) => onChange({ kind: 'view', pinId: id })} />;
+    body = <PinList manifest={manifest} onPersisted={safePersisted} onSelect={(id) => onChange({ kind: 'view', pinId: id })} />;
   }
 
   // At the 40% snap the lower part of the fixed-height sheet is off screen: pad the scroll

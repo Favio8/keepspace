@@ -8,8 +8,8 @@
  *                dirty camera/meta   -> PATCH /api/spaces/{id}
  *                A 404 keeps the pending edits and reports a per-space error. The
  *                run continues; it can never block the other spaces or the pull.
- *  pull (second): GET /api/spaces -> for each space, GET /api/spaces/{id}; always refresh the
- *                 lightweight metadata (manifest.json, cover, ambient audio, pin photos), and
+ *  pull (second): compare server snapshot IDs with the last verified local index. Refresh
+ *                 changed manifests and audit unchanged assets periodically, then
  *                 auto-download the splat only up to AUTO_SPLAT_MAX_BYTES. Larger splats are
  *                 fetched on demand when the card is tapped. Spaces with unpushed local edits
  *                 are never overwritten.
@@ -23,7 +23,14 @@ import { createStore } from '../state/store';
 import {
   clearAllForSpace,
   clearDirty,
-  clearPinChanges,
+  cachePolicies,
+  confirmOldDeletes,
+  getPinBatch,
+  manualCacheOnly,
+  noteCacheChecked,
+  setCacheManual,
+  storePinBatch,
+  type PinBatch,
   dirtyKindsForSpace,
   dirtySpaceIds,
   listPendingAttachments,
@@ -34,13 +41,16 @@ import {
   type PinChangeRow,
 } from '../storage/database';
 import {
+  commitDocument,
   deleteSpaceAssets as deleteLocalSpaceAssets,
   deleteSpaceCache,
   ensureDir,
   fileExists,
   isSafeRelativePath,
   listLocalManifests,
+  mapVaultItems,
   localCoverUri,
+  localAsset,
   pruneAttachments,
   readManifest,
   renameAttachment,
@@ -53,6 +63,8 @@ import {
 } from '../storage/localVault';
 import {
   ACTIVE_JOB_STATES,
+  MANIFEST_LIMITS,
+  type SpaceDetail,
   type JobStatus,
   type Manifest,
   type MemoryPin,
@@ -64,17 +76,25 @@ import { decodeBase64Into } from '../utils/base64';
 import { randomId } from '../utils/ids';
 import {
   clearAttachmentRemaps,
+  mergeDraft,
   recordAttachmentRemap,
   resolveAttachmentRemap,
   withSpaceLock,
 } from '../utils/spaceLock';
 import { ApiError, toApiError, type ApiClient } from './apiClient';
-import { getClient, isCaptureActive, isOnline, onNodeOnline, onNodeUnpair, reportUnauthorized } from './nodeService';
-import { releaseTasksForJob, uploadStore } from './uploadQueue';
+import {
+  getClient,
+  isCaptureActive,
+  isOnline,
+  onNodeOnline,
+  onNodeUnpair,
+  reportUnauthorized,
+} from './nodeService';
+import { releaseTasksForSpace, retainTasksForJob, uploadStore } from './uploadQueue';
 
 export { recordAttachmentRemap, resolveAttachmentRemap, withSpaceLock };
 
-/** Splats up to this size are mirrored automatically during pull (all real `.spz` files are 2–12 MB). */
+/** Larger source models are downloaded on demand as phone-sized copies. */
 export const AUTO_SPLAT_MAX_BYTES = 32 * 1024 * 1024;
 /** Pending attachment rows not referenced by any pin are dropped only after this grace period. */
 const STALE_PENDING_MS = 2 * 60 * 1000;
@@ -208,7 +228,9 @@ function isTransient(e: unknown): boolean {
 /** Auth invalid or rate limited: abort immediately instead of hammering every space in the loop. */
 function isAuthOrRateLimit(e: unknown): boolean {
   const err = toApiError(e);
-  return err.status === 401 || err.code === 'ERR_UNAUTHORIZED' || err.status === 429 || err.code === 'ERR_RATE_LIMITED';
+  return (
+    err.status === 401 || err.code === 'ERR_UNAUTHORIZED' || err.status === 429 || err.code === 'ERR_RATE_LIMITED'
+  );
 }
 
 function handleAbortableSyncError(e: unknown): ApiError | null {
@@ -271,7 +293,9 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
     for (const row of rows) {
       const manifest = await readManifest(spaceId);
       if (!manifest) throw new Error('本地空间暂不可读，待上传照片已保留');
-      const referenced = manifest.pins.some((p) => p.photos.includes(row.localPath));
+      const referenced = [...manifest.pins, ...(manifest.pending_pins ?? [])].some((p) =>
+        p.photos.includes(row.localPath),
+      );
       const uri = spaceFileUri(spaceId, row.localPath);
       if (!(await fileExists(uri))) {
         if (referenced) throw new Error('待上传照片暂不可读，已保留照片引用');
@@ -288,7 +312,8 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
       const filename = row.localPath.split('/').pop() ?? 'photo.jpg';
       const res = await client.uploadAttachment(spaceId, uri, filename, mimeFor(filename));
       await withSpaceLock(spaceId, async () => {
-        if (!isSafeRelativePath(res.path) || !res.path.startsWith('attachments/')) throw new Error('照片未确认归档');
+        if (!isSafeRelativePath(res.path) || !res.path.startsWith('attachments/'))
+          throw new Error('照片未确认归档');
         if (res.path !== row.localPath) {
           // Align the local file name with the Worker's canonical path, record the remap so any
           // in-flight pin edit holding the old path does not delete or break it, then rewrite pins.
@@ -298,6 +323,10 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
           recordAttachmentRemap(spaceId, row.localPath, res.path);
           await updateManifest(spaceId, (m) => ({
             ...m,
+            pending_pins: m.pending_pins?.map((p) => ({
+              ...p,
+              photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)),
+            })),
             pins: m.pins.map((p) => ({
               ...p,
               photos: p.photos.map((ph) => (ph === row.localPath ? res.path : ph)),
@@ -314,41 +343,204 @@ async function pushAttachments(client: ApiClient, spaceId: string): Promise<numb
   return uploadedTotal;
 }
 
-async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<boolean> {
-  const snapshot = await withSpaceLock(spaceId, async () => {
-    const manifest = await readManifest(spaceId);
-    if (!manifest) throw new Error('本地空间暂不可读，已保留待同步修改');
-    const pending = new Set((await listPendingAttachments(spaceId)).map(a => a.localPath));
-    if (manifest.pins.some(p => p.photos.some(ph => pending.has(ph)))) return null;
-    const log = await listPinChanges(spaceId);
-    const pushRev = Math.max(row.rev, ...log.map(c => c.rev));
-    const ids = log.length ? log.map(c => c.pinId) : manifest.pins.map(p => p.id);
-    const changes = ids.map(id => ({
-      id, source_frame: manifest.unplaced_pins?.[id] ?? manifest.coordinate_frame_id ?? 'legacy',
-      before: manifest.base_pins?.find(p => p.id === id) ?? null,
-      after: manifest.pins.find(p => p.id === id) ?? null,
-    }));
-    return { pushRev, changes };
-  });
-  if (!snapshot) return false;
-  const { pushRev, changes } = snapshot;
-  const submit = async () => {
-    const remote = await client.getSpace(spaceId);
-    if (remote.revision === undefined) throw new Error('请更新电脑节点以安全合并修改');
-    return client.patchPins(spaceId, { changes, base_revision: remote.revision });
-  };
-  const res = await submit().catch(e => {
-    if (toApiError(e).code === 'ERR_REVISION_CONFLICT') return submit();
-    throw e;
-  });
+function isRollback(local: Manifest, remote: Pick<Manifest, 'revision' | 'snapshot_id'>): boolean {
+  return (
+    (local.revision ?? 0) > (remote.revision ?? 0) ||
+    !!(
+      local.snapshot_id &&
+      remote.snapshot_id &&
+      local.revision === remote.revision &&
+      local.snapshot_id !== remote.snapshot_id
+    )
+  );
+}
 
-  // Mirror what the node stored, re-applying only edits made while this push was in flight.
-  await withSpaceLock(spaceId, async () => {
-    const later = (await listPinChanges(spaceId)).filter((c) => c.rev > pushRev);
-    await updateManifest(spaceId, (m) => ({ ...m, revision: res.revision, unplaced_pins: res.unplaced_pins, base_pins: res.pins, pins: mergePins(m.pins, res.pins, changeMap(later)) }));
-    await clearPinChanges(spaceId, pushRev);
-  });
-  return true;
+function sameGeneration(a: Manifest, b: Manifest): boolean {
+  return (
+    (a.coordinate_frame_id ?? 'legacy') === (b.coordinate_frame_id ?? 'legacy') &&
+    a.model_version === b.model_version &&
+    a.assets.splat === b.assets.splat &&
+    a.reconstruction.created_at === b.reconstruction.created_at
+  );
+}
+
+async function pinSnapshot(spaceId: string, row: PendingSyncRow): Promise<PinBatch | null> {
+  const m = await readManifest(spaceId);
+  if (!m) throw new Error('本地空间暂不可读，已保留待同步修改');
+  const existing = await getPinBatch(spaceId);
+  if (existing) return existing; // replay the exact immutable payload after a lost response
+  const pending = new Set((await listPendingAttachments(spaceId)).map((a) => a.localPath));
+  if (m.pins.some((p) => p.photos.some((ph) => pending.has(ph)))) return null;
+  const log = await listPinChanges(spaceId);
+  const drafts = new Set(m.pending_pins?.map((p) => p.id));
+  const changes: PinBatch['changes'] = [];
+  const operations: PinChangeRow[] = log.length
+    ? log
+    : m.pins.map((p) => ({ pinId: p.id, op: 'upsert', rev: row.rev, updatedAt: row.updatedAt }));
+  for (const entry of operations) {
+    if (drafts.has(entry.pinId)) continue;
+    const id = entry.pinId;
+    const before = entry.before !== undefined ? entry.before : m.base_pins?.find((p) => p.id === id);
+    if (entry.op === 'delete' && before === undefined) {
+      throw new Error('旧版离线删除缺少原始记录，请在节点设置中确认');
+    }
+    const after = entry.op === 'delete' ? null : m.pins.find((p) => p.id === id);
+    if (after === undefined) throw new Error('找不到待同步的锚点，操作记录已保留');
+    changes.push({
+      id,
+      operation_id: entry.operationId ?? randomId('op', 32),
+      source_frame: entry.frame ?? m.unplaced_pins?.[id] ?? m.coordinate_frame_id ?? 'legacy',
+      before: before ?? null,
+      after,
+    });
+  }
+  if (!changes.length) return null;
+  // Long offline sessions may contain more operations than the API limit.
+  // Commit deletes first so later inserts can reuse the freed slots.
+  changes.sort((a, b) => Number(!!a.after) - Number(!!b.after));
+  const batch = { rev: log.reduce((max, c) => Math.max(max, c.rev), row.rev), changes: changes.slice(0, 200) };
+  await storePinBatch(spaceId, batch);
+  return batch;
+}
+
+/** A pending edit follows the copy returned for its predecessor, never an unrelated primary pin. */
+async function acceptPinBatch(spaceId: string, batch: PinBatch, remote: SpaceDetail): Promise<void> {
+  const m = await readManifest(spaceId);
+  if (!m) throw new Error('本地空间暂不可读，回执已保留');
+  const mapping = new Map<string, { id: string; before: MemoryPin | null }>();
+  for (const op of batch.changes) {
+    const ack = remote.applied_changes?.[op.operation_id];
+    const allowed = op.after ? ['applied', 'conflict'] : ['deleted', 'kept_remote'];
+    if (
+      !ack?.pin_id ||
+      !allowed.includes(ack.outcome) ||
+      (ack.outcome === 'conflict' ? !ack.pin_id.startsWith('conflict_') : ack.pin_id !== op.id)
+    ) {
+      throw new Error('电脑尚未逐项确认锚点，请更新节点，手机编辑已保留');
+    }
+    const before = op.after && { ...op.after, id: ack.pin_id };
+    mapping.set(op.id, { id: ack.pin_id, before });
+  }
+  const remap = (p: MemoryPin) => ({ ...p, id: mapping.get(p.id)?.id ?? p.id });
+  const remaining = (await listPinChanges(spaceId))
+    .filter((r) => r.rev > batch.rev || !mapping.has(r.pinId))
+    .map((r) => {
+      const dest = mapping.get(r.pinId);
+      return dest ? { ...r, pinId: dest.id, before: dest.before } : r;
+    });
+  const compatible = sameGeneration(m, remote);
+  const active = m.pins.map(remap);
+  const drafts = (m.pending_pins ?? []).map(remap);
+  const after = compatible ? mergePins(active, remote.pins, changeMap(remaining)) : active;
+  const pending = { ...(compatible ? remote.unplaced_pins : m.unplaced_pins) };
+  if (!compatible) {
+    for (const [id, dest] of mapping) {
+      if (id !== dest.id && pending[id]) {
+        pending[dest.id] = pending[id];
+        delete pending[id];
+      }
+    }
+  }
+  for (const edit of remaining) {
+    if (edit.frame && edit.frame !== (m.coordinate_frame_id ?? 'legacy')) pending[edit.pinId] = edit.frame;
+  }
+  // An acknowledged server snapshot may already be full. Preserve overflow separately,
+  // including the operation and photo references, until the user makes room.
+  const pins: MemoryPin[] = [];
+  for (const pin of after) {
+    if (pins.length < MANIFEST_LIMITS.pinsMax) pins.push(pin);
+    else drafts.push(pin);
+  }
+  const submitted = m.pins.map((p) => mapping.get(p.id)?.before ?? p);
+  const doc = {
+    ...m,
+    pins,
+    pending_pins: drafts,
+    unplaced_pins: pending,
+    base_pins: compatible ? remote.pins : submitted,
+  };
+  // Never mix a remote model's camera or position frame into the current local scene.
+  // A full, verified pull will advance the local snapshot.
+  await commitDocument(doc, { batchDone: true, remaining });
+}
+
+async function parkRejectedPins(spaceId: string, batch: PinBatch, remote: SpaceDetail): Promise<void> {
+  const m = await readManifest(spaceId);
+  if (!m) throw new Error('请保留待同步的锚点');
+  const entries = await listPinChanges(spaceId);
+  const extra = [...(m.pending_pins ?? [])];
+  const compatible = sameGeneration(m, remote);
+  const pending = { ...(compatible ? remote.unplaced_pins : m.unplaced_pins) };
+  const keep = new Map(m.pins.map((p) => [p.id, p]));
+  for (const op of batch.changes) {
+    const pin = keep.get(op.id);
+    const server = remote.pins.find((p) => p.id === op.id);
+    if (!pin || !op.after) continue;
+    // Independent changes need no additional slot. Keep their original baseline
+    // and operation ID so they can still be committed while the space is full.
+    if (server && (sameJson(server, op.after) || (op.before && mergeDraft(op.before, op.after, server)))) continue;
+    if (!server) {
+      extra.push(pin);
+      keep.delete(op.id);
+    } else {
+      const id = randomId('conflict_local', 24);
+      extra.push({ ...pin, id });
+      if (compatible) keep.set(op.id, server);
+      else if (op.before) keep.set(op.id, op.before);
+      else keep.delete(op.id);
+      const entry = entries.find((e) => e.pinId === op.id);
+      if (entry) Object.assign(entry, { pinId: id, before: null, operationId: randomId('op', 32) });
+    }
+  }
+  for (const edit of entries) {
+    if (edit.frame && edit.frame !== (m.coordinate_frame_id ?? 'legacy')) pending[edit.pinId] = edit.frame;
+  }
+  // Show the actual occupied slots, including a desktop insert that caused
+  // this rejection. Preserve any further inserts made while PATCH was in flight.
+  const visible = [...keep.values()];
+  const active = compatible ? mergePins(visible, remote.pins, changeMap(entries)) : visible;
+  const pins: MemoryPin[] = [];
+  for (const pin of active) {
+    if (pins.length < MANIFEST_LIMITS.pinsMax) pins.push(pin);
+    else extra.push(pin);
+  }
+  await commitDocument(
+    { ...m, pins, unplaced_pins: pending, pending_pins: extra },
+    { batchDone: true, remaining: entries },
+  );
+}
+
+async function pushPins(client: ApiClient, spaceId: string, row: PendingSyncRow): Promise<boolean> {
+  const batch = await withSpaceLock(spaceId, () => pinSnapshot(spaceId, row));
+  if (!batch) return false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remote = await client.getSpace(spaceId);
+    if (remote.revision === undefined || !remote.snapshot_id) throw new Error('请更新电脑节点以安全合并修改');
+    try {
+      const response = await client.patchPins(spaceId, { changes: batch.changes, base_revision: remote.revision });
+      await withSpaceLock(spaceId, () => acceptPinBatch(spaceId, batch, response));
+      return true;
+    } catch (error) {
+      const code = toApiError(error).code;
+      if (code === 'ERR_REVISION_CONFLICT' && !attempt) continue;
+      if (code === 'ERR_PIN_LIMIT_EXCEEDED') {
+        await withSpaceLock(spaceId, () => parkRejectedPins(spaceId, batch, remote));
+        bumpVault();
+        throw new Error('已达 100 个锚点，新增内容保存在锚点列表的待处理草稿中');
+      }
+      throw error;
+    }
+  }
+  return false;
+}
+
+export async function resolveLegacyDeletes(id: string, keepDeletion: boolean): Promise<void> {
+  const client = getClient();
+  if (!client?.owns(id) || !isOnline()) throw new Error('请连接原节点');
+  const remote = await client.getSpace(id);
+  await withSpaceLock(id, () => confirmOldDeletes(id, remote.pins, keepDeletion));
+  bumpVault();
+  await syncAll();
 }
 
 /** Pushes one space. Throws on failure; the caller decides whether that is fatal. */
@@ -372,18 +564,26 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
       const current = camera ? remote.initial_camera : remote.title;
       if (camera && (remote.coordinate_frame_id ?? null) !== (latest.coordinate_frame_id ?? null))
         throw new Error('空间已重建，旧视角保留在手机，需选择同步版本');
-      if (!sameJson(current, target) && !sameJson(current, base) &&
-          (base !== undefined || remote.revision !== latest.revision))
+      if (
+        !sameJson(current, target) &&
+        !sameJson(current, base) &&
+        (base !== undefined || remote.revision !== latest.revision)
+      )
         throw new Error('电脑和手机都修改了' + (camera ? '视角' : '标题') + '，请在节点设置中选择同步版本');
-      const saved = sameJson(current, target) ? remote : await client.patchSpace(spaceId, {
-        base_revision: remote.revision, ...(camera ? {initial_camera: latest.initial_camera} : {title: latest.title}),
-      });
-      await withSpaceLock(spaceId, () => updateManifest(spaceId, m => ({
-        ...m, revision: saved.revision,
-        ...(camera ? {base_camera: saved.initial_camera} : {base_title: saved.title}),
-      })));
+      const saved = sameJson(current, target)
+        ? remote
+        : await client.patchSpace(spaceId, {
+            base_revision: remote.revision,
+            ...(camera ? { initial_camera: latest.initial_camera } : { title: latest.title }),
+          });
+      await withSpaceLock(spaceId, () =>
+        updateManifest(spaceId, (m) => ({
+          ...m,
+          ...(camera ? { base_camera: saved.initial_camera } : { base_title: saved.title }),
+        })),
+      );
     }
-    await clearDirty(spaceId, row.kind, row.rev);
+    if (row.kind !== 'pins') await clearDirty(spaceId, row.kind, row.rev);
     pushed += 1;
   }
   return pushed;
@@ -455,6 +655,23 @@ function hasNonIdentityEncoding(headers: Record<string, string> | undefined): bo
   return false;
 }
 
+async function fileDigest(uri: string, actualSize: number, cancel?: CancelToken): Promise<string> {
+  const hash = new Sha256();
+  const buf = new Uint8Array(512 * 1024);
+  for (let position = 0; position < actualSize; position += buf.length) {
+    if (cancel?.cancelled) throw new DownloadCancelledError();
+    const length = Math.min(actualSize - position, buf.length);
+    const data = await FileSystem.readAsStringAsync(uri, {
+      encoding: FileSystem.EncodingType.Base64,
+      position,
+      length,
+    });
+    if (decodeBase64Into(data, buf, 0) !== length) throw new Error('模型读取不完整');
+    hash.update(buf.subarray(0, length));
+  }
+  return hash.digestHex();
+}
+
 async function download(
   client: ApiClient,
   remotePath: string,
@@ -462,7 +679,8 @@ async function download(
   onProgress?: (p: TransferProgress) => void,
   cancel?: CancelToken,
   digest?: string | null,
-): Promise<void> {
+  mobileCopy = false,
+): Promise<Manifest['mobile_copy']> {
   const tmp = `${destUri}.${randomId('dl')}.part`;
   const dir = destUri.slice(0, destUri.lastIndexOf('/') + 1);
   await ensureDir(dir);
@@ -474,19 +692,14 @@ async function download(
     if (!onProgress && !cancel) {
       res = await FileSystem.downloadAsync(client.resolve(remotePath), tmp, { headers });
     } else {
-      const task = FileSystem.createDownloadResumable(
-        client.resolve(remotePath),
-        tmp,
-        { headers },
-        (d) => {
-          const total = d.totalBytesExpectedToWrite > 0 ? d.totalBytesExpectedToWrite : null;
-          onProgress?.({
-            fraction: total ? Math.min(1, d.totalBytesWritten / total) : null,
-            written: d.totalBytesWritten,
-            total,
-          });
-        },
-      );
+      const task = FileSystem.createDownloadResumable(client.resolve(remotePath), tmp, { headers }, (d) => {
+        const total = d.totalBytesExpectedToWrite > 0 ? d.totalBytesExpectedToWrite : null;
+        onProgress?.({
+          fraction: total ? Math.min(1, d.totalBytesWritten / total) : null,
+          written: d.totalBytesWritten,
+          total,
+        });
+      });
       const off = cancel?.onCancel(() => {
         void task.cancelAsync().catch(() => undefined);
       });
@@ -519,31 +732,40 @@ async function download(
     }
     const expectedLen = parseContentLength(res.headers);
     if (expectedLen !== null && !hasNonIdentityEncoding(res.headers) && actualSize !== expectedLen) {
-      throw new ApiError(0, 'ERR_DOWNLOAD_FAILED', `下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`);
+      throw new ApiError(
+        0,
+        'ERR_DOWNLOAD_FAILED',
+        `下载文件不完整（${actualSize}/${expectedLen} 字节）: ${remotePath}`,
+      );
+    }
+    let variant: Manifest['mobile_copy'];
+    if (mobileCopy) {
+      const headers = Object.fromEntries(Object.entries(res.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+      const count = Number(headers['x-model-count']);
+      digest = String(headers['x-model-sha256'] ?? '');
+      if (
+        !/^[a-f0-9]{64}$/.test(digest) ||
+        !Number.isInteger(count) ||
+        count < 1 ||
+        count > 500000 ||
+        actualSize > AUTO_SPLAT_MAX_BYTES
+      )
+        throw new Error('手机副本缺少有效的校验信息');
+      variant = { count, sha256: digest };
     }
     if (digest) {
-      const hash = new Sha256();
-      const buf = new Uint8Array(512 * 1024);
-      for (let position = 0; position < actualSize; position += buf.length) {
-        if (cancel?.cancelled) throw new DownloadCancelledError();
-        const length = Math.min(actualSize - position, buf.length);
-        const data = await FileSystem.readAsStringAsync(tmp, {
-          encoding: FileSystem.EncodingType.Base64, position, length,
-        });
-        if (decodeBase64Into(data, buf, 0) !== length) throw new Error('模型读取不完整');
-        hash.update(buf.subarray(0, length));
-      }
-      if (hash.digestHex() !== digest) throw new Error('模型校验失败，已保留旧版本');
+      if ((await fileDigest(tmp, actualSize, cancel)) !== digest) throw new Error('模型校验失败，已保留旧版本');
     }
     if (cancel?.cancelled) throw new DownloadCancelledError();
     try {
-      // Android rename(2) atomically replaces destUri; fall back to delete+move where refused.
+      // Promote the verified file without unlinking the old destination first.
       await FileSystem.moveAsync({ from: tmp, to: destUri });
     } catch {
       // Never remove a known good copy after a failed move.
       throw new Error('缓存更新失败，已保留旧文件');
     }
     promoted = true;
+    return variant;
   } finally {
     if (!promoted) {
       await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined);
@@ -607,6 +829,9 @@ async function deleteLocal(spaceId: string, rel: string | null): Promise<void> {
 }
 
 export interface DownloadOptions {
+  /** Verify the contents, including an existing mobile derivative. */
+  audit?: boolean;
+  compact?: boolean;
   /** Re-download every asset even if a local copy exists. */
   force?: boolean;
   /** `auto` (pull): splat only up to AUTO_SPLAT_MAX_BYTES. `always`: user tapped / asked for it. */
@@ -628,7 +853,10 @@ function cancelActiveDownloads(spaceId: string): void {
   for (const h of handles) h.cancel();
 }
 
-function registerDownloadCancel(spaceId: string, parent?: CancelToken): { handle: CancelHandle; dispose: () => void } {
+function registerDownloadCancel(
+  spaceId: string,
+  parent?: CancelToken,
+): { handle: CancelHandle; dispose: () => void } {
   const handle = createCancelHandle();
   if (parent?.cancelled) handle.cancel();
   const offParent = parent?.onCancel(() => handle.cancel());
@@ -665,7 +893,7 @@ function withSpaceDownloadLock<R>(spaceId: string, fn: () => Promise<R>): Promis
 async function assertEnoughDiskSpace(requiredBytes: number | null): Promise<void> {
   try {
     const free = await FileSystem.getFreeDiskStorageAsync();
-    if (!Number.isFinite(free) || free <= 0) return;
+    if (!Number.isFinite(free) || free < 0) return;
     const minNeeded = (requiredBytes ?? 0) + SPLAT_DISK_BUFFER_BYTES;
     if (free < minNeeded) {
       throw new ApiError(0, 'ERR_LOCAL', '手机存储空间不足，请清理后重试');
@@ -677,7 +905,11 @@ async function assertEnoughDiskSpace(requiredBytes: number | null): Promise<void
 }
 
 /** Downloads a space's metadata (+ splat when allowed) into the phone Vault. */
-export async function downloadSpace(client: ApiClient, spaceId: string, opts: DownloadOptions = {}): Promise<Manifest> {
+export async function downloadSpace(
+  client: ApiClient,
+  spaceId: string,
+  opts: DownloadOptions = {},
+): Promise<Manifest> {
   return (await downloadSpaceTracked(client, spaceId, opts)).manifest;
 }
 
@@ -712,21 +944,99 @@ async function downloadSpaceTrackedImpl(
   const splatMode = opts.splat ?? 'auto';
   const { handle: dlCancel, dispose: disposeCancel } = registerDownloadCancel(spaceId, opts.cancel);
   let changed = false;
+  let stagedPaths: string[] = [];
   try {
     if (dlCancel.cancelled) throw new DownloadCancelledError();
     const detail = await client.getSpace(spaceId);
     if (dlCancel.cancelled) throw new DownloadCancelledError();
     const manifest = toManifest(detail);
     const local = await readManifest(spaceId);
-    const rebuilt = local !== null && (local.model_version !== manifest.model_version ||
-      local.reconstruction.created_at !== manifest.reconstruction.created_at);
-    if (local && (local.revision ?? 0) > (manifest.revision ?? 0)) return { manifest: local, changed: false };
+    const rebuilt = !!local && (!sameGeneration(local, manifest) || local.model_sha256 !== manifest.model_sha256);
+    if (!force && local && isRollback(local, manifest))
+      throw new Error('电脑可能恢复了旧备份，保留手机版本。请在节点设置中确认重下');
+    // Read policy inside the download lock. A clear may have finished after listSpaces().
+    const manual = splatMode === 'auto' && !force && (await manualCacheOnly(spaceId));
+    const expected = local?.mobile_copy?.sha256 ?? local?.model_sha256;
+    let repair = false;
+    if (local && !rebuilt && !manual && !force && opts.audit && expected) {
+      const uri = spaceFileUri(spaceId, localAsset(local, 'splat'));
+      const info = await FileSystem.getInfoAsync(uri);
+      if (info.exists && !info.isDirectory)
+        repair = !info.size || (await fileDigest(uri, info.size, dlCancel)) !== expected;
+    }
+    const stage = !!local && (force || rebuilt || repair);
+    if (stage) {
+      const prefix = 'offline/' + randomId('gen', 24) + '/';
+      manifest.cached_assets = {};
+      for (const key of ['splat', 'cover', 'ambient_audio'] as const) {
+        const relative = manifest.assets[key];
+        if (relative) manifest.cached_assets[key] = prefix + relative;
+      }
+      stagedPaths = Object.values(manifest.cached_assets);
+    } else if (local) {
+      manifest.cached_assets = local.cached_assets;
+      manifest.mobile_copy = local.mobile_copy;
+    }
+    let complete = true;
     await ensureDir(spaceDir(spaceId));
+
+    // Splat: size-gated in auto mode, with free-disk pre-check before downloading.
+    const splatRel = localAsset(manifest, 'splat');
+    if (!manual && isSafeRelativePath(splatRel) && detail.urls.splat) {
+      const dest = spaceFileUri(spaceId, splatRel);
+      const have = await hasLocalSplat(manifest);
+      if (stage || !have) {
+        let allowed = splatMode === 'always' || repair;
+        let size: number | null = syncStore.get().deferredSplatBytes[spaceId] ?? null;
+        if (!allowed || size === null) {
+          size = await probeRemoteSize(client, detail.urls.splat);
+          if (size === null && !/\.spz$/i.test(splatRel)) {
+            size = manifest.reconstruction.splat_count * PLY_BYTES_PER_SPLAT;
+          }
+          if (!allowed) allowed = size !== null && size <= AUTO_SPLAT_MAX_BYTES;
+        }
+        if (allowed) {
+          const useMobile =
+            !!manifest.snapshot_id && (!!opts.compact || size === null || size > AUTO_SPLAT_MAX_BYTES);
+          await assertEnoughDiskSpace(useMobile ? AUTO_SPLAT_MAX_BYTES : size);
+          setDownloading(spaceId, true);
+          try {
+            const url = useMobile
+              ? '/api/spaces/' +
+                encodeURIComponent(client.remoteId(spaceId)) +
+                '/mobile-model?snapshot=' +
+                encodeURIComponent(manifest.snapshot_id!)
+              : detail.urls.splat;
+            manifest.mobile_copy = await download(
+              client,
+              url,
+              dest,
+              opts.onProgress,
+              dlCancel,
+              manifest.model_sha256,
+              useMobile,
+            );
+          } finally {
+            setDownloading(spaceId, false);
+          }
+          changed = true;
+          setDeferred(spaceId, null);
+        } else {
+          setDeferred(spaceId, size);
+          if (local && (await hasLocalSplat(local))) {
+            await noteCacheChecked(spaceId, manifest.snapshot_id);
+            return { manifest: local, changed: false };
+          }
+        }
+      } else {
+        setDeferred(spaceId, null);
+      }
+    }
 
     // Lightweight metadata: always mirrored.
     const light: Array<{ rel: string | null; remote: string | null }> = [
-      { rel: manifest.assets.cover, remote: detail.urls.cover },
-      { rel: manifest.assets.ambient_audio, remote: detail.urls.ambient_audio },
+      { rel: localAsset(manifest, 'cover'), remote: detail.urls.cover },
+      { rel: manual ? null : localAsset(manifest, 'ambient_audio'), remote: detail.urls.ambient_audio },
     ];
     for (const a of light) {
       if (!a.rel || !a.remote || !isSafeRelativePath(a.rel)) continue;
@@ -737,64 +1047,35 @@ async function downloadSpaceTrackedImpl(
       }
     }
 
-    // Splat: size-gated in auto mode, with free-disk pre-check before downloading.
-    const splatRel = manifest.assets.splat;
-    if (isSafeRelativePath(splatRel) && detail.urls.splat) {
-      const dest = spaceFileUri(spaceId, splatRel);
-      const have = await fileExists(dest);
-      if (force || rebuilt || !have) {
-        let allowed = splatMode === 'always';
-        let size: number | null = syncStore.get().deferredSplatBytes[spaceId] ?? null;
-        if (!allowed || size === null) {
-          size = await probeRemoteSize(client, detail.urls.splat);
-          if (size === null && !/\.spz$/i.test(splatRel)) {
-            size = manifest.reconstruction.splat_count * PLY_BYTES_PER_SPLAT;
-          }
-          if (!allowed) allowed = size !== null && size <= AUTO_SPLAT_MAX_BYTES;
-        }
-        if (allowed) {
-          await assertEnoughDiskSpace(size);
-          setDownloading(spaceId, true);
-          try {
-            await download(client, detail.urls.splat, dest, opts.onProgress, dlCancel, manifest.model_sha256);
-          } finally {
-            setDownloading(spaceId, false);
-          }
-          changed = true;
-          setDeferred(spaceId, null);
-        } else {
-          setDeferred(spaceId, size);
-          if (local && await hasLocalSplat(local)) return { manifest: local, changed: false };
-        }
-      } else {
-        setDeferred(spaceId, null);
-      }
-    }
-
     // Pin photos: existence checks in parallel, downloads only for what is missing.
-    const photos = manifest.pins.flatMap((pin) => pin.photos).filter((p) => isSafeRelativePath(p));
+    const photos = [...new Set(manifest.pins.flatMap((pin) => pin.photos).filter(isSafeRelativePath))];
     const missing = force
       ? photos
       : (
-          await Promise.all(photos.map(async (p) => ((await fileExists(spaceFileUri(spaceId, p))) ? null : p)))
+          await mapVaultItems(photos, async (p) => ((await fileExists(spaceFileUri(spaceId, p))) ? null : p))
         ).filter((p): p is string => p !== null);
     for (const photo of missing) {
       if (dlCancel.cancelled) throw new DownloadCancelledError();
       try {
-        await download(client, vaultPath(client.remoteId(spaceId), photo), spaceFileUri(spaceId, photo), undefined, dlCancel);
+        await download(
+          client,
+          vaultPath(client.remoteId(spaceId), photo),
+          spaceFileUri(spaceId, photo),
+          undefined,
+          dlCancel,
+        );
         changed = true;
       } catch (e) {
         if (isDownloadCancelled(e)) throw e;
-        // A missing attachment must not block the whole space from being cached.
+        complete = false;
+        // Missing photos trigger another incremental pass instead of marking a complete cache.
       }
     }
 
     let finalManifest = manifest;
     await withSpaceLock(spaceId, async () => {
       if (dlCancel.cancelled) throw new DownloadCancelledError();
-      // Re-check dirty state under lock right before writing manifest.json. Even when dirty,
-      // merge non-dirty remote fields (assets, reconstruction, and non-dirty camera/meta) into
-      // local manifest.json so rebuilt splat pointers never dangle, while keeping local pins intact.
+      // Keep a single version of the scene visible until all of its assets are ready.
       const [dirtyKinds, pendingAtts] = await Promise.all([
         dirtyKindsForSpace(spaceId),
         listPendingAttachments(spaceId),
@@ -809,11 +1090,20 @@ async function downloadSpaceTrackedImpl(
         }
       }
       const current = await readManifest(spaceId);
-      if (current && (current.revision ?? 0) > (manifest.revision ?? 0)) {
+      if (
+        current &&
+        (!sameJson(current, local) ||
+          current.pending_pins?.length ||
+          (!force && (current.revision ?? 0) > (manifest.revision ?? 0)))
+      ) {
         finalManifest = current;
         return;
       }
+      if (splatMode === 'always' && !(await hasLocalSplat(manifest))) throw new Error('模型未能完整缓存');
       if (await writeManifestIfChanged(manifest)) changed = true;
+      stagedPaths = [];
+      if (splatMode === 'always') await setCacheManual(spaceId, false);
+      await noteCacheChecked(spaceId, complete ? manifest.snapshot_id : undefined);
       try {
         const pending = new Set(pendingAtts.map((r) => r.localPath));
         if ((await pruneAttachments(manifest, pending)) > 0) changed = true;
@@ -822,14 +1112,31 @@ async function downloadSpaceTrackedImpl(
       }
     });
     if (local && finalManifest === manifest) {
-      for (const asset of ['splat', 'ambient_audio', 'cover'] as const) {
-        if (local.assets[asset] && !Object.values(manifest.assets).includes(local.assets[asset]))
-          await deleteLocal(spaceId, local.assets[asset]);
+      // A staged replacement may keep the same remote name. Only paths used by
+      // the committed local generation are still live on this device.
+      const keys = ['splat', 'ambient_audio', 'cover'] as const;
+      const live = new Set([
+        ...keys.map((key) => localAsset(manifest, key)),
+        manifest.assets.raw_video,
+        ...manifest.pins.flatMap((pin) => pin.photos),
+        ...(manifest.pending_pins ?? []).flatMap((pin) => pin.photos),
+      ]);
+      for (const key of keys) {
+        const old = localAsset(local, key);
+        if (old && !live.has(old)) await deleteLocal(spaceId, old);
       }
+    }
+    if (
+      splatMode === 'always' &&
+      ((finalManifest !== manifest && (force || !sameGeneration(finalManifest, manifest))) ||
+        !(await hasLocalSplat(finalManifest)))
+    ) {
+      throw new Error('本地内容已变化，未切换版本，请完成同步后重试');
     }
     return { manifest: finalManifest, changed };
   } finally {
     disposeCancel();
+    for (const path of stagedPaths) await deleteLocal(spaceId, path);
   }
 }
 
@@ -840,12 +1147,23 @@ export interface PullResult {
 }
 
 /** Returns non-fatal per-space failures; throws only when the node becomes unreachable or auth fails. */
-export async function pullSpaces(client: ApiClient): Promise<PullResult> {
+export async function pullSpaces(client: ApiClient, full = false): Promise<PullResult> {
   const list = await client.listSpaces();
   if (client.nodeId !== getClient()?.nodeId) return { failures: [], changed: false };
   if (!sameJson(syncStore.get().remote, list.spaces)) syncStore.set({ remote: list.spaces });
-  const dirty = await dirtySpaceIds();
-  const candidates = list.spaces.filter((s) => !dirty.has(s.id));
+  const [dirty, policies] = await Promise.all([dirtySpaceIds(), cachePolicies()]);
+  const now = Date.now();
+  const candidates = list.spaces.filter((s) => {
+    if (dirty.has(s.id)) return false;
+    const record = policies.get(s.id);
+    return (
+      full ||
+      !s.snapshot_id ||
+      record?.snapshot !== s.snapshot_id ||
+      now < record.checked ||
+      now - record.checked >= 24 * 60 * 60 * 1000
+    );
+  });
   const failures: string[] = [];
   let changed = false;
   let fatalError: ApiError | null = null;
@@ -859,7 +1177,9 @@ export async function pullSpaces(client: ApiClient): Promise<PullResult> {
       if (idx >= candidates.length) return;
       const summary = candidates[idx];
       try {
-        if ((await downloadSpaceTracked(client, summary.id)).changed) changed = true;
+        const policy = policies.get(summary.id);
+        const audit = full || (!!policy && (now < policy.checked || now - policy.checked >= 24 * 60 * 60 * 1000));
+        if ((await downloadSpaceTracked(client, summary.id, { audit })).changed) changed = true;
       } catch (e) {
         if (isDownloadCancelled(e)) continue;
         const fatal = handleAbortableSyncError(e);
@@ -880,6 +1200,7 @@ export async function pullSpaces(client: ApiClient): Promise<PullResult> {
 
 let syncing: Promise<void> | null = null;
 let resyncRequested = false;
+let fullScanRequested = false;
 
 /** If a sync run is currently in flight, schedule one follow-up pass as soon as it finishes. */
 export function requestResyncIfBusy(): void {
@@ -887,8 +1208,12 @@ export function requestResyncIfBusy(): void {
 }
 
 /** Push local edits first, then pull. Safe to call often; concurrent calls share one run. */
-export function syncAll(): Promise<void> {
-  if (syncing) { resyncRequested = true; return syncing; }
+export function syncAll(full = false): Promise<void> {
+  fullScanRequested ||= full;
+  if (syncing) {
+    resyncRequested = true;
+    return syncing;
+  }
   if (!isOnline() || !getClient()) return Promise.resolve();
   syncing = (async () => {
     const client = getClient();
@@ -898,7 +1223,9 @@ export function syncAll(): Promise<void> {
     try {
       const push = await pushDirty(client);
       changed = push.pushed > 0;
-      const pull = await pullSpaces(client);
+      const scan = fullScanRequested;
+      fullScanRequested = false;
+      const pull = await pullSpaces(client, scan);
       changed = changed || pull.changed;
       const problems = [...push.failures, ...pull.failures];
       syncStore.set({ lastSyncAt: Date.now(), lastError: problems.length > 0 ? problems.join('\n') : null });
@@ -923,18 +1250,24 @@ export function syncAll(): Promise<void> {
 export async function resolveMetadata(spaceId: string, keepLocal: boolean): Promise<void> {
   const client = getClient();
   if (!client || !isOnline()) throw new Error('请先连接原节点');
-  const pending = (await listPendingSync()).filter(r => r.spaceId === spaceId && r.kind !== 'pins');
+  const pending = (await listPendingSync()).filter((r) => r.spaceId === spaceId && r.kind !== 'pins');
   const remote = await client.getSpace(spaceId);
   await withSpaceLock(spaceId, async () => {
     const dirty = await listPendingSync();
     for (const row of pending) {
-      if (!dirty.some(r => r.rev === row.rev && r.kind === row.kind && r.spaceId === spaceId)) continue;
+      if (!dirty.some((r) => r.rev === row.rev && r.kind === row.kind && r.spaceId === spaceId)) continue;
       const camera = row.kind === 'camera';
-      await updateManifest(spaceId, m => {
+      await updateManifest(spaceId, (m) => {
         if (keepLocal && camera && (m.coordinate_frame_id ?? null) !== (remote.coordinate_frame_id ?? null))
           throw new Error('无法把旧视角用于新坐标，请选择电脑版本后重新设置');
-        return camera ? {...m, base_camera: remote.initial_camera, initial_camera: keepLocal ? m.initial_camera : remote.initial_camera}
-                      : {...m, base_title: remote.title, title: keepLocal ? m.title : remote.title};
+        if (camera && !sameGeneration(m, remote)) return { ...m, base_camera: remote.initial_camera };
+        return camera
+          ? {
+              ...m,
+              base_camera: remote.initial_camera,
+              initial_camera: keepLocal ? m.initial_camera : remote.initial_camera,
+            }
+          : { ...m, base_title: remote.title, title: keepLocal ? m.title : remote.title };
       });
       if (!keepLocal) await clearDirty(spaceId, row.kind, row.rev);
     }
@@ -943,11 +1276,14 @@ export async function resolveMetadata(spaceId: string, keepLocal: boolean): Prom
   await syncAll();
 }
 
-export async function deleteSpace(spaceId: string, opts: { remote: boolean }): Promise<void> {
+export async function deleteSpace(
+  spaceId: string,
+  opts: { remote: boolean; purgeOriginal?: boolean },
+): Promise<void> {
   if (opts.remote) {
     const client = getClient();
     if (!client || !isOnline()) throw new Error('节点离线，无法删除电脑上的副本');
-    await client.deleteSpace(spaceId);
+    await client.deleteSpace(spaceId, opts.purgeOriginal);
     syncStore.set((prev) => ({ remote: prev.remote.filter((r) => r.id !== spaceId) }));
   }
   cancelActiveDownloads(spaceId);
@@ -971,7 +1307,35 @@ export async function deleteSpaceAssets(spaceId: string): Promise<number> {
   return withSpaceDownloadLock(spaceId, () =>
     withSpaceLock(spaceId, async () => {
       const m = await readManifest(spaceId);
-      return m ? deleteLocalSpaceAssets(m) : 0;
+      if (!m) return 0;
+      const client = getClient();
+      if (!isOnline() || !client?.owns(spaceId)) throw new Error('无法核实原节点副本，已保留本地模型');
+      if ((await dirtySpaceIds()).has(spaceId)) throw new Error('请先同步本地修改');
+      const proof = await client.cacheProof(spaceId);
+      if (
+        proof.snapshot_id !== m.snapshot_id ||
+        !proof.model_sha256 ||
+        (m.model_sha256 && m.model_sha256 !== proof.model_sha256) ||
+        (m.assets.ambient_audio && !proof.audio)
+      ) {
+        throw new Error('电脑副本不完整或版本不同，已保留本地缓存');
+      }
+      for (const key of ['splat', 'ambient_audio'] as const) {
+        const rel = localAsset(m, key);
+        if (!rel) continue;
+        const uri = spaceFileUri(spaceId, rel);
+        const info = await FileSystem.getInfoAsync(uri);
+        if (
+          info.exists &&
+          !info.isDirectory &&
+          (await fileDigest(uri, info.size)) !==
+            (key === 'splat' ? (m.mobile_copy?.sha256 ?? proof.model_sha256) : proof.audio)
+        )
+          throw new Error('本地文件与电脑不同，已保留本地缓存');
+      }
+      if (client.nodeId !== getClient()?.nodeId) throw new Error('节点已切换');
+      await setCacheManual(spaceId, true);
+      return deleteLocalSpaceAssets(m);
     }),
   );
 }
@@ -985,28 +1349,41 @@ export async function deleteSpaceAssets(spaceId: string): Promise<number> {
  * done in memory by the screen (`filterGallery`), so typing never touches the disk.
  */
 export async function loadGallery(): Promise<GalleryItem[]> {
-  const [manifests, dirty] = await Promise.all([listLocalManifests(), dirtySpaceIds().catch(() => new Set<string>())]);
+  const [manifests, dirty] = await Promise.all([
+    listLocalManifests(),
+    dirtySpaceIds().catch(() => new Set<string>()),
+  ]);
   const client = getClient();
   const { deferredSplatBytes: deferred, remote } = syncStore.get();
   const remoteById = new Map(remote.map((r) => [r.id, r] as const));
 
-  const localItems = await Promise.all(
-    manifests.filter(m => !client?.nodeId || client.owns(m.id)).map(async (m): Promise<GalleryItem> => {
+  const localItems = await mapVaultItems(
+    manifests.filter((m) => !client?.nodeId || client.owns(m.id)),
+    async (m): Promise<GalleryItem> => {
       const [cached, coverUri] = await Promise.all([hasLocalSplat(m), localCoverUri(m)]);
+      const summary = remoteById.get(m.id);
+      const rollback = !!summary && isRollback(m, summary);
       return {
         id: m.id,
+        rollback,
+        updateAvailable:
+          !!summary &&
+          (rollback ||
+            m.model_version !== summary.model_version ||
+            (m.revision ?? 0) < (summary.revision ?? 0) ||
+            (!!summary.snapshot_id && m.snapshot_id !== summary.snapshot_id)),
         title: m.title,
         capturedAt: m.captured_at,
         locationName: m.location?.name ?? null,
         pinCount: m.pins.length,
         coverUri,
         cached,
-        remoteSplatBytes: cached ? null : deferred[m.id] ?? null,
+        remoteSplatBytes: deferred[m.id] ?? null,
         dirty: dirty.has(m.id),
         manifest: m,
         remote: remoteById.get(m.id) ?? null,
       };
-    }),
+    },
   );
   const localIds = new Set(manifests.map((m) => m.id));
   const remoteItems: GalleryItem[] = remote
@@ -1031,7 +1408,9 @@ export async function loadGallery(): Promise<GalleryItem[]> {
 export function filterGallery(items: GalleryItem[], query: string): GalleryItem[] {
   const q = query.trim().toLowerCase();
   if (!q) return items;
-  return items.filter((i) => i.title.toLowerCase().includes(q) || (i.locationName ?? '').toLowerCase().includes(q));
+  return items.filter(
+    (i) => i.title.toLowerCase().includes(q) || (i.locationName ?? '').toLowerCase().includes(q),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,8 +1427,10 @@ export async function pollJobs(): Promise<void> {
   if (!client || !isOnline()) return;
   try {
     const { jobs } = await client.listJobs({ limit: 50 });
-    const known = new Set(jobs.map(j => j.job_id));
-    const waiting = uploadStore.get().tasks.filter(t => t.status === 'completed' && t.jobId && t.nodeId === client.nodeId);
+    const known = new Set(jobs.map((j) => j.job_id));
+    const waiting = uploadStore
+      .get()
+      .tasks.filter((t) => t.status === 'completed' && t.jobId && t.nodeId === client.nodeId);
     for (const task of waiting) {
       if (!task.jobId || known.has(task.jobId)) continue;
       try {
@@ -1057,10 +1438,11 @@ export async function pollJobs(): Promise<void> {
       } catch (error) {
         if (isNotFound(error) && task.spaceId) {
           try {
-            await client.getSpace(client.localId(task.spaceId));
-            await releaseTasksForJob(task.jobId);
+            await releaseTasksForSpace(client, task.spaceId);
             void syncAll();
-          } catch { /* Keep the receipt until its archive is confirmed. */ }
+          } catch {
+            await retainTasksForJob(client, task.jobId);
+          }
         }
       }
     }
@@ -1072,13 +1454,17 @@ export async function pollJobs(): Promise<void> {
         seenActive.add(job.job_id);
         continue;
       }
-      const ownTask = waiting.some(t => t.jobId === job.job_id);
+      const ownTask = waiting.some((t) => t.jobId === job.job_id);
       const unseen = seededJobs && !seenTerminal.has(job.job_id);
       seenTerminal.add(job.job_id);
       if (seenTerminal.size > 512) seenTerminal.delete(seenTerminal.values().next().value!);
       if (job.status === 'COMPLETED' && (unseen || seenActive.has(job.job_id) || ownTask)) {
         seenActive.delete(job.job_id);
-        await releaseTasksForJob(job.job_id);
+        try {
+          await releaseTasksForSpace(client, job.space_id);
+        } catch {
+          if (ownTask) await retainTasksForJob(client, job.job_id);
+        }
         try {
           await downloadSpace(client, client.localId(job.space_id));
           bumpVault();
@@ -1086,13 +1472,24 @@ export async function pollJobs(): Promise<void> {
           // Picked up again on the next pull-to-refresh.
         }
       } else if (job.status !== 'COMPLETED') {
-        if (ownTask) await releaseTasksForJob(job.job_id);
+        if (ownTask) await retainTasksForJob(client, job.job_id);
         seenActive.delete(job.job_id);
       }
     }
     seededJobs = true;
     if (Date.now() - lastReconcile > 120000) {
       lastReconcile = Date.now();
+      // A desktop retry can finish under another job ID while this phone is offline.
+      for (const t of uploadStore.get().tasks) {
+        if (t.status !== 'retained' || t.nodeId !== client.nodeId || !t.spaceId || !t.jobId) continue;
+        try {
+          const remote = await client.getSpace(client.localId(t.spaceId));
+          if (remote.publication === 'final' && remote.capture_id === t.jobId && remote.raw_sha256 === t.sha256)
+            await releaseTasksForSpace(client, t.spaceId);
+        } catch {
+          /* Keep the only known good phone copy. */
+        }
+      }
       if (!syncing) void syncAll();
     }
   } catch {
@@ -1119,7 +1516,9 @@ function scheduleJobs(): void {
   stopJobs();
   if (!appActive) return;
   const active = syncStore.get().jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status));
-  const waiting = uploadStore.get().tasks.some((t) => t.status === 'completed' && t.nodeId === getClient()?.nodeId);
+  const waiting = uploadStore
+    .get()
+    .tasks.some((t) => t.status === 'completed' && t.nodeId === getClient()?.nodeId);
   jobTimer = setTimeout(
     () => {
       if (!appActive) return;

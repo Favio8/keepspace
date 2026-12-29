@@ -8,9 +8,12 @@ import { withSpaceLock } from '../utils/spaceLock';
 import type { Manifest } from '../types/contracts';
 
 export function shareManifest(source: Manifest): Manifest {
-  const {base_pins: _base, base_title: _title, base_camera: _camera, ...m} = source;
+  if (source.pending_pins?.length) throw new Error('仍有待处理的锚点草稿，请先处理后再分享');
+  const {base_pins: _base, base_title: _title, base_camera: _camera, pending_pins: _pending,
+    snapshot_id: _snapshot, cached_assets: _cached, mobile_copy:mobile, ...m} = source;
   return {
     ...m, id: m.id.split('~').pop()!, revision: 0,
+    ...(mobile ? {model_sha256:mobile.sha256,reconstruction:{...m.reconstruction,splat_count:mobile.count}} : {}),
     location: m.location?.name ? {name: m.location.name, lat: null, lng: null} : null,
     assets: {...m.assets, raw_video: null},
   };
@@ -36,7 +39,8 @@ export async function shareSpace(id: string): Promise<void> {
       let total = 0;
       for (const rel of files) {
         if (!rel) continue;
-        const file = spaceFileUri(id, rel);
+        const key = (['splat', 'cover', 'ambient_audio'] as const).find(k => source.assets[k] === rel);
+        const file = spaceFileUri(id, (key && source.cached_assets?.[key]) || rel);
         const size = await fileSize(file);
         if (!size) throw new Error('空间缓存不完整，请先重新下载模型和附件');
         total += size;

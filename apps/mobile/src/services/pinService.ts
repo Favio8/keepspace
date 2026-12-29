@@ -1,41 +1,28 @@
-/**
- * Local-first Memory Pin & camera edits (PRD AC-05).
- * Order is fixed (under per-space `withSpaceLock`):
- *  1) record dirty state in SQLite (so concurrent sync pulls never overwrite the local manifest),
- *  2) atomic write to vault/{id}/manifest.json,
- *  3) schedule follow-up sync if a sync is already in flight, or kick off background push when online.
- * Offline edits survive app restarts.
- */
-import { addPendingAttachment, markDirty, recordPinChange } from '../storage/database';
+/** Local changes are journaled with their outbox entries before publishing a new manifest. */
 import {
-  deleteAttachmentFile,
+  commitDocument,
   fileExists,
   importAttachment,
   isSafeRelativePath,
   readManifest,
   spaceFileUri,
-  updateManifest,
 } from '../storage/localVault';
 import { MANIFEST_LIMITS, type CameraPose, type Manifest, type MemoryPin, type Vec3 } from '../types/contracts';
 import { isoWithOffset } from '../utils/format';
 import { randomId } from '../utils/ids';
-import {
-  resolveAttachmentRemap,
-  resolveSubmittedPinPhotos,
-  selectRemovedPinPhotos,
-  withSpaceLock,
-} from '../utils/spaceLock';
+import { mergeDraft, resolveAttachmentRemap, resolveSubmittedPinPhotos, withSpaceLock } from '../utils/spaceLock';
 import { isOnline } from './nodeService';
 import { bumpVault, requestResyncIfBusy, syncAll } from './syncService';
 
 export interface PinDraft {
-  /** Existing pin id when editing; null when creating from PIN_PLACED. */
   id: string | null;
   position: Vec3;
   title: string;
   note: string;
-  /** Mix of already-stored relative paths (`attachments/...`) and freshly picked `file://` URIs. */
   photos: string[];
+  /** Captured once when the editor opens, even if a pull replaces the visible pin. */
+  opened?: MemoryPin;
+  frame?: string;
 }
 
 function scheduleSync(): void {
@@ -44,120 +31,145 @@ function scheduleSync(): void {
   if (isOnline()) void syncAll();
 }
 
+async function required(id: string): Promise<Manifest> {
+  const m = await readManifest(id);
+  if (!m) throw new Error('本地空间不存在');
+  return m;
+}
+
+function same(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 export async function savePin(spaceId: string, draft: PinDraft): Promise<Manifest> {
   const title = draft.title.trim().slice(0, MANIFEST_LIMITS.pinTitleMax);
   if (!title) throw new Error('请填写记忆标题');
-
+  if (draft.photos.length > MANIFEST_LIMITS.pinPhotosMax) throw new Error('每个锚点最多保留 5 张照片');
   const next = await withSpaceLock(spaceId, async () => {
-    const before = await readManifest(spaceId);
-    if (!before) throw new Error('本地空间不存在');
-    if (!draft.id && before.pins.length >= MANIFEST_LIMITS.pinsMax) {
-      throw new Error('该空间已达到 100 个记忆锚点上限');
-    }
-
-    // Remap any submitted stored paths (att_LOCAL -> att_SERVER), verify stored files exist,
-    // and import freshly picked photos into vault/{id}/attachments/.
+    const m = await required(spaceId);
+    const attachments: string[] = [];
     const photos = await resolveSubmittedPinPhotos(spaceId, draft.photos, {
       maxPhotos: MANIFEST_LIMITS.pinPhotosMax,
       isSafeRelativePath,
       storedFileExists: (rel) => fileExists(spaceFileUri(spaceId, rel)),
       importNewPhoto: async (uri) => {
         const rel = await importAttachment(spaceId, uri);
-        // Register as pending *before* the manifest references it, so attachment pruning never drops it.
-        await addPendingAttachment(spaceId, rel);
+        attachments.push(rel);
         return rel;
       },
     });
-
-    const previous = draft.id ? before.pins.find((p) => p.id === draft.id) : undefined;
-    const pin: MemoryPin = {
-      id: draft.id ?? randomId('pin'),
-      position: draft.position,
+    const current = m.pins.find((p) => p.id === draft.id);
+    const opened = draft.opened && {
+      ...draft.opened,
+      photos: draft.opened.photos.map((path) => resolveAttachmentRemap(spaceId, path)),
+    };
+    const candidate: MemoryPin = {
+      id: draft.id ?? randomId('pin', 24),
       title,
       note: draft.note.slice(0, MANIFEST_LIMITS.pinNoteMax),
       photos,
-      created_at: previous?.created_at ?? isoWithOffset(),
+      position: draft.position,
+      created_at: opened?.created_at ?? current?.created_at ?? isoWithOffset(),
     };
-
-    // Record dirty state BEFORE writing manifest.json so a concurrent pull never clobbers this edit.
-    await recordPinChange(spaceId, pin.id, 'upsert');
-    await markDirty(spaceId, 'pins');
-
-    const updated = await updateManifest(spaceId, (m) => ({
-      ...m,
-      base_pins: m.base_pins ?? before.pins,
-      pins: previous ? m.pins.map((p) => (p.id === pin.id ? pin : p)) : [...m.pins, pin],
-    }));
-
-    requestResyncIfBusy();
-
-    // Photos removed during edit are no longer referenced: drop local copies, NEVER deleting
-    // a file that was the renamed counterpart of a kept photo or is referenced by another pin.
-    if (previous) {
-      const otherPinPhotos = new Set(updated.pins.filter((p) => p.id !== pin.id).flatMap((p) => p.photos));
-      const removed = selectRemovedPinPhotos(spaceId, previous.photos, photos, otherPinPhotos);
-      for (const old of removed) {
-        await deleteAttachmentFile(spaceId, old);
-      }
-    }
-    return updated;
+    const pin = opened
+      ? (mergeDraft(opened, candidate, current) ?? { ...candidate, id: randomId('conflict_local', 24) })
+      : candidate;
+    const editing = !!current && pin.id === current.id;
+    const overflow = !editing && m.pins.length >= MANIFEST_LIMITS.pinsMax;
+    const doc = { ...m, base_pins: m.base_pins ?? m.pins };
+    if (overflow) doc.pending_pins = [...(m.pending_pins ?? []), pin];
+    else doc.pins = editing ? m.pins.map((p) => (p.id === pin.id ? pin : p)) : [...m.pins, pin];
+    const activeFrame = m.coordinate_frame_id ?? 'legacy';
+    const frame =
+      editing && same(current.position, pin.position)
+        ? (m.unplaced_pins?.[pin.id] ?? activeFrame)
+        : (draft.frame ?? activeFrame);
+    if (frame !== activeFrame) doc.unplaced_pins = { ...doc.unplaced_pins, [pin.id]: frame };
+    return commitDocument(doc, {
+      kind: 'pins',
+      attachments,
+      pin: { id: pin.id, op: 'upsert', before: editing ? current : null, frame },
+    });
   });
+  scheduleSync();
+  return next;
+}
 
+export async function promoteDraft(spaceId: string, pinId: string): Promise<Manifest> {
+  const next = await withSpaceLock(spaceId, async () => {
+    const m = await required(spaceId);
+    const draft = m.pending_pins?.find((p) => p.id === pinId);
+    if (!draft || m.pins.length >= MANIFEST_LIMITS.pinsMax) throw new Error('请先腾出一个锚点位置');
+    return commitDocument(
+      { ...m, pins: [...m.pins, draft], pending_pins: m.pending_pins?.filter((p) => p.id !== pinId) },
+      {
+        kind: 'pins',
+        pin: {
+          id: pinId,
+          op: 'upsert',
+          before: null,
+          frame: m.unplaced_pins?.[pinId] ?? m.coordinate_frame_id ?? 'legacy',
+        },
+      },
+    );
+  });
   scheduleSync();
   return next;
 }
 
 export async function deletePin(spaceId: string, pinId: string): Promise<Manifest> {
   const next = await withSpaceLock(spaceId, async () => {
-    const before = await readManifest(spaceId);
-    if (!before) throw new Error('本地空间不存在');
-    const removed = before.pins.find((p) => p.id === pinId);
-    // Remember the deletion BEFORE updating manifest.json so concurrent pulls never resurrect it.
-    await recordPinChange(spaceId, pinId, 'delete');
-    await markDirty(spaceId, 'pins');
-    const updated = await updateManifest(spaceId, (m) => ({
-      ...m,
-      base_pins: m.base_pins ?? before.pins,
-      pins: m.pins.filter((p) => p.id !== pinId),
-    }));
-    requestResyncIfBusy();
-    // Remove the now-unreferenced local copies. The contract has no attachment DELETE route,
-    // so the Worker keeps its archived file; only the pins array is replaced on push.
-    if (removed) {
-      const otherPinPhotos = new Set(updated.pins.flatMap((p) => p.photos));
-      for (const photo of removed.photos) {
-        const resolved = resolveAttachmentRemap(spaceId, photo);
-        if (!otherPinPhotos.has(photo) && !otherPinPhotos.has(resolved)) {
-          await deleteAttachmentFile(spaceId, resolved);
-          if (resolved !== photo) await deleteAttachmentFile(spaceId, photo);
-        }
-      }
-    }
-    return updated;
+    const m = await required(spaceId);
+    const removed = m.pins.find((p) => p.id === pinId);
+    const unplaced = { ...m.unplaced_pins };
+    delete unplaced[pinId];
+    // Files stay intact until acknowledged housekeeping, including drafts open during a pull.
+    return commitDocument(
+      {
+        ...m,
+        base_pins: m.base_pins ?? m.pins,
+        unplaced_pins: unplaced,
+        pins: m.pins.filter((p) => p.id !== pinId),
+        pending_pins: m.pending_pins?.filter((p) => p.id !== pinId),
+      },
+      {
+        kind: 'pins',
+        pin: {
+          id: pinId,
+          op: 'delete',
+          before: removed ?? null,
+          frame: m.unplaced_pins?.[pinId] ?? m.coordinate_frame_id ?? 'legacy',
+        },
+      },
+    );
   });
   scheduleSync();
   return next;
 }
 
-export async function saveDefaultCamera(spaceId: string, camera: CameraPose): Promise<Manifest> {
+export async function saveDefaultCamera(spaceId: string, camera: CameraPose, frame?: string): Promise<Manifest> {
   const fov = Math.min(MANIFEST_LIMITS.fovMax, Math.max(MANIFEST_LIMITS.fovMin, camera.fov));
   const next = await withSpaceLock(spaceId, async () => {
-    await markDirty(spaceId, 'camera');
-    const updated = await updateManifest(spaceId, (m) => ({ ...m, base_camera: m.base_camera ?? m.initial_camera, initial_camera: { ...camera, fov } }));
-    requestResyncIfBusy();
-    return updated;
+    const m = await required(spaceId);
+    if (frame && frame !== (m.coordinate_frame_id ?? 'legacy')) throw new Error('模型已切换，请重新选择视角');
+    return commitDocument(
+      { ...m, base_camera: m.base_camera ?? m.initial_camera, initial_camera: { ...camera, fov } },
+      { kind: 'camera' },
+    );
   });
   scheduleSync();
   return next;
 }
 
-
-export async function renameSpace(spaceId: string, title: string): Promise<void> {
+export async function renameSpace(spaceId: string, title: string, openedTitle?: string): Promise<void> {
   const value = title.trim();
   if (!value || value.length > MANIFEST_LIMITS.titleMax) throw new Error('请输入 1 至 60 个字符');
   await withSpaceLock(spaceId, async () => {
-    await markDirty(spaceId, 'meta');
-    await updateManifest(spaceId, current => ({ ...current, base_title: current.base_title ?? current.title, title: value }));
+    const m = await required(spaceId);
+    await commitDocument(
+      { ...m, base_title: m.base_title ?? openedTitle ?? m.title, title: value },
+      { kind: 'meta' },
+    );
   });
   scheduleSync();
 }

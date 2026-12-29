@@ -6,6 +6,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system';
+import { shareAsync } from 'expo-sharing';
 import * as Location from 'expo-location';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -24,7 +25,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { isOnline, nodeStore } from '../services/nodeService';
-import { enqueueCapture } from '../services/uploadQueue';
+import { enqueueCapture, forgetTemporaryTake } from '../services/uploadQueue';
 import { useStore } from '../state/store';
 import { getSetting, setSetting } from '../storage/database';
 import { colors, mono, radius, spacing, type } from '../theme/tokens';
@@ -37,6 +38,7 @@ import { showToast } from './Toast';
 
 export interface CaptureResult {
   uri: string;
+  temporary?: boolean;
   durationSec: number;
   startedAt: Date;
   /** Recorded without audio (user chose silent capture, or microphone permission denied). */
@@ -335,7 +337,8 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
         text: '放弃',
         style: 'destructive',
         onPress: () => {
-          if (capture) void FileSystem.deleteAsync(capture.uri, { idempotent: true }).catch(() => undefined);
+          if (capture) void FileSystem.deleteAsync(capture.uri, { idempotent: true })
+            .then(() => forgetTemporaryTake(capture.uri)).catch(() => undefined);
           onDiscard();
         },
       },
@@ -357,6 +360,13 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
           <View style={styles.grabber} />
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.body}>
             <Text style={styles.heading}>保存这段空间</Text>
+            {capture?.temporary && <>
+              <Text style={styles.error}>录像仍在系统临时目录，退出后可能丢失。请立即导出，或释放空间后重试保存。</Text>
+              <Pressable disabled={saving} onPress={() => void shareAsync(capture.uri,{mimeType:'video/mp4'})
+                .catch(() => setError('导出失败，请勿关闭此页面，释放存储后重试'))} accessibilityRole="button">
+                <Text style={styles.ghostText}>立即导出原片</Text>
+              </Pressable>
+            </>}
             <View style={styles.statsRow}>
               <View style={styles.stat}>
                 <Ionicons name="time-outline" size={13} color={colors.stone} />
@@ -539,7 +549,7 @@ export function PostCaptureModal({ capture, onQueued, onDiscard }: PostCaptureMo
               ) : (
                 <>
                   <Ionicons name="cube-outline" size={18} color={colors.white} />
-                  <Text style={styles.primaryText}>开始生成 3D 空间</Text>
+                  <Text style={styles.primaryText}>{capture?.temporary ? '重试保存并生成' : '开始生成 3D 空间'}</Text>
                 </>
               )}
             </Pressable>

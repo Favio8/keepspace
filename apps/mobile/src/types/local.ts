@@ -21,6 +21,7 @@ export type UploadTaskStatus =
   | 'paused'
   | 'completing'
   | 'completed'
+  | 'retained'
   | 'failed'
   | 'cancelled';
 
@@ -84,6 +85,8 @@ export interface GalleryItem {
   cached: boolean;
   /** Remote splat size when it is too large for auto-download (shown as a tap-to-download badge). */
   remoteSplatBytes: number | null;
+  updateAvailable?: boolean;
+  rollback?: boolean;
   dirty: boolean;
   manifest: Manifest | null;
   remote: SpaceSummary | null;

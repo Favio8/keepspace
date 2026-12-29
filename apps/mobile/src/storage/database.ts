@@ -12,7 +12,8 @@
  */
 import * as SQLite from 'expo-sqlite';
 
-import type { CapturePreset, EndpointKind, EngineName, NodeEndpoint, SpaceLocation } from '../types/contracts';
+import type { CapturePreset, EndpointKind, EngineName, NodeEndpoint, SpaceLocation, Manifest, MemoryPin, PinOperation } from '../types/contracts';
+import { randomId } from '../utils/ids';
 import type {
   NodeCredentials,
   PendingAttachmentRow,
@@ -23,7 +24,7 @@ import type {
 } from '../types/local';
 
 const DB_NAME = 'keepspace.db';
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const SYNC_REV_KEY = '_sync_rev';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -49,6 +50,10 @@ export function getDb(): Promise<SQLite.SQLiteDatabase> {
       await db.execAsync('PRAGMA busy_timeout = 5000;');
       await db.execAsync('PRAGMA journal_mode = WAL;');
       await migrate(db);
+      const saved = await db.getAllAsync<{space_id: string; document: string; rev: number}>(
+        'SELECT space_id, document, rev FROM manifest_journal',
+      );
+      for (const row of saved) staged.set(row.space_id, {document: row.document, rev: row.rev});
       return db;
     })().catch((e: unknown) => {
       // Never cache a rejected open/migrate: the next caller retries instead of failing forever.
@@ -120,6 +125,19 @@ async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
     if (ver < 4) {
       await txn.execAsync("ALTER TABLE upload_tasks ADD COLUMN node_id TEXT;");
       await txn.runAsync("UPDATE upload_tasks SET status='paused', error=? WHERE status NOT IN ('completed','cancelled')", '已手动暂停');
+    }
+    if (ver < 5) {
+      await txn.execAsync(`
+        ALTER TABLE pin_changes ADD COLUMN operation_id TEXT;
+        ALTER TABLE pin_changes ADD COLUMN baseline TEXT;
+        ALTER TABLE pin_changes ADD COLUMN frame TEXT;
+        CREATE TABLE manifest_journal(space_id TEXT PRIMARY KEY, document TEXT NOT NULL, rev INTEGER NOT NULL);
+        CREATE TABLE pin_batches(space_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE cache_policy(space_id TEXT PRIMARY KEY, manual INTEGER NOT NULL DEFAULT 0,
+          snapshot TEXT, checked INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO pending_sync(space_id,kind,updated_at,rev)
+          SELECT space_id,'pins',MAX(updated_at),MAX(rev) FROM pin_changes GROUP BY space_id;
+      `);
     }
     await txn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   });
@@ -203,6 +221,13 @@ export async function setSetting(key: string, value: string): Promise<void> {
 export async function deleteSetting(key: string): Promise<void> {
   const db = await getDb();
   await db.runAsync('DELETE FROM settings WHERE key = ?', key);
+}
+
+export async function temporaryTakes(): Promise<string[]> {
+  const rows = await (
+    await getDb()
+  ).getAllAsync<{ value: string }>("SELECT value FROM settings WHERE key LIKE 'temporary-take:%'");
+  return rows.map((r) => r.value);
 }
 
 const VALID_ENDPOINT_KINDS: ReadonlySet<string> = new Set<EndpointKind>([
@@ -541,7 +566,11 @@ export async function clearAllForSpace(spaceId: string): Promise<void> {
     await txn.runAsync('DELETE FROM pending_sync WHERE space_id = ?', spaceId);
     await txn.runAsync('DELETE FROM pending_attachments WHERE space_id = ?', spaceId);
     await txn.runAsync('DELETE FROM pin_changes WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM pin_batches WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM manifest_journal WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM cache_policy WHERE space_id = ?', spaceId);
   });
+  staged.delete(spaceId);
 }
 
 export async function addPendingAttachment(spaceId: string, localPath: string): Promise<void> {
@@ -591,6 +620,9 @@ export interface PinChangeRow {
   op: PinChangeOp;
   updatedAt: string;
   rev: number;
+  operationId?: string;
+  before?: MemoryPin | null;
+  frame?: string;
 }
 
 export async function recordPinChange(spaceId: string, pinId: string, op: PinChangeOp): Promise<void> {
@@ -611,20 +643,200 @@ export async function recordPinChange(spaceId: string, pinId: string, op: PinCha
 
 export async function listPinChanges(spaceId: string): Promise<PinChangeRow[]> {
   const db = await getDb();
-  const rows = await db.getAllAsync<{ pin_id: string; op: string; updated_at: string; rev: number }>(
-    'SELECT pin_id, op, updated_at, rev FROM pin_changes WHERE space_id = ? ORDER BY rev ASC, updated_at ASC',
-    spaceId,
-  );
+  const rows = await db.getAllAsync<{
+    pin_id: string;
+    op: string;
+    updated_at: string;
+    rev: number;
+    operation_id: string | null;
+    baseline: string | null;
+    frame: string | null;
+  }>('SELECT * FROM pin_changes WHERE space_id = ? ORDER BY rev ASC, updated_at ASC', spaceId);
   return rows.map((r) => ({
     pinId: r.pin_id,
+    operationId: r.operation_id ?? undefined,
+    before: r.baseline === null ? undefined : JSON.parse(r.baseline),
+    frame: r.frame ?? undefined,
     op: r.op === 'delete' ? 'delete' : 'upsert',
     updatedAt: r.updated_at,
     rev: r.rev,
   }));
 }
 
-/** Drops change entries pushed successfully; entries recorded at a newer monotonic rev survive. */
-export async function clearPinChanges(spaceId: string, maxRev: number): Promise<void> {
+export interface PinBatch {
+  rev: number;
+  changes: PinOperation[];
+}
+
+export async function getPinBatch(id: string): Promise<PinBatch | null> {
+  const row = await (
+    await getDb()
+  ).getFirstAsync<{ payload: string }>('SELECT payload FROM pin_batches WHERE space_id=?', id);
+  return row ? JSON.parse(row.payload) : null;
+}
+
+export async function storePinBatch(id: string, batch: PinBatch): Promise<void> {
+  await (await getDb()).runAsync('INSERT INTO pin_batches VALUES (?,?)', id, JSON.stringify(batch));
+}
+
+type LocalEdit = {
+  kind: PendingSyncKind;
+  pin?: { id: string; before: MemoryPin | null; frame: string; op: PinChangeOp };
+  attachments?: string[];
+};
+type PinCommit = { batchDone: true; remaining: PinChangeRow[] };
+type Staged = { document: string; rev: number };
+const staged = new Map<string, Staged>();
+export const pendingWrite = (id: string): Staged | undefined => staged.get(id);
+export const pendingWriteIds = (): string[] => [...staged.keys()];
+
+/** One transaction records both the exact document and its outbox mutation.
+ * Call only under the per-space lock, after reading any interrupted prior write. */
+export async function stageDocument(doc: Manifest, change: LocalEdit | PinCommit): Promise<void> {
+  const key = doc.id;
   const db = await getDb();
-  await db.runAsync('DELETE FROM pin_changes WHERE space_id = ? AND rev <= ?', spaceId, maxRev);
+  const document = JSON.stringify(doc);
+  const now = new Date().toISOString();
+  const rev = await withWriteTx(db, async (tx) => {
+    const seq = await nextSyncRev(tx);
+    if ('batchDone' in change) {
+      await tx.runAsync('DELETE FROM pin_batches WHERE space_id=?', key);
+      await tx.runAsync('DELETE FROM pin_changes WHERE space_id=?', key);
+      await tx.runAsync("DELETE FROM pending_sync WHERE space_id=? AND kind='pins'", key);
+      for (const row of change.remaining) {
+        await tx.runAsync(
+          'INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame) VALUES (?,?,?,?,?,?,?,?)',
+          key,
+          row.pinId,
+          row.op,
+          now,
+          row.rev,
+          row.operationId ?? randomId('op', 32),
+          row.before === undefined ? null : JSON.stringify(row.before),
+          row.frame ?? null,
+        );
+      }
+      if (change.remaining.length) {
+        await tx.runAsync(
+          "INSERT INTO pending_sync(space_id,kind,updated_at,rev) VALUES (?,'pins',?,?)",
+          key,
+          now,
+          seq,
+        );
+      }
+    } else {
+      const pin = change.pin;
+      if (pin) {
+        // The opening baseline survives multiple offline edits. An in-flight batch
+        // retains the previous operation independently until its receipt arrives.
+        await tx.runAsync(
+          `INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame)
+           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(space_id,pin_id) DO UPDATE SET
+           op=excluded.op,updated_at=excluded.updated_at,rev=excluded.rev,operation_id=excluded.operation_id,
+           frame=excluded.frame,baseline=COALESCE(pin_changes.baseline,excluded.baseline)`,
+          key,
+          pin.id,
+          pin.op,
+          now,
+          seq,
+          randomId('op', 32),
+          JSON.stringify(pin.before),
+          pin.frame,
+        );
+      }
+      for (const rel of change.attachments ?? []) {
+        await tx.runAsync('INSERT OR IGNORE INTO pending_attachments VALUES (?,?,?)', key, rel, now);
+      }
+      await tx.runAsync(
+        'INSERT OR REPLACE INTO pending_sync(space_id,kind,updated_at,rev) VALUES (?,?,?,?)',
+        key,
+        change.kind,
+        now,
+        seq,
+      );
+    }
+    await tx.runAsync('INSERT OR REPLACE INTO manifest_journal VALUES (?,?,?)', key, document, seq);
+    return seq;
+  });
+  staged.set(key, { document, rev });
+}
+
+export async function finishDocument(id: string, rev: number): Promise<void> {
+  await (await getDb()).runAsync('DELETE FROM manifest_journal WHERE space_id=? AND rev=?', id, rev);
+  if (staged.get(id)?.rev === rev) staged.delete(id);
+}
+
+export async function confirmOldDeletes(id: string, remote: MemoryPin[], keepDeletion: boolean): Promise<void> {
+  const db = await getDb();
+  await withWriteTx(db, async (tx) => {
+    const rows = await tx.getAllAsync<{ pin_id: string }>(
+      "SELECT pin_id FROM pin_changes WHERE space_id=? AND op='delete' AND baseline IS NULL",
+      id,
+    );
+    for (const row of rows) {
+      const old = remote.find((pin) => pin.id === row.pin_id);
+      if (keepDeletion && old) {
+        await tx.runAsync(
+          'UPDATE pin_changes SET baseline=?,operation_id=? WHERE space_id=? AND pin_id=?',
+          JSON.stringify(old),
+          randomId('op', 32),
+          id,
+          row.pin_id,
+        );
+      } else {
+        await tx.runAsync('DELETE FROM pin_changes WHERE space_id=? AND pin_id=?', id, row.pin_id);
+      }
+    }
+    await tx.runAsync(
+      `DELETE FROM pending_sync WHERE space_id=? AND kind='pins'
+        AND NOT EXISTS(SELECT 1 FROM pin_changes WHERE space_id=?)`,
+      id,
+      id,
+    );
+  });
+}
+
+export async function oldDeletionSpaces(): Promise<string[]> {
+  const rows = await (
+    await getDb()
+  ).getAllAsync<{ space_id: string }>(
+    "SELECT DISTINCT space_id FROM pin_changes WHERE op='delete' AND baseline IS NULL",
+  );
+  return rows.map((r) => r.space_id);
+}
+
+export type CachePolicy = { space_id: string; manual: number; snapshot: string | null; checked: number };
+export async function manualCacheOnly(spaceId: string): Promise<boolean> {
+  const row = await (
+    await getDb()
+  ).getFirstAsync<{ manual: number }>('SELECT manual FROM cache_policy WHERE space_id=?', spaceId);
+  return row?.manual === 1;
+}
+
+export async function cachePolicies(): Promise<Map<string, CachePolicy>> {
+  const rows = await (await getDb()).getAllAsync<CachePolicy>('SELECT * FROM cache_policy');
+  return new Map(rows.map((r) => [r.space_id, r]));
+}
+
+export async function setCacheManual(spaceId: string, manual: boolean): Promise<void> {
+  await (
+    await getDb()
+  ).runAsync(
+    `INSERT INTO cache_policy(space_id,manual) VALUES (?,?) ON CONFLICT(space_id)
+     DO UPDATE SET manual=excluded.manual,snapshot=NULL,checked=0`,
+    spaceId,
+    manual ? 1 : 0,
+  );
+}
+
+export async function noteCacheChecked(spaceId: string, snapshot: string | undefined): Promise<void> {
+  await (
+    await getDb()
+  ).runAsync(
+    `INSERT INTO cache_policy(space_id,snapshot,checked) VALUES (?,?,?) ON CONFLICT(space_id)
+     DO UPDATE SET snapshot=excluded.snapshot,checked=excluded.checked`,
+    spaceId,
+    snapshot ?? null,
+    Date.now(),
+  );
 }

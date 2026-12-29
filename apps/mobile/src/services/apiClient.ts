@@ -298,8 +298,15 @@ export class ApiClient {
   }
 
   /** Permanently deletes `vault/{id}/` on the node. 409 `ERR_SPACE_BUSY` while a job targets it. */
-  deleteSpace(id: string): Promise<SpaceDeleteResponse> {
-    return this.request<SpaceDeleteResponse>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}`, { method: 'DELETE' });
+  cacheProof(id: string, original = false): Promise<{snapshot_id:string; model_sha256:string; audio:string|null;
+    raw_sha256:string|null; capture_id:string|null; publication:string; space_id:string}> {
+    const url = `/api/spaces/${encodeURIComponent(this.remoteId(id))}/cache-proof`;
+    return this.request(url + (original ? '?include_original=true' : ''), {timeoutMs:120000});
+  }
+
+  deleteSpace(id: string, purgeOriginal = false): Promise<SpaceDeleteResponse> {
+    const path = `/api/spaces/${encodeURIComponent(this.remoteId(id))}`;
+    return this.request<SpaceDeleteResponse>(path + (purgeOriginal ? '?purge_original=true' : ''), { method: 'DELETE' });
   }
 
   patchPins(id: string, req: PinsPatchRequest): Promise<SpaceDetail> {

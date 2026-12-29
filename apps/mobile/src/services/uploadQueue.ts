@@ -10,8 +10,8 @@
  *                 received_chunks; chunks already on the node are only hashed (once, in order).
  *   paused     -> network dropped / 502-504; resumes automatically when the node comes back
  *   completing -> POST /complete { sha256 } -> job_id + space_id
- *   completed  -> the Worker verified the SHA-256 and archived the raw video, so the local
- *                 `captures/{id}.mp4` is deleted right away.
+ *   completed  -> upload receipt confirmed, retain the local video pending final publication
+ *   retained   -> failed/cancelled/recovery needed, offer export and explicit removal
  *
  * Every chunk also carries `X-Chunk-SHA256` (native expo-crypto digest).
  * `hashing` is a legacy state from older builds (separate pre-hash pass); it is treated as pending.
@@ -27,6 +27,9 @@ import {
   insertUploadTask,
   listUploadTasks,
   updateUploadTask,
+  setSetting,
+  deleteSetting,
+  temporaryTakes,
   type UploadTaskPatch,
 } from '../storage/database';
 import { UPLOAD_LIMITS, type CapturePreset, type EngineName, type SpaceLocation } from '../types/contracts';
@@ -161,6 +164,9 @@ export interface EnqueueParams {
 
 export async function persistTake(uri: string): Promise<string> {
   if (uri.startsWith(CAPTURE_DIR)) return uri;
+  // Persist the camera handoff before any fallible copy. Cache files may be
+  // reclaimed by Android, so a failed handoff must remain visible to the user.
+  await setSetting('temporary-take:' + uri, uri).catch(() => undefined);
   await FileSystem.makeDirectoryAsync(CAPTURE_DIR, { intermediates: true });
   const dest = `${CAPTURE_DIR}${uuid()}.mp4`;
   try {
@@ -174,12 +180,22 @@ export async function persistTake(uri: string): Promise<string> {
     await FileSystem.moveAsync({ from: tmp, to: dest });
     await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
   }
+  await forgetTemporaryTake(uri);
   return dest;
 }
 
+export async function forgetTemporaryTake(uri: string): Promise<void> {
+  await deleteSetting('temporary-take:' + uri).catch(() => undefined);
+}
+
 export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask> {
-  const fileUri = await persistTake(params.sourceUri);
-  const id = fileUri.slice(fileUri.lastIndexOf('/') + 1, -4);
+  let temporary = false;
+  const fileUri = await persistTake(params.sourceUri).catch(error => {
+    if (!params.recovered) throw error;
+    temporary = true;
+    return params.sourceUri;
+  });
+  const id = temporary ? uuid() : fileUri.slice(fileUri.lastIndexOf('/') + 1, -4);
   const stat = await FileSystem.getInfoAsync(fileUri);
   const totalSize = stat.exists && !stat.isDirectory ? stat.size : 0;
   if (totalSize <= 0) {
@@ -210,18 +226,20 @@ export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask>
     hashedBytes: 0,
     sha256State: null,
     sha256Chunks: 0,
-    status: oversized ? 'failed' : params.recovered ? 'paused' : 'pending',
+    status: temporary ? 'retained' : oversized ? 'failed' : params.recovered ? 'paused' : 'pending',
     jobId: null,
     spaceId: null,
-    error: oversized ? '原片已保留，超过 2 GiB，请导出后裁剪' : params.recovered ? MANUAL_PAUSE : null,
+    error: temporary ? '录像仍在临时目录，请立即导出原片' :
+      oversized ? '原片已保留，超过 2 GiB，请导出后裁剪' : params.recovered ? MANUAL_PAUSE : null,
     createdAt: now,
     updatedAt: now,
   };
   await insertUploadTask(task).catch(async (e: unknown) => {
-    // Keep the take recoverable: put the video back where PostCaptureModal can retry from.
-    if (fileUri !== params.sourceUri) await FileSystem.moveAsync({ from: fileUri, to: params.sourceUri }).catch(() => undefined);
+    // Never move a durable recording back into an OS-managed cache after SQLite fails.
+    if (fileUri !== params.sourceUri) throw new Error('原片已保存在手机，重启后可在待恢复录像中继续');
     throw e;
   });
+  if (temporary) await forgetTemporaryTake(fileUri);
   uploadStore.set((prev) => ({ tasks: [...prev.tasks, task] }));
   if (!params.recovered) void pump();
   return task;
@@ -686,7 +704,7 @@ async function complete(id: string, signal: AbortSignal): Promise<void> {
     await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
     missingRetries.delete(id);
     expiredRetries.delete(id);
-    await deleteCapture(task);
+    // Cleanup is deferred to releaseTasksForSpace after verifying the final model and original.
   } catch (e) {
     const err = toApiError(e);
     const attempts = (missingRetries.get(id) ?? 0) + 1;
@@ -801,26 +819,84 @@ export async function removeTask(id: string): Promise<void> {
   uploadStore.set((prev) => ({ tasks: prev.tasks.filter((t) => t.id !== id) }));
 }
 
-/** Called when a job finishes on the Worker: drop the finished task card. */
-export async function releaseTasksForJob(jobId: string): Promise<void> {
-  const done = uploadStore.get().tasks.filter((t) => t.jobId === jobId && t.status === 'completed');
-  for (const t of done) await removeTask(t.id);
+export async function retainTasksForJob(client: ApiClient, jobId: string): Promise<void> {
+  for (const task of uploadStore.get().tasks) {
+    if (task.nodeId === client.nodeId && task.jobId === jobId && task.status === 'completed') {
+      await patchTask(task.id, { status: 'retained', error: '正式模型尚未确认，可导出原片或在电脑上恢复生成' });
+    }
+  }
+}
+
+/** A retry gets a new job ID, but the stable capture ID remains the original receipt ID. */
+export async function releaseTasksForSpace(client: ApiClient, spaceId: string): Promise<void> {
+  const tasks = uploadStore
+    .get()
+    .tasks.filter(
+      (t) =>
+        t.nodeId === client.nodeId &&
+        t.spaceId === spaceId &&
+        (t.status === 'completed' || t.status === 'retained') &&
+        t.uploadId &&
+        t.jobId &&
+        t.sha256,
+    );
+  if (!tasks.length) return;
+  const proof = await client.cacheProof(client.localId(spaceId), true);
+  if (
+    proof.publication !== 'final' ||
+    proof.space_id !== spaceId ||
+    !proof.model_sha256 ||
+    getClient()?.nodeId !== client.nodeId
+  )
+    throw new Error('尚未确认正式模型');
+  for (const t of tasks) {
+    if (proof.raw_sha256 !== t.sha256 || proof.capture_id !== t.jobId) throw new Error('电脑原片与本机记录不一致');
+    if (current(t.id)?.uploadId === t.uploadId) await removeTask(t.id);
+  }
 }
 
 /** A crash between moving the take and committing SQLite must never destroy an original. */
 async function recoverOrphanCaptures(tasks: UploadTask[]): Promise<void> {
+  for (const uri of await temporaryTakes()) {
+    try {
+      if (tasks.some((t) => t.fileUri === uri)) {
+        await forgetTemporaryTake(uri);
+        continue;
+      }
+      const file = await FileSystem.getInfoAsync(uri);
+      if (file.exists && !file.isDirectory && file.size) {
+        await enqueueCapture({
+          sourceUri: uri,
+          title: '待恢复录像',
+          capturedAt: isoWithOffset(),
+          extractAudio: false,
+          preset: 'balanced',
+          durationSec: 0,
+          location: null,
+          recovered: true,
+        });
+      } else await forgetTemporaryTake(uri);
+    } catch {
+      // Leave the handoff record in place for the next launch.
+    }
+  }
   const info = await FileSystem.getInfoAsync(CAPTURE_DIR);
   if (!info.exists || !info.isDirectory) return;
-  const known = new Set(tasks.map(t => t.fileUri));
+  const known = new Set([...tasks, ...uploadStore.get().tasks].map((t) => t.fileUri));
   for (const name of await FileSystem.readDirectoryAsync(CAPTURE_DIR)) {
     const uri = CAPTURE_DIR + name;
     if (known.has(uri) || !/^[a-zA-Z0-9_-]+\.mp4$/i.test(name)) continue;
     const stat = await FileSystem.getInfoAsync(uri);
     if (!stat.exists || stat.isDirectory || !stat.size) continue;
     await enqueueCapture({
-      sourceUri: uri, title: '待恢复录像 ' + name.slice(0, 8),
+      sourceUri: uri,
+      title: '待恢复录像 ' + name.slice(0, 8),
       capturedAt: isoWithOffset(new Date(stat.modificationTime * 1000 || Date.now())),
-      extractAudio: false, preset: 'balanced', durationSec: 0, location: null, recovered: true,
+      extractAudio: false,
+      preset: 'balanced',
+      durationSec: 0,
+      location: null,
+      recovered: true,
     });
   }
 }

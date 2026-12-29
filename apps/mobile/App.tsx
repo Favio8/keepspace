@@ -74,7 +74,7 @@ function Shell(): JSX.Element {
   const pendingLink = useRef<string | null>(null);
   const node = useStore(nodeStore, (s) => ({ ready: s.ready, connection: s.connection }));
   const uploadsBusy = useStore(uploadStore, (s) =>
-    s.tasks.some((t) => t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'failed'),
+    s.tasks.some((t) => !['completed','retained','cancelled','failed'].includes(t.status)),
   );
   const jobsBusy = useStore(syncStore, (s) => s.jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status)));
 

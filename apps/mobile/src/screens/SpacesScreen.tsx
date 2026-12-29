@@ -54,6 +54,7 @@ import { renameSpace } from '../services/pinService';
 import { shareSpace } from '../services/shareSpace';
 import { uploadStore } from '../services/uploadQueue';
 import { useStore } from '../state/store';
+import { dirtySpaceIds } from '../storage/database';
 import { colors, mono, radius, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import { ACTIVE_JOB_STATES } from '../types/contracts';
 import type { GalleryItem } from '../types/local';
@@ -251,25 +252,47 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
         showToast('电脑离线 · 已展示本地缓存', { detail: '修改会在连上电脑后自动同步' });
         return;
       }
-      await Promise.all([syncAll(), pollJobs()]);
+      await Promise.all([syncAll(true), pollJobs()]);
       const err = syncStore.get().lastError;
-      if (err) console.warn('[sync] partial failure', err);
-      if (err) showToast('部分空间未能同步', { tone: 'warn', detail: '稍后会自动重试' });
-      else showToast('已同步', { tone: 'success', detail: `${syncStore.get().remote.length} 个空间 · 离线缓存已更新` });
+      if (err) {
+        console.warn('[sync] partial failure', err);
+        showToast('部分空间未能同步', { tone: 'warn', detail: err.split('\n')[0] });
+        return;
+      }
+      const client = getClient();
+      const pending = await dirtySpaceIds();
+      if (!client || !isOnline()) return;
+      if ([...pending].some((id) => client.owns(id))) {
+        showToast('还有待同步的修改', { detail: '请查看卡片标记和锚点列表中的待处理草稿' });
+      } else {
+        showToast('已同步', { tone: 'success', detail: `${syncStore.get().remote.length} 个空间 · 离线缓存已更新` });
+      }
+    } catch {
+      showToast('暂时无法确认同步结果', { tone: 'warn', detail: '请稍后重新检查' });
     } finally {
       setRefreshing(false);
     }
   }, []);
 
   /** Stable for memo(GalleryCard): all mutable inputs are read through refs. */
-  const openItem = useCallback((item: GalleryItem) => {
+  const openItem = useCallback(function open(item: GalleryItem, update = false) {
     const current = openingRef.current;
     if (current) {
       // Second tap on the downloading card cancels; taps on other cards wait their turn.
       if (current.id === item.id) current.cancel.cancel();
       return;
     }
-    if (item.manifest && item.cached) {
+    if (item.manifest && (item.cached || item.rollback) && !update && item.updateAvailable && isOnline()) {
+      Alert.alert(item.rollback ? '电脑已恢复到较早版本' : '有新版本可下载',
+        item.rollback ? '使用电脑版本会替换本地缓存。请先导出需要保留的版本。' :
+          '下载完成前会保留本机的模型和锚点。', [
+          {text:'取消',style:'cancel'},
+          ...(item.cached ? [{text:'打开本机版本',onPress:()=>onOpenSpaceRef.current(item.id)}] : []),
+          {text:'使用电脑版本',onPress:()=>open(item,true)},
+        ]);
+      return;
+    }
+    if (item.manifest && item.cached && !update) {
       onOpenSpaceRef.current(item.id);
       return;
     }
@@ -283,6 +306,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     setDl({ id: item.id, progress: null });
     let lastPct = -1;
     downloadSpace(c, item.id, {
+      force: !!item.rollback && update,
       splat: 'always',
       cancel,
       onProgress: (p) => {
@@ -322,7 +346,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
     ? `本地 · ${cachedCount} 个离线空间`
     : online
       ? `${allItems.length} 个空间 · ${cachedCount} 个已离线缓存`
-      : `离线模式 · 展示本地缓存 ${cachedCount} 个空间`;
+      : `离线模式 · ${allItems.length} 个空间中有 ${cachedCount} 个可打开`;
   const showOnboarding = loaded && !paired && allItems.length === 0 && !query;
 
   const onHeaderLayout = useCallback((e: LayoutChangeEvent) => {
@@ -490,7 +514,7 @@ export function SpacesScreen({ active, onOpenSpace, onOpenNode, onPair, onCaptur
             <View style={styles.topActions}>
               <Pressable style={styles.iconBtn} onPress={() => setEditing(null)}><Text>取消</Text></Pressable>
               <Pressable style={styles.emptyCta} onPress={() => {
-                if (editing) void renameSpace(editing.id, newTitle).then(() => setEditing(null),
+                if (editing) void renameSpace(editing.id, newTitle, editing.title).then(() => setEditing(null),
                   e => Alert.alert('保存失败', String(e)));
               }}><Text style={styles.emptyCtaText}>保存</Text></Pressable>
             </View>

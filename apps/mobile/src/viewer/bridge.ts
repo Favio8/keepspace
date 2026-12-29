@@ -50,6 +50,9 @@ export function parseViewerMessage(raw: string): ViewerToHostMessage | null {
   if (!isObj(msg) || msg.protocol !== BRIDGE_PROTOCOL || !isObj(msg.payload)) return null;
   const p = msg.payload;
   switch (msg.type) {
+    case 'MODEL_LOADED':
+    case 'FIRST_FRAME':
+      return typeof p.spaceId === 'string' && typeof p.requestId === 'string' ? msg as unknown as ViewerToHostMessage : null;
     case 'READY':
       return typeof p.version === 'string' ? (msg as unknown as ViewerToHostMessage) : null;
     case 'PIN_PLACED':
@@ -81,7 +84,7 @@ export type HostControl =
   | { ks_host: 'stream_ack'; token: string; seq: number }
   | { ks_host: 'stream_error'; token: string; message: string }
   | { ks_host: 'sway'; ok: boolean; on: boolean }
-  | { ks_host: 'load'; phase: 'start' | 'progress' | 'end'; loaded: number; total: number | null; ok: boolean };
+  | { ks_host: 'load'; requestId?:string; phase: 'start' | 'progress' | 'end'; loaded: number; total: number | null; ok: boolean };
 
 export function parseHostControl(raw: string): HostControl | null {
   if (raw.length > 8192 || !raw.startsWith('{"ks_host"')) return null;
@@ -119,6 +122,7 @@ export function parseHostControl(raw: string): HostControl | null {
       if (!phase) return null;
       return {
         ks_host: 'load',
+        requestId: typeof v.requestId === 'string' ? v.requestId : undefined,
         phase,
         loaded: typeof v.loaded === 'number' && Number.isFinite(v.loaded) ? v.loaded : 0,
         total: typeof v.total === 'number' && Number.isFinite(v.total) && v.total > 0 ? v.total : null,
@@ -129,91 +133,6 @@ export function parseHostControl(raw: string): HostControl | null {
       return null;
   }
 }
-
-/**
- * Host-only splat load observer, injected before the viewer boots. The frozen bridge has no
- * "splat loaded" event, so this watches the viewer's XHR for `*.ply|*.spz|*.splat` and reports
- * `{ks_host:'load', phase:'start'|'progress'|'end'}` (end fires after two painted frames, so the
- * native loading veil lifts only once geometry is on screen instead of on a bare READY).
- */
-export const LOAD_HOOK_SCRIPT = `
-(function () {
-  if (window.__ksHostLoadHook) return; window.__ksHostLoadHook = true;
-  var RE = /\\.(ply|spz|splat)(\\?|#|$)/i;
-  function post(o) { try { if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch (e) {} }
-  function postEnd(ok) {
-    if (!ok) { post({ ks_host: 'load', phase: 'end', loaded: 0, total: null, ok: false }); return; }
-    setTimeout(function () {
-      var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
-      raf(function () { raf(function () { post({ ks_host: 'load', phase: 'end', loaded: 0, total: null, ok: true }); }); });
-    }, 0);
-  }
-  var X = window.XMLHttpRequest;
-  if (X && X.prototype) {
-    var open = X.prototype.open, send = X.prototype.send;
-    X.prototype.open = function (m, u) { try { this.__ksSplat = RE.test(String(u)); } catch (e) {} return open.apply(this, arguments); };
-    X.prototype.send = function () {
-      if (this.__ksSplat) {
-        var x = this, last = 0;
-        post({ ks_host: 'load', phase: 'start', loaded: 0, total: null, ok: true });
-        x.addEventListener('progress', function (e) {
-          var now = Date.now(); if (now - last < 150) return; last = now;
-          post({ ks_host: 'load', phase: 'progress', loaded: e.loaded, total: e.lengthComputable ? e.total : null, ok: true });
-        });
-        x.addEventListener('loadend', function () {
-          var ok = (x.status === 0 || (x.status >= 200 && x.status < 300)) && !!x.response;
-          postEnd(ok);
-        });
-      }
-      return send.apply(this, arguments);
-    };
-  }
-  var origFetch = window.fetch;
-  if (typeof origFetch === 'function') {
-    window.fetch = function (input) {
-      var url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
-      if (!RE.test(url)) return origFetch.apply(this, arguments);
-      post({ ks_host: 'load', phase: 'start', loaded: 0, total: null, ok: true });
-      var finished = false;
-      function finish(ok) { if (finished) return; finished = true; postEnd(ok); }
-      return origFetch.apply(this, arguments).then(function (res) {
-        if (!res || !res.ok) { finish(false); return res; }
-        try {
-          if (res.body && typeof res.body.getReader === 'function' && typeof ReadableStream === 'function' && typeof Response === 'function') {
-            var reader = res.body.getReader();
-            var cl = res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : 0;
-            var total = Number.isFinite(cl) && cl > 0 ? cl : null;
-            var loaded = 0, last = 0;
-            var stream = new ReadableStream({
-              pull: function (ctrl) {
-                return reader.read().then(function (chunk) {
-                  if (chunk.done) { ctrl.close(); finish(true); return; }
-                  if (chunk.value) {
-                    loaded += chunk.value.byteLength || chunk.value.length || 0;
-                    var now = Date.now();
-                    if (now - last >= 150) {
-                      last = now;
-                      post({ ks_host: 'load', phase: 'progress', loaded: loaded, total: total, ok: true });
-                    }
-                    ctrl.enqueue(chunk.value);
-                  }
-                }, function (err) { ctrl.error(err); finish(false); throw err; });
-              },
-              cancel: function (reason) { finish(false); return reader.cancel(reason); }
-            });
-            var wrapped = new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers });
-            try { Object.defineProperty(wrapped, 'url', { value: res.url }); } catch (e) {}
-            return wrapped;
-          }
-        } catch (e) {}
-        finish(true);
-        return res;
-      }, function (err) { finish(false); throw err; });
-    };
-  }
-})();
-true;
-`;
 
 const POST_FN =
   'function(o){if(window.ReactNativeWebView)window.ReactNativeWebView.postMessage(JSON.stringify(o));}';

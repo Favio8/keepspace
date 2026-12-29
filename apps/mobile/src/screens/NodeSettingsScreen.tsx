@@ -44,9 +44,9 @@ import {
   testAndSaveConnection,
   unpair,
 } from '../services/nodeService';
-import { bumpVault, resolveMetadata, deleteSpace, deleteSpaceAssets, downloadSpace, syncAll, syncStore } from '../services/syncService';
+import { bumpVault, resolveLegacyDeletes, resolveMetadata, deleteSpace, deleteSpaceAssets, downloadSpace, syncAll, syncStore } from '../services/syncService';
 import { useStore } from '../state/store';
-import { dirtySpaceIds, listPendingSync } from '../storage/database';
+import { dirtySpaceIds, listPendingSync, oldDeletionSpaces } from '../storage/database';
 import { listCachedSpaces } from '../storage/localVault';
 import { colors, mono, radius, shadow, spacing, TOUCH_MIN, type } from '../theme/tokens';
 import type { EndpointKind, NodeEndpoint } from '../types/contracts';
@@ -161,6 +161,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const [manualOpen, setManualOpen] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [legacyDeletes,setLegacyDeletes] = useState<string[]>([]);
   const [metadataIds, setMetadataIds] = useState<string[]>([]);
   const [cache, setCache] = useState<CachedSpaceInfo[]>([]);
   const [pending, setPending] = useState({ rows: 0, spaces: 0 });
@@ -207,6 +208,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     try {
       // One walk of the vault: the total is the sum of the per-space sizes.
       const [list, rows, dirty] = await Promise.all([listCachedSpaces(), listPendingSync(), dirtySpaceIds()]);
+      setLegacyDeletes(await oldDeletionSpaces());
       setCache(list.sort((a, b) => b.sizeBytes - a.sizeBytes));
       setMetadataIds(rows.filter(r => r.kind !== 'pins').map(r => r.spaceId));
       setPending({ rows: rows.length, spaces: dirty.size });
@@ -326,7 +328,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const clearAssets = (item: CachedSpaceInfo): void => {
     Alert.alert(
       `清除「${item.title}」的离线缓存？`,
-      '将删除手机上的 3D 模型和环境音以释放空间；封面、记忆锚点与照片会保留，可随时重新下载。',
+      '核实电脑副本后将移除手机上的模型和环境音，保留封面、锚点与照片。之后点开空间才会重新下载。',
       [
         { text: '取消', style: 'cancel' },
         {
@@ -339,6 +341,8 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                 const freed = await deleteSpaceAssets(item.id);
                 bumpVault();
                 showToast(`已释放 ${formatBytes(freed)}`, { detail: item.title });
+              } catch (e) {
+                showToast("未清除缓存", {tone:"warn", detail:toApiError(e).message});
               } finally {
                 setBusyId(null);
                 void reloadCache();
@@ -357,7 +361,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     }
     Alert.alert(
       '清除全部离线缓存？',
-      `将删除 ${clearable} 个空间的 3D 模型和环境音；封面、记忆锚点与照片会保留，连上节点后可重新下载。`,
+      `检查 ${clearable} 个空间，仅移除电脑已完整保存的模型和环境音。待同步及无法确认的空间会保留。`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -368,12 +372,13 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               setClearingAll(true);
               let freed = 0;
               try {
+                let kept = 0;
                 for (const c of cache) {
                   if (!c.hasSplat) continue;
-                  freed += await deleteSpaceAssets(c.id);
+                  try { freed += await deleteSpaceAssets(c.id); } catch { kept++; }
                 }
                 bumpVault();
-                showToast(`已释放 ${formatBytes(freed)}`, { tone: 'success', detail: `${clearable} 个空间 · 封面与锚点已保留` });
+                showToast(`已释放 ${formatBytes(freed)}`, { tone: kept ? 'warn' : 'success', detail: `已清除 ${clearable-kept} 个，保留 ${kept} 个` });
               } catch (e) {
                 showToast('清除未全部完成', { tone: 'warn', detail: e instanceof Error ? e.message : String(e) });
               } finally {
@@ -387,11 +392,11 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     );
   };
 
-  const runDelete = async (item: CachedSpaceInfo, remote: boolean): Promise<void> => {
+  const runDelete = async (item: CachedSpaceInfo, remote: boolean, purgeOriginal = false): Promise<void> => {
     setBusyId(item.id);
     try {
-      await deleteSpace(item.id, { remote });
-      showToast(remote ? '已从手机和电脑节点删除' : '已从手机删除', { tone: 'success', detail: item.title });
+      await deleteSpace(item.id, { remote,purgeOriginal });
+      showToast(remote ? (purgeOriginal ? '空间与原片已删除' : '空间已删除，原片可在电脑恢复') : '已从手机删除', { tone: 'success', detail: item.title });
     } catch (e) {
       const err = toApiError(e);
       if (err.code === 'ERR_SPACE_BUSY') {
@@ -414,10 +419,14 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         text: '同时从电脑删除',
         style: 'destructive',
         onPress: () =>
-          // Second, explicit confirmation: the node copy (raw video, model, pins, photos) is gone for good.
-          Alert.alert('永久删除电脑上的空间？', '节点上的原始视频、3D 模型、记忆锚点和照片都会被删除，无法恢复。', [
-            { text: '取消', style: 'cancel' },
-            { text: '永久删除', style: 'destructive', onPress: () => void runDelete(item, true) },
+          Alert.alert('从手机和电脑删除空间？', '将删除模型、锚点、照片和未同步内容。建议保留原片，之后可在电脑重新生成。', [
+            {text:'取消',style:'cancel'},
+            {text:'删除空间并保留原片',onPress:()=>void runDelete(item,true)},
+            {text:'连同原片删除',style:'destructive',onPress:()=>Alert.alert('永久删除电脑原片？',
+              '此操作无法撤销，独立备份与其他设备上的副本不受影响。',[
+                {text:'取消',style:'cancel'},
+                {text:'永久删除',style:'destructive',onPress:()=>void runDelete(item,true,true)},
+              ])},
           ]),
       });
     }
@@ -427,14 +436,20 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       onPress: () => void runDelete(item, false),
     });
     const body = canRemote
-      ? '「仅删除手机副本」不影响电脑节点，下次同步会重新出现；「同时从电脑删除」会永久移除这个空间。'
+      ? '仅删除手机副本也会丢弃未同步修改。电脑上的原片可在下一步选择保留。'
       : onNode
         ? '只删除手机上的副本（含未同步的修改）。节点当前离线，电脑上的空间不受影响，下次同步会重新出现。'
         : '这个空间只保存在手机上，删除后无法恢复（含记忆锚点与照片）。';
     Alert.alert(`删除「${item.title}」？`, body, buttons);
   };
 
-  const redownload = async (item: CachedSpaceInfo): Promise<void> => {
+  const redownload = async (item: CachedSpaceInfo, confirmed = false): Promise<void> => {
+    if (!confirmed) {
+      Alert.alert('用电脑版本替换本机缓存？','如果电脑使用了较早的备份，手机上的新版可能被替换。需要时请先导出。',[
+        {text:'取消',style:'cancel'},{text:'重新下载',onPress:()=>void redownload(item,true)},
+      ]);
+      return;
+    }
     const client = getClient();
     if (!client || !isOnline()) {
       showToast('需要连接节点才能下载', { detail: '请检查 Wi-Fi 或 Tailscale' });
@@ -767,6 +782,15 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                     </View>
                   ) : (
                     <>
+                      {online && legacyDeletes.includes(c.id) && <SmallBtn icon="git-merge-outline"
+                        a11yLabel="确认旧版离线删除" onPress={() => {
+                          const choose = (remove: boolean) => void resolveLegacyDeletes(c.id,remove)
+                            .then(reloadCache).catch(e=>Alert.alert('同步失败',String(e)));
+                          Alert.alert('确认旧版离线删除','旧版未保存删除前的内容，电脑可能有更新。选择是否继续删除这些锚点。',[
+                            {text:'取消',style:'cancel'},{text:'保留电脑版',onPress:()=>choose(false)},
+                            {text:'确认删除',style:'destructive',onPress:()=>choose(true)},
+                          ]);
+                        }} />}
                       {online && metadataIds.includes(c.id) && <SmallBtn icon="git-compare-outline"
                         a11yLabel="选择标题和视角版本" onPress={() => {
                           const choose = (local: boolean) => void resolveMetadata(c.id, local).catch(e => Alert.alert('同步失败', String(e)));
@@ -806,7 +830,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                   一键清除全部缓存{clearable > 0 ? `（${clearable} 个模型）` : ''}
                 </Text>
               </Pressable>
-              <Text style={styles.cacheNote}>清除只会删掉手机上的 3D 模型和环境音，封面、记忆锚点和照片都会保留，随时可以重新下载。</Text>
+              <Text style={styles.cacheNote}>清除前会核对电脑副本。清除后暂停自动下载，点开空间可重新缓存。</Text>
             </>
           )}
         </Section>

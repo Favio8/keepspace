@@ -54,6 +54,11 @@ export interface MemoryPin {
 
 export interface Manifest {
   revision?: number;
+  snapshot_id?: string;
+  /** Local-only, kept outside the format's 100 active pins. */
+  pending_pins?: MemoryPin[];
+  cached_assets?: Partial<Record<'splat'|'cover'|'ambient_audio', string>>;
+  mobile_copy?: {sha256:string; count:number};
   model_version?: string | null;
   coordinate_frame_id?: string | null;
   publication?: 'preview' | 'final';
@@ -281,6 +286,7 @@ export interface JobCancelResponse {
 
 export interface SpaceSummary {
   revision?: number;
+  snapshot_id?: string;
   model_version?: string | null;
   id: string;
   title: string;
@@ -307,6 +313,10 @@ export interface SpaceUrls {
 }
 
 export interface SpaceDetail extends Manifest {
+  applied_changes?: Record<string, PinReceipt>;
+  raw_sha256?: string | null;
+  capture_id?: string | null;
+  completed_job_id?: string | null;
   has_raw_video: boolean;
   urls: SpaceUrls;
 }
@@ -318,9 +328,22 @@ export interface SpacePatchRequest {
   initial_camera?: CameraPose;
 }
 
+export interface PinReceipt {
+  pin_id: string;
+  outcome: 'applied' | 'deleted' | 'conflict' | 'kept_remote';
+}
+
+export interface PinOperation {
+  id: string;
+  operation_id: string;
+  source_frame: string;
+  before: MemoryPin | null;
+  after: MemoryPin | null;
+}
+
 export interface PinsPatchRequest {
   base_revision: number;
-  changes: { id: string; source_frame?: string; before: MemoryPin | null; after: MemoryPin | null }[];
+  changes: PinOperation[];
 }
 
 export interface AttachmentUploadResponse {
@@ -361,6 +384,8 @@ export type ViewerMode = 'orbit' | 'pin' | 'clean';
 export type SplatFormat = 'ply' | 'spz' | 'splat';
 
 export interface LoadSpacePayload {
+  requestId?: string;
+  coordinateFrame?: string | null;
   spaceId: string;
   splatUrl: string;
   /** Optional base64-encoded splat binary for strict offline Android WebView environments */
@@ -420,6 +445,7 @@ export type BridgeErrorCode =
   | 'ERR_INVALID_MESSAGE';
 
 export interface ErrorPayload {
+  requestId?: string;
   code: BridgeErrorCode;
   message: string;
   recoverable: boolean;
@@ -437,6 +463,8 @@ export type HostToViewerMessage =
     };
 
 export type ViewerToHostMessage =
+  | { protocol: BridgeProtocolVersion; type: 'MODEL_LOADED'; payload: {spaceId:string;requestId:string}; timestamp:number }
+  | { protocol: BridgeProtocolVersion; type: 'FIRST_FRAME'; payload: {spaceId:string;requestId:string}; timestamp:number }
   | { protocol: BridgeProtocolVersion; type: 'READY'; payload: ReadyPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: 'PIN_PLACED'; payload: PinPlacedPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: 'PIN_SELECTED'; payload: PinSelectedPayload; timestamp: number }

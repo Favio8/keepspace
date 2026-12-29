@@ -1,6 +1,6 @@
 /**
  * 3:4 rounded gallery card: cover (local vault file first), bottom gradient scrim with title,
- * date, location micro-tag, pin-count badge and offline/cloud indicator. No engine/quality jargon
+ * date, location micro-tag, pin-count badge and local availability. No engine/quality jargon
  * on the cover. Optional gyro parallax.
  * While its splat is being downloaded on demand, the card shows the live % and taps cancel.
  */
@@ -58,6 +58,7 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
   };
   const pct = typeof progress === 'number' ? Math.round(progress * 100) : null;
   const deferred = !item.cached && !!item.remoteSplatBytes;
+  const drafts = item.manifest?.pending_pins?.length ?? 0;
 
   return (
     <Animated.View style={[styles.card, { width, height, transform: [{ scale }] }]}>
@@ -94,12 +95,13 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
         <View style={styles.topRow}>
           <View style={[styles.chip, styles.chipMain, !item.cached && styles.chipCloud]}>
             <Ionicons
-              name={item.cached ? 'cloud-done-outline' : deferred ? 'download-outline' : 'cloud-outline'}
+              name={item.cached ? 'checkmark-circle-outline' : 'download-outline'}
               size={11}
               color={item.cached ? colors.onDark : deferred ? colors.amber : colors.onDarkMuted}
             />
             <Text style={styles.chipText} numberOfLines={1}>
-              {item.cached ? '离线' : deferred ? `下载 · ${formatBytesCompact(item.remoteSplatBytes ?? 0)}` : '云端'}
+              {item.rollback ? '备份有差异' : item.cached && item.updateAvailable ? '可更新' :
+                item.cached ? '离线' : deferred ? `下载 · ${formatBytesCompact(item.remoteSplatBytes ?? 0)}` : '未下载'}
             </Text>
           </View>
           <View style={styles.topRight}>
@@ -111,7 +113,7 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
               <View style={[styles.chip, styles.chipDirty]}>
                 <View style={styles.dirtyDot} />
                 <Text style={styles.chipText} numberOfLines={1}>
-                  待同步
+                  {drafts ? `草稿 ${drafts}` : '待同步'}
                 </Text>
               </View>
             ) : null}

@@ -10,7 +10,7 @@
 import { InteractionManager } from 'react-native';
 
 import { getDb } from '../storage/database';
-import { ensureDir, vaultRoot } from '../storage/localVault';
+import { ensureDir, recoverEdits, vaultRoot } from '../storage/localVault';
 import { ensureOfflineViewer } from '../viewer/offlineViewerHtml';
 import { initNodeService } from './nodeService';
 import { initSyncService } from './syncService';
@@ -23,6 +23,7 @@ export function bootstrap(): Promise<void> {
     booting = (async () => {
       await getDb();
       await ensureDir(vaultRoot());
+      await recoverEdits();
       await initUploadQueue();
       initSyncService();
       await initNodeService();

@@ -40,7 +40,8 @@ const UPLOAD_LABEL: Record<UploadTaskStatus, string> = {
   uploading: '上传中',
   paused: '已暂停',
   completing: '正在保存',
-  completed: '已提交生成',
+  completed: '已归档 · 正在等待正式模型',
+  retained: '手机原片已保留',
   failed: '上传失败',
   cancelled: '已取消',
 };
@@ -119,7 +120,7 @@ function UploadCard({
   const remoteHold = s === 'paused' && task.error === REMOTE_HOLD;
   /** Waiting on the network (not a user pause, not remote Wi-Fi hold, not a failure). */
   const netPaused = s === 'paused' && !manual && !remoteHold;
-  const waitingForPair = !paired && s !== 'failed' && s !== 'completed' && !manual;
+  const waitingForPair = !paired && s !== 'failed' && s !== 'completed' && s !== 'retained' && !manual;
   const statusText = waitingForPair
     ? '尚未配对电脑 · 录像已安全保存在手机'
     : remoteHold
@@ -213,7 +214,7 @@ function UploadCard({
           {canResume ? (
             <IconAction icon="play" label="继续" tone="primary" onPress={() => void resumeTask(task.id)} />
           ) : null}
-          {(s === 'failed' || s === 'paused') && (
+          {(s === 'failed' || s === 'paused' || s === 'retained') && (
             <IconAction icon="share-outline" label="导出原片" tone="primary" onPress={() =>
               void shareAsync(task.fileUri, { mimeType: 'video/mp4' }).catch(() => showToast('导出失败', { tone: 'warn' }))} />
           )}

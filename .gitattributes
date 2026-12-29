@@ -1,0 +1,4 @@
+# The offline viewer's on-disk bytes must agree with embeddedViewerMeta.ts.
+apps/mobile/assets/viewer/embed.html text eol=lf
+apps/mobile/assets/viewer/embeddedViewerMeta.ts text eol=lf
+start.sh text eol=lf

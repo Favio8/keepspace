@@ -375,7 +375,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
         recordingRef.current = false;
         return;
       }
-      if (Number.isFinite(freeBytes) && freeBytes > 0) {
+      if (Number.isFinite(freeBytes) && freeBytes >= 0) {
         if (freeBytes < MIN_RECORD_DISK_BYTES) {
           recordingRef.current = false;
           showToast('手机存储空间严重不足', { tone: 'error', detail: '请先清理至少 500 MB 空间后再录制' });
@@ -392,6 +392,10 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     } catch {
       // Storage query unsupported on this device; continue recording.
     }
+    if (!mountedRef.current || stopRequested.current && AppState.currentState !== 'active') {
+      recordingRef.current = false;
+      return;
+    }
     stopRequested.current = false;
     const at = new Date();
     startRef.current = { at, ms: Date.now() };
@@ -406,16 +410,21 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     setRecording(true);
     try {
       const video = await cam.recordAsync({ maxDuration: MAX_SEC });
-      const uri = video?.uri ? await persistTake(video.uri).catch(() => video.uri) : null;
+      const ended = Date.now();
+      let temporary = false;
+      const uri = video?.uri ? await persistTake(video.uri).catch(() => {
+        temporary = true;
+        return video.uri;
+      }) : null;
       if (!mountedRef.current) {
         return;
       }
       const s = startRef.current;
-      const durationSec = s ? Math.min(MAX_SEC, (Date.now() - s.ms) / 1000) : 0;
+      const durationSec = s ? Math.min(MAX_SEC, Math.max(0,ended - s.ms) / 1000) : 0;
       if (uri) {
         // Unmount CameraView while PostCaptureModal is open to save battery & camera thermal load.
         setReady(false);
-        setResult({ uri, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
+        setResult({ uri, temporary, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
       } else {
         showToast('未能保存录像，请重试', { tone: 'warn' });
       }
