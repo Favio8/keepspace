@@ -21,40 +21,46 @@ English · **[简体中文](README.zh-CN.md)**
 
 **KeepSpace** turns a short handheld phone video into a walk-through 3D memory you own forever — your college dorm before graduation, a lab before moving out, or a street corner from a trip. Your PC reconstructs and archives each space in an open folder format; your phone syncs compact `.spz` scenes for instant offline viewing, ambient soundscapes, and 3D Memory Pins.
 
-## Download KeepSpace 1.0.0 Preview 1
+## Download KeepSpace 1.0.0 Preview 2
+
+Install both Preview 2 builds together. Both apps still display `1.0.0`. Look for `preview.2` in the filenames.
 
 | Platform | Download | Signing |
 | --- | --- | --- |
-| Windows x64 | [Windows installer (.exe, 25.25 MiB)][windows-installer] | Unsigned |
-| Android | [Test APK (86.16 MiB)][android-apk] | Signed with an Android debug certificate |
+| Windows x64 | [Windows installer (.exe, 22.93 MiB)][windows-installer] | Unsigned |
+| Android 7.0+ (API 24) | [Android test APK (94.12 MiB)][android-apk] | Android debug certificate |
 
-[Release notes and SHA-256 checksums](https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.1)
+[Release notes][preview-release] · [Download SHA-256 checksums][checksums] · [30 fixes and verification results (中文)](docs/INTEGRITY.zh-CN.md)
 
-[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_x64-setup.exe
-[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_Android-test.apk
+**On first run**, start KeepSpace on Windows, open **Phone Pairing & Remote Access** and scan the QR code with the Android app. The installer includes the Worker and a demo room. To reconstruct your own footage, [configure a reconstruction engine](#3dgs-reconstruction-engines).
+
+[preview-release]: https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.2
+[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/KeepSpace_1.0.0-preview.2_x64-setup.exe
+[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/KeepSpace_1.0.0-preview.2_Android-test.apk
+[checksums]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/SHA256SUMS.txt
 
 ## Upgrading and recovery
 
-These instructions describe the current source tree. The Preview 1 download links above still point to the earlier release. See the [30-item verification record (Chinese)](docs/INTEGRITY.zh-CN.md).
+**Before upgrading**, sync pending edits and export recordings you need to keep. Quit KeepSpace from the Windows tray and back up the entire Vault and data directory, including `vault/_captures/`, `vault/_receipts/` and `data/recordings/`. Update the PC first, then install the APK over the existing app. The two public preview APKs use the same package name and signing certificate. If Android reports a signature mismatch, keep the old installation until all local work is safe. Uninstalling can remove unsynced edits and drafts.
 
-- The phone keeps its recording until the Worker verifies both a final model and the matching archived original. Cancelled or failed jobs leave an exportable recording on the phone.
-- Removing a space retains the original by default. Permanent removal is a separate choice. Cleared phone caches stay cleared until you request a download.
-- Pins above the 100-pin limit remain in the local draft list. Review legacy offline deletions in node settings. Export any newer local work before accepting a restored backup.
-- Keep the data and Vault directories separate. The [installed desktop template](apps/desktop/standalone.env.example) uses paths relative to the user data directory.
+Preview 2 reads existing albums and migrates the mobile database to version 5. Older clients may reject the added manifest fields. Keep the pre-upgrade backup for rollback.
 
-Update the desktop and phone together. Existing albums remain readable. Strict older clients require an upgrade to accept the added metadata fields. Stop the Worker and back up the entire vault and data directory first. Pending recordings can live under `vault/_captures/` or the legacy `data/recordings/`.
+- **Your phone keeps the recording** until the PC verifies both the final model and the matching original. Use the desktop sidebar to retry interrupted reconstructions. Removing a space keeps the original by default. Restoring deleted notes, photos or model history requires a full backup.
+- **Offline edits to separate pin fields merge.** Conflicting edits get their own copy. Extra pins stay as drafts on the phone when all 100 slots are taken. Free a slot on either device, sync and move the draft into the space from the pin list. Review older pending deletions in node settings.
+- **Models and pins switch together.** Until the new model is ready, the phone displays the previous scene and its pins. Large models have a smaller phone copy available on demand. After clearing a model, tap its card to download it again. Export newer local work before accepting a restored PC backup.
+- **Keep the data and Vault directories separate.** Neither directory may contain the other. The [installed desktop template](apps/desktop/standalone.env.example) resolves relative paths under the user data directory. Changing a path does not move existing files.
 
-The desktop sidebar lists recoverable captures. Open the reconstruction drawer for version history and the pin list to place unmatched pins. Long-press a phone gallery card to rename a space offline or export a portable ZIP without the raw video and precise location fields. Check photos and notes before sharing. Cloud training is opt-in and can use paid GPU quota.
+Long-press a gallery card to rename a space offline or share a ZIP of the phone copy. The ZIP omits raw video and precise location fields. Resolve drafts first and check the photos and notes before sharing.
 
 [Archive and backup guide](docs/VAULT_SPEC.md) · [API contracts](docs/CONTRACTS.md) · [Reliability checks (中文)](docs/RELIABILITY.zh-CN.md)
 
 ## Why KeepSpace?
 
-- **Built to Last a Decade (Vault-First, Zero Lock-In)** — Every memory lives in its own plain directory (`vault/{id}/`) containing `manifest.json`, standard Niantic **SPZ v3** / `.ply` splats, `ambient.m4a`, `cover.jpg`, `attachments/`, and original `raw/` footage. Delete the SQLite database and restart: 100% of your album is automatically rediscovered from disk.
+- **Your album lives in ordinary folders.** Each published space has a `vault/{id}/manifest.json` with references to its model, cover, audio, photos and original footage. The Worker can rediscover published spaces from these files if the queue database is lost.
 - **Photorealistic 3DGS Without a $2,000 GPU** — Reconstructs natively on everyday Windows laptops with **Intel integrated graphics** via `BrushEngine` (WebGPU/DX12/Vulkan), or accelerates on optional **Colab GPU (`gsplat` A100/L4/T4)**. Full **SH0–SH3** view-dependent lighting, **RGBA16F HDR** WebGL2 rendering, progressive preview, and automatic blur/SfM circuit-breakers.
-- **25 MB Zero-Dependency Windows Desktop App** — Powered by **Tauri v2 (Rust)** with a bundled, relocatable CPython 3.12 runtime, custom frameless Warm Gallery titlebar, system tray residence, unified `HKCU\...\Run` silent autostart, and graceful shutdown that safely cleans up active jobs.
+- **Windows desktop app** — Tauri v2 bundles the Worker and CPython 3.12. The desktop app reports recovery progress during startup and can keep the node running in the system tray.
 - **Pocket Offline 3D Album + Smart Remote Access** — Android/Tablet companion app with guided capture (gyroscope shake indicator + ambient audio toggle), 5 MiB SHA-256 resumable chunked uploads, offline 3D walkthroughs with **Memory Pins** & volumetric sway, and automatic multi-endpoint failover across **USB / LAN / Tailscale / Cloudflare HTTPS Tunnel**.
-- **Future-Proof Re-Reconstruction** — Original recordings are preserved in `raw/` (and kept safely on disk even if a reconstruction fails). Upgrade your hardware or algorithm years later and re-reconstruct any space in one click while keeping all your notes and photos intact.
+- **Rebuild from the original recording.** Choose a model from version history or run reconstruction again. Notes and photos stay attached to the space. If the new model cannot be aligned, the pin list shows which positions need to be set again.
 
 ---
 
@@ -152,7 +158,9 @@ KeepSpace isolates reconstruction behind a clean engine interface so you can sta
 
 ### Enable Local 3DGS on Windows (`BrushEngine`, No NVIDIA CUDA Needed)
 
-One-command automated installer (downloads FFmpeg, COLMAP no-CUDA CPU, and `ArthurBrussee/brush` WebGPU):
+**Windows installer users** can set `RECONSTRUCTION_ENGINE=brush` and the full executable paths for `FFMPEG_PATH`, `COLMAP_PATH` and `BRUSH_PATH` in `%LOCALAPPDATA%\KeepSpace\.env` after installing the tools. Restart the node to apply the configuration.
+
+**Source users** can run this script from the repository root to install FFmpeg, COLMAP and Brush and update the repository's `.env`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install_engines.ps1
@@ -163,8 +171,8 @@ Defaults for the balanced preset: **80 frames**, **1280 px** long edge, **500k m
 ### Enable Optional Cloud GPU (`gsplat` via Colab WSL)
 
 1. Install local FFmpeg, COLMAP, and WSL 2 with `google-colab-cli` (`colab version` & `colab sessions`).
-2. Set `RECONSTRUCTION_ENGINE=gsplat` and `COLAB_ENABLED=true` in `.env` (default `COLAB_GPU=A100`, auto-fallback to `L4`/`T4`, detached execution with automatic lease recovery and 32 s graceful stop on quit).
-3. Always quit via tray **"退出 KeepSpace"** so active cloud sessions stop cleanly; if a machine loses power mid-job, run `colab sessions` in WSL or relaunch KeepSpace to trigger automatic lease recovery.
+2. Set `COLAB_ENABLED=true` in the node's `.env` and restart the node. Explicitly choose cloud training for each upload, retry or reconstruction. This sends selected frames and sparse points to Colab and can consume paid GPU quota.
+3. Quit via the tray menu **退出 KeepSpace**. If a job is interrupted, check `colab sessions` in WSL to confirm that the session has stopped.
 
 ---
 
@@ -239,7 +247,7 @@ keepspace/
 
 ## Developer Build & Verification
 
-### 1. Build the Standalone Windows NSIS Installer (Option 2)
+### 1. Build the Standalone Windows NSIS Installer
 
 ```powershell
 # Prepare clean Python 3.12 runtime
@@ -253,16 +261,18 @@ npm --prefix apps/desktop ci
 npm --prefix apps/desktop run build
 ```
 
-Output: `apps/desktop/src-tauri/target/release/bundle/nsis/KeepSpace_1.0.0_x64-setup.exe` (~25 MB).
+The installer is written to `apps/desktop/src-tauri/target/release/bundle/nsis/KeepSpace_1.0.0_x64-setup.exe`. The release filename includes the preview number.
 
-### 2. Sync Embedded 3D Viewer & Build Android App
+### 2. Sync the Embedded 3D Viewer and Run the Android App
 
 ```powershell
 npm --prefix packages/viewer run build:embed
 npm --prefix packages/viewer run sync:mobile
 
-# Run on USB-connected Android device or build release APK
-cd apps/mobile && npm install && npx expo start --android
+# Launch the development app on a USB-connected device or emulator
+cd apps/mobile
+npm ci
+npx expo start --android
 ```
 
 ### 3. Full Automated Verification Suite

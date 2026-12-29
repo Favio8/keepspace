@@ -21,41 +21,46 @@
 
 **KeepSpace** 把手机随手拍摄的一段环绕视频，重建成可以自由漫游、永久归你所有的 3D 空间记忆——无论是毕业前最后一晚的寝室、搬离前的实验室，还是旅途转角的小店。电脑负责重建与开放归档，手机自动缓存几 MB 的 `.spz` 模型，离线或飞行模式也能秒开漫游、聆听环境声并留下 3D 记忆锚点。
 
-## 下载 KeepSpace 1.0.0 预览版 1
+## 下载 KeepSpace 1.0.0 预览版 2
+
+请配套安装预览版 2 的电脑端和手机端。应用内仍显示 `1.0.0`，下载安装时请认准文件名中的 `preview.2`。
 
 | 平台 | 直接下载 | 签名状态 |
 | --- | --- | --- |
-| Windows x64 | [Windows 安装包（EXE，25.25 MiB）][windows-installer] | 未签名 |
-| Android | [安卓测试版（APK，86.16 MiB）][android-apk] | 使用 Android 调试证书签名 |
+| Windows x64 | [Windows 安装包（EXE，22.93 MiB）][windows-installer] | 未签名 |
+| Android 7.0 及以上（API 24） | [安卓测试包（APK，94.12 MiB）][android-apk] | Android 调试证书签名 |
 
-[查看发布说明和 SHA-256 校验值](https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.1)
+[发布说明][preview-release] · [下载 SHA-256 校验文件][checksums] · [30 项修复与验收记录](docs/INTEGRITY.zh-CN.md)
 
-[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_x64-setup.exe
-[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.1/KeepSpace_1.0.0_Android-test.apk
+**首次使用**请在 Windows 上启动 KeepSpace，打开「手机配对与出门远程」，用安卓端扫码连接。安装包内置计算节点和演示空间。要重建自己拍摄的视频，请先[配置重建引擎](#3dgs-重建算力引擎)。
+
+[preview-release]: https://github.com/Favio8/keepspace/releases/tag/v1.0.0-preview.2
+[windows-installer]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/KeepSpace_1.0.0-preview.2_x64-setup.exe
+[android-apk]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/KeepSpace_1.0.0-preview.2_Android-test.apk
+[checksums]: https://github.com/Favio8/keepspace/releases/download/v1.0.0-preview.2/SHA256SUMS.txt
 
 ## 升级与恢复
 
-本节适用于当前源码。上面的预览版 1 下载链接仍指向历史发行包。本轮改动见 [30 项修复和验证记录](docs/INTEGRITY.zh-CN.md)。
+**升级前**请先同步手机上的修改，导出需要保留的录像，再从 Windows 托盘退出 KeepSpace，独立备份完整相册和数据目录，包括 `vault/_captures/`、`vault/_receipts/` 和 `data/recordings/`。先更新电脑端，再用 APK 覆盖安装手机端。两版公开测试包的包名和签名证书一致。若 Android 提示签名不匹配，请保留旧应用，直接卸载可能清除未同步的编辑和草稿。
 
-请一起更新电脑与手机。旧版空间可直接读取。新版本会写入额外字段，严格校验旧格式的程序需要同步升级。升级前请停止节点，独立备份整个相册和数据目录。未完成的原片可能保存在 `vault/_captures/` 或旧版 `data/recordings/`。
+预览版 2 可以读取现有相册，手机数据库会升级到版本 5。部分旧客户端可能无法读取新增的清单字段，请保留升级前的备份以便回退。
 
-- 在电脑侧栏的「待恢复原片」重试中断的计算。进入「重新生成」可恢复模型历史版本。若相机轨迹无法可靠对齐，打开「锚点列表」，选择「待定位」并点选新位置。
-- 手机长按相册卡片，可离线重命名或导出 ZIP 分享包。分享前检查锚点文字和照片内容。原片和精确位置字段不会打包。
-- 默认关闭 Colab。主动选择云端训练会发送抽帧图片及稀疏点云，可能消耗付费配额。异常退出后请核对会话状态。
-- 手机在电脑确认原片并成功发布正式模型后才自动清理录像。失败或取消时可以导出原片。删除电脑空间默认保留原片，彻底删除需要单独确认。
-- 手机每个空间显示最多 100 个锚点。新增内容超限时请打开「锚点列表」处理草稿。旧版未同步的删除操作可能需要在「节点与设置」中确认。
-- 电脑恢复旧备份后，手机保留本机副本。请先导出需要保留的内容，再在「节点与设置」中选择重下。手动清除缓存后，须再次点开空间才会下载模型。
-- 源码和安装版使用不同的路径基准。安装版请参考 [专用配置模板](apps/desktop/standalone.env.example)。相册目录和任务数据目录必须彼此独立。
+- **手机会保留录像**，直到电脑核实正式模型和对应原片。重建中断时可在电脑侧栏的「待恢复原片」中重试。删除空间默认保留原片。恢复已删除的笔记、照片和历史模型需要完整备份。
+- **离线编辑按字段合并**，冲突内容另存副本。空间达到 100 个锚点后，新增内容留在手机草稿里。在任一端腾出位置并同步后，可在「锚点列表」中移入草稿。旧版未同步的删除可在「节点与设置」中确认。
+- **模型和锚点一起切换。** 新模型准备好之前，手机继续显示旧模型和它对应的锚点。大模型可按需下载手机副本。手动清除模型后，点开空间可重新下载。电脑恢复旧备份时，请先导出需要保留的本机内容，再确认重下。
+- **相册目录和任务数据目录必须彼此独立**，不能相互嵌套。安装版的[专用配置模板](apps/desktop/standalone.env.example)以用户数据目录为相对路径基准。修改路径不会自动搬迁文件。
+
+长按相册卡片可离线重命名空间，或把手机副本导出为 ZIP。分享包会排除原片和精确位置字段。请先处理待同步草稿，并在分享前检查照片和笔记。
 
 [归档与备份说明](docs/VAULT_SPEC.md) · [跨端接口](docs/CONTRACTS.md) · [34 项整改与验收记录](docs/RELIABILITY.zh-CN.md)
 
 ## 为什么选择 KeepSpace？
 
-- **十年后依然能打开（Vault-First 零锁死）**：每个空间都是 `vault/{id}/` 下独立自包含的普通文件夹，内含开放 `manifest.json`、标准 Niantic **SPZ v3** / `.ply` 模型、`ambient.m4a` 环境音、封面图、照片附件与原始视频 `raw/`。即便删除 SQLite 数据库重启服务，全部相册也能 100% 自动扫描恢复。
+- **相册保存在普通文件夹里。** 每个已发布的空间都用 `vault/{id}/manifest.json` 记录模型、封面、环境音、照片和原片的路径。即使任务数据库丢失，节点也能从这些文件中重新发现已发布的空间。
 - **不挑显卡的真实 3DGS 重建**：无需昂贵的 NVIDIA 独显——内置 `BrushEngine`（WebGPU/DX12/Vulkan）在普通 Windows **Intel 核显**轻薄本上即可完成真实 3DGS 重建；也支持按需切换 **Colab 云端 GPU（`gsplat` A100/L4/T4）** 极速出图。端到端支持 **SH0–SH3** 视角相关光照、**RGBA16F HDR** WebGL2 渲染、训练中渐进预览与模糊/低配准自动熔断。
-- **25 MB 零依赖 Windows 原生桌面端**：基于 **Tauri v2（Rust）** 构建，安装包内置精简可重定位 CPython 3.12 运行时与 Worker，拥有定制无边框暖画廊标题栏、系统托盘常驻、统一注册表静默自启，以及退出前 32 秒优雅停机（自动安全关闭活跃云端 GPU 任务）。
+- **Windows 桌面端**内置 Worker 和 CPython 3.12 运行时。启动时显示数据恢复进度，关闭窗口后可通过系统托盘保持节点运行。
 - **口袋离线 3D 相册 + 智能多路回连**：Android / 平板客户端内置拍摄引导（陀螺仪防抖提示 + 环境音录制开关）、5 MiB SHA-256 分片断点续传、空间微动展示与 3D 记忆锚点（文字 + 照片），支持 **USB / 局域网 / Tailscale / Cloudflare HTTPS 隧道** 自动故障转移。
-- **保留原始素材，面向未来重算**：原始视频永久留存在 `raw/`（且即使重建失败也会安全保留原片不丢失）。几年后换了更强显卡或更新算法，一键重算即可升级画质，并完整保留你的全部锚点与照片。
+- **从原片重新生成空间。** 可以恢复历史模型，也可用原片重新训练。笔记和照片保留在空间中。如果新模型无法可靠对齐，「锚点列表」会标记需要重新定位的锚点。
 
 ---
 
@@ -151,7 +156,11 @@ KeepSpace 采用插件化引擎架构，从零硬件秒级演示到核显本地�
 | **`brush`** | Windows Intel 核显 / AMD / NVIDIA（WebGPU/DX12/Vulkan） | 约 10–15 分钟（7,000 步，50 万高斯） | 真实 3DGS、**SH1–SH3**、COLMAP 去畸变、第 1750 步渐进预览、**SPZ v3** 压缩（~4–10× 更小） | 100% 本地 |
 | **`gsplat`** *（可选）* | Google Colab 云端 GPU（**A100 / L4 / T4**，经 WSL CLI） | 约 2–4 分钟（最高 30,000 步） | 旗舰 MCMC 正则化、仿射曝光补偿、**SH3**、留出视角 PSNR 评估 | FFmpeg/COLMAP 在本机完成；仅上传抽帧 JPEG 与稀疏点云*（绝不上传原视频、音频或整个 Vault）* |
 
-### 一键开启 Windows 本地核显重建（`BrushEngine`，免 CUDA）
+### 开启 Windows 本地重建（`BrushEngine`，免 CUDA）
+
+**使用 Windows 安装包时**，请先安装 FFmpeg、COLMAP 和 Brush，在 `%LOCALAPPDATA%\KeepSpace\.env` 中设置 `RECONSTRUCTION_ENGINE=brush`，并将 `FFMPEG_PATH`、`COLMAP_PATH` 和 `BRUSH_PATH` 分别设为可执行文件的完整路径。保存后重启节点。
+
+**使用源码时**，可在仓库根目录运行以下脚本安装工具并更新仓库中的 `.env`。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install_engines.ps1
@@ -162,8 +171,8 @@ powershell -ExecutionPolicy Bypass -File scripts/install_engines.ps1
 ### 开启可选云端加速（`gsplat` via Colab WSL）
 
 1. 在 Windows 安装本地 FFmpeg、COLMAP 与 WSL 2，在目标 WSL 发行版中安装并登录 `google-colab-cli`（确认 `colab version` 与 `colab sessions` 正常）。
-2. 在 `.env` 中设置 `RECONSTRUCTION_ENGINE=gsplat`、`COLAB_ENABLED=true`（默认 `COLAB_GPU=A100`，配额不足自动回退 `L4`/`T4`，支持脱离式训练与自动租约恢复）。
-3. 退出程序请使用托盘菜单**「退出 KeepSpace」**，桌面端会向本机节点发送鉴权优雅停机请求并等待最长达 32 秒完成云端会话停止；如遇断电或网络中断，重启 KeepSpace 或在 WSL 执行 `colab sessions` 即可核对清理。
+2. 在节点的 `.env` 中设置 `COLAB_ENABLED=true` 并重启节点。上传、重试或重新生成时，需为本次任务明确选择云端训练。选中的视频帧和稀疏点云会发送至 Colab，可能消耗付费 GPU 配额。
+3. 请通过托盘菜单「退出 KeepSpace」。若任务异常中断，请在 WSL 执行 `colab sessions`，确认云端会话已经停止。
 
 ---
 
@@ -252,7 +261,7 @@ npm --prefix apps/desktop ci
 npm --prefix apps/desktop run build
 ```
 
-构建产物位于 `apps/desktop/src-tauri/target/release/bundle/nsis/KeepSpace_1.0.0_x64-setup.exe`（约 25 MB）。
+构建产物位于 `apps/desktop/src-tauri/target/release/bundle/nsis/KeepSpace_1.0.0_x64-setup.exe`。发布时会在文件名中加上预览版编号。
 
 ### 2. 同步移动端内嵌查看器与启动 Android 客户端
 
@@ -260,8 +269,10 @@ npm --prefix apps/desktop run build
 npm --prefix packages/viewer run build:embed
 npm --prefix packages/viewer run sync:mobile
 
-# 启动 Expo Android 开发或使用 USB 直连
-cd apps/mobile && npm install && npx expo start --android
+# 在 USB 连接的设备或模拟器上启动开发版
+cd apps/mobile
+npm ci
+npx expo start --android
 ```
 
 ### 3. 运行全栈自动化测试套件
