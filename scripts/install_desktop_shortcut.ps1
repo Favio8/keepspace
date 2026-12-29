@@ -33,7 +33,7 @@ if (-not $Remove) {
         [System.IO.Directory]::CreateDirectory($SettingsDir) | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $SettingsDir 'workspace.txt'), $RepoRoot, [Text.UTF8Encoding]::new($false))
     }
-    $Shell = New-Object -ComObject WScript.Shell
+    $Shell = New-Object -ComObject Shell.Application
 }
 
 function Get-KeepSpaceArguments {
@@ -63,16 +63,32 @@ function Set-KeepSpaceShortcut {
         return
     }
 
-    [System.IO.Directory]::CreateDirectory($Directory) | Out-Null
-    $Link = $Shell.CreateShortcut($Path)
-    $Link.TargetPath = $Target
-    $Link.Arguments = Get-KeepSpaceArguments -Background:$Background
-    $Link.WorkingDirectory = $RepoRoot
-    $Link.Description = 'KeepSpace - 本地优先 3D 空间记忆相册'
-    if (Test-Path -LiteralPath $Icon -PathType Leaf) {
-        $Link.IconLocation = "$Icon,0"
+    $Folder = [System.IO.Directory]::CreateDirectory($Directory).FullName
+    # WScript.Shell converts paths through the system ANSI code page. Create
+    # an empty Shell Link via IPersistFile, then use the Unicode Shell API.
+    # Keep the template out of the Startup folder and its potentially long path.
+    $TempDir = [IO.Path]::GetTempPath()
+    $TempName = '.keepspace-' + [Guid]::NewGuid().ToString('N') + '.lnk'
+    $TempPath = Join-Path $TempDir $TempName
+    try {
+        $ShellLink = [Type]::GetTypeFromCLSID([Guid]'00021401-0000-0000-C000-000000000046')
+        $Blank = [Activator]::CreateInstance($ShellLink)
+        $Save = [Runtime.InteropServices.ComTypes.IPersistFile].GetMethod('Save')
+        $null = $Save.Invoke($Blank, @([string]$TempPath, $true))
+        $Link = $Shell.NameSpace($TempDir).ParseName($TempName).GetLink
+        $Link.Path = $Target
+        $Link.Arguments = Get-KeepSpaceArguments -Background:$Background
+        $Link.WorkingDirectory = $RepoRoot
+        $Link.Description = 'KeepSpace - 本地优先 3D 空间记忆相册'
+        if (Test-Path -LiteralPath $Icon -PathType Leaf) {
+            $Link.SetIconLocation($Icon, 0)
+        }
+        $Link.Save((Join-Path $Folder 'KeepSpace.lnk'))
+    } finally {
+        if (Test-Path -LiteralPath $TempPath -PathType Leaf) {
+            Remove-Item -LiteralPath $TempPath -Force
+        }
     }
-    $Link.Save()
     Write-Host "已创建 $Path"
 }
 

@@ -264,19 +264,26 @@ def test_tray_menu(tmp_path, monkeypatch):
 
 
 def powershell(*args):
-    return subprocess.run(
+    result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
-        check=True, capture_output=True, creationflags=desktop.NO_WINDOW, timeout=30,
-    ).stdout
+        capture_output=True, creationflags=desktop.NO_WINDOW, timeout=30,
+    )
+    if result.returncode:
+        pytest.fail(result.stderr.decode("mbcs", errors="replace") or f"PowerShell exited {result.returncode}")
+    return result.stdout
 
 
 def shortcut_properties(directory):
     # Pass paths through the environment so quotes, spaces and Unicode survive PS 5.1.
     script = """
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-    $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut((Join-Path $env:KS_LINK_TEST_DIR 'KeepSpace.lnk'))
-    $link | Select-Object TargetPath,Arguments,WorkingDirectory,IconLocation,Description | ConvertTo-Json -Compress
+    $ErrorActionPreference = 'Stop'
+    $shell = New-Object -ComObject Shell.Application
+    $link = $shell.NameSpace($env:KS_LINK_TEST_DIR).ParseName('KeepSpace.lnk').GetLink
+    $icon = ''
+    $index = $link.GetIconLocation([ref]$icon)
+    @{TargetPath=$link.Path; Arguments=$link.Arguments; WorkingDirectory=$link.WorkingDirectory;
+      IconLocation="$icon,$index"; Description=$link.Description} | ConvertTo-Json -Compress
     """
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("KS_LINK_TEST_DIR", str(directory))
@@ -284,11 +291,15 @@ def shortcut_properties(directory):
 
 
 @windows
-def test_install_and_remove_shortcuts(tmp_path):
+def test_install_and_remove_shortcuts(tmp_path, monkeypatch):
     from PIL import Image
 
+    # Keep the transient template and every generated link inside the fixture.
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
     # Mirror only the installer inputs. This also tests the icon before branding is built.
-    root = tmp_path / "测试 KeepSpace"
+    # A single legacy Windows code page cannot encode all these characters.
+    root = tmp_path / "测试 مكتب KeepSpace"
     target = root / "apps/worker/.venv/Scripts/pythonw.exe"
     target.parent.mkdir(parents=True)
     target.touch()
@@ -300,7 +311,7 @@ def test_install_and_remove_shortcuts(tmp_path):
     shutil.copyfile(desktop.INSTALLER, installer)
     launch = installer.with_name(SOURCE.name)
     launch.touch()
-    dirs = [tmp_path / name for name in ("Desktop", "Start Menu", "Startup")]
+    dirs = [tmp_path / name for name in ("Desktop 桌面 مكتب", "Start Menu", "Startup")]
     args = ["-File", str(installer), "-DesktopDir", str(dirs[0]), "-StartMenuDir", str(dirs[1]),
             "-StartupDir", str(dirs[2])]
     powershell(*args, "-AutoStart", "-BrowserMode")
@@ -316,6 +327,7 @@ def test_install_and_remove_shortcuts(tmp_path):
     assert shortcut_properties(dirs[0])["Arguments"] == f'"{launch}"'
     powershell(*args, "-Remove")
     assert all(not (d / "KeepSpace.lnk").exists() for d in dirs)
+    assert not list(tmp_path.rglob(".keepspace-*.lnk"))
 
 
 @windows
