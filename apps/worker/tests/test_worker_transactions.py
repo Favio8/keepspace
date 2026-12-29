@@ -73,7 +73,7 @@ def test_failed_job_keeps_verified_video_through_restart(tmp_path, monkeypatch):
 
     def fail(ctx):
         inputs.append(ctx.raw_video_path)
-        (ctx.work_dir / "scratch").write_bytes(b"partial")
+        (ctx.work_dir / "scratch.tmp").write_bytes(b"partial")
         raise job_runner.EngineError("ERR_RECONSTRUCTION_FAILED", "interrupted")
 
     monkeypatch.setattr(job_runner, "get_engine", lambda _: Mock(run=fail))

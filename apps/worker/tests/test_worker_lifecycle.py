@@ -118,8 +118,14 @@ def test_startup_recovers_all_stages_and_sweeps_orphans(tmp_path):
     for job_id in ("QUEUED", "FAILED", "unknown"):
         (jobs / job_id).mkdir(parents=True)
         (jobs / job_id / "input").write_bytes(b"orphan")
+    from app.storage import create_scratch
+    create_scratch(jobs / "known", "job")
+    (jobs / "known/job.log").write_bytes(b"log")
     with worker_client(app):
-        assert list(jobs.iterdir()) == [] and folder.exists()
+        assert not (jobs / "known").exists() and folder.exists()
+        for job_id in ("QUEUED", "FAILED", "unknown"):
+            assert (jobs / job_id / "input").read_bytes() == b"orphan"
+            assert "jobs/" + job_id in app.state.vault.recovery_folders
         assert recording.read_bytes() == b"interrupted recording"
         for status in active:
             row = db.get_job(status)

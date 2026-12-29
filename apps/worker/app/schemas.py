@@ -119,6 +119,12 @@ class MemoryPin(BaseModel):
     created_at: IsoTimestamp
 
 
+class PinReceipt(BaseModel):
+    pin_id: str
+    outcome: Literal["applied", "conflict", "kept_remote", "deleted"]
+    fingerprint: str
+
+
 class SpaceManifest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -128,6 +134,7 @@ class SpaceManifest(BaseModel):
     coordinate_frame_id: str | None = None
     publication: Literal["preview", "final"] = "final"
     unplaced_pins: dict[str, str] = Field(default_factory=dict)
+    pin_receipts: dict[str, PinReceipt] = Field(default_factory=dict)
     model_sha256: str | None = None
     capture_id: str | None = None
     raw_sha256: str | None = None
@@ -140,6 +147,12 @@ class SpaceManifest(BaseModel):
     reconstruction: ReconstructionMeta
     initial_camera: CameraPose
     pins: list[MemoryPin] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_pins(self):
+        if len({p.id for p in self.pins}) != len(self.pins):
+            raise ValueError("Duplicate pin ids. Preserve the original before repairing this manifest.")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +345,7 @@ class JobCancelResponse(BaseModel):
 
 
 class SpaceSummary(BaseModel):
+    snapshot_id: str | None = None
     revision: int = 0
     model_version: str | None = None
     publication: str = "final"
@@ -364,6 +378,9 @@ class SpaceDetail(SpaceManifest):
 
     has_raw_video: bool
     urls: SpaceUrls
+    snapshot_id: str | None = None
+    pin_receipts: dict[str, PinReceipt] = Field(default_factory=dict, exclude=True)
+    applied_changes: dict[str, PinReceipt] = Field(default_factory=dict)
 
 
 class SpaceUpdateRequest(BaseModel):
@@ -376,10 +393,14 @@ class SpaceUpdateRequest(BaseModel):
 class SpaceDeleteResponse(BaseModel):
     deleted: Literal[True] = True
     space_id: str
+    original: Literal["retained", "purged"] | None = None
+    capture_id: str | None = None
 
 
 class PinChange(BaseModel):
     id: str = Field(min_length=1, max_length=64)
+    operation_id: str | None = Field(None, min_length=1, max_length=100)
+    reposition: bool = False
     source_frame: str | None = Field(None, max_length=128)
     before: MemoryPin | None
     after: MemoryPin | None
@@ -399,7 +420,12 @@ class PinsUpdateRequest(BaseModel):
             raise ValueError("Duplicate pin ids")
         if self.changes is not None and self.base_revision is None:
             raise ValueError("Incremental edits require base_revision")
+        op_ids = [op.operation_id for op in self.changes or [] if op.operation_id]
+        if len(set(op_ids)) != len(op_ids):
+            raise ValueError("Duplicate operation ids")
         for op in self.changes or []:
+            if op.reposition and (not op.source_frame or op.after is None):
+                raise ValueError("Repositioning needs a target frame and position")
             if any(pin and pin.id != op.id for pin in (op.before, op.after)):
                 raise ValueError("Inconsistent pin id")
         return self

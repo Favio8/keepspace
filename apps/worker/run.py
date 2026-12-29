@@ -5,9 +5,19 @@ from __future__ import annotations
 import logging
 import os
 
-import uvicorn
+# On a cold installation importing the application may take longer than the
+# supervisor's first probe window. A single pulse grants the import phase its
+# own deadline. Only the lifespan recovery loop can extend it again.
+if __name__ == "__main__" and (progress_file := os.getenv("KEEPSPACE_STARTUP_PROGRESS")):
+    try:
+        with open(progress_file, "x", encoding="utf-8") as marker:
+            marker.write("正在加载节点运行环境")
+    except OSError:
+        logging.getLogger(__name__).warning("Cannot announce Worker initialization")
 
-from app.main import app
+import uvicorn  # noqa: E402
+
+from app.main import app  # noqa: E402
 
 _QUIET_POLL_PATHS = frozenset({
     "/api/health",

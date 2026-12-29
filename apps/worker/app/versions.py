@@ -146,17 +146,21 @@ def load_version(space: Path, version: str) -> SpaceManifest:
         raise KeepSpaceError("ERR_NOT_FOUND", "Invalid version", 404) from exc
 
 
-def restore(space: Path, version: str):
+def restore(space: Path, version: str, *, restore_camera: bool = False):
     current = load_manifest(space)
     selected = load_version(space, version)
-    if digest(safe_asset_path(space, selected.assets.splat)) != selected.model_sha256:
+    source = safe_asset_path(space, selected.assets.splat)
+    if not source.is_file() or digest(source) != selected.model_sha256:
         raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Stored version damaged", 409)
-    if current.model_version == version:
+    if current.model_version == version and not restore_camera:
         return
-    preserve_legacy(space, current)
+    if safe_asset_path(space, current.assets.splat).is_file():
+        preserve_legacy(space, current)
     m = current.model_copy(deep=True)
     change_frame(m, selected.coordinate_frame_id or "legacy")
-    m.initial_camera, m.reconstruction = selected.initial_camera, selected.reconstruction
+    if restore_camera or (current.coordinate_frame_id or "legacy") != (selected.coordinate_frame_id or "legacy"):
+        m.initial_camera = selected.initial_camera
+    m.reconstruction = selected.reconstruction
     m.assets.splat, m.assets.cover = selected.assets.splat, selected.assets.cover
     m.publication, m.model_version, m.model_sha256 = selected.publication, version, selected.model_sha256
     m.revision += 1

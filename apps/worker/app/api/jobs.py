@@ -60,13 +60,21 @@ def pending_captures(request: Request):
                 item, _ = captures.read_capture(vault, folder.name)
                 if runner.db.has_active_job(item["space_id"]):
                     continue
-                if (runner.vault.resolve_space_dir(item["space_id"], must_exist=False) / "manifest.json").exists():
+                has_preview = (runner.vault.resolve_space_dir(item["space_id"], must_exist=False) / "manifest.json").exists()
+                if has_preview:
                     if runner.vault.read_manifest(item["space_id"]).publication == "final":
                         continue
-                entries.append({key: item[key] for key in ("capture_id", "space_id", "title", "captured_at", "engine")})
+                entry = {key: item[key] for key in ("capture_id", "space_id", "title", "captured_at", "engine")}
+                entries.append({**entry, "has_preview": has_preview})
             except KeepSpaceError:
                 continue
-    return {"captures": entries}
+    return {"captures": entries, "recovery_folders": sorted(runner.vault.recovery_folders)}
+
+
+@capture_router.delete("/{capture_id}")
+def delete_retained_capture(capture_id: str, request: Request):
+    request.app.state.upload_service.delete_retained_capture(capture_id)
+    return {"deleted": True, "capture_id": capture_id}
 
 
 @capture_router.post("/{capture_id}/retry")

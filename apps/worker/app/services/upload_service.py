@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import shutil
 import threading
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
@@ -29,9 +31,9 @@ from app.schemas import (
     UploadStatusResponse,
 )
 from app.services.job_runner import JobRunner
-from app.services.captures import archive, read_capture
-from app.storage import replace_file, storage_lock
-from app.vault import generate_space_id
+from app.services.captures import archive, purge_retained, read_capture, verify
+from app.storage import clean_scratch, create_scratch, replace_file, storage_lock, validate_layout
+from app.vault import atomic_write_bytes, generate_space_id, safe_asset_path
 
 MAX_VIDEO_DURATION_SEC = 180.0
 MIN_RECOMMENDED_DURATION_SEC = 10.0
@@ -58,6 +60,32 @@ class UploadService:
         self.job_runner = job_runner
         self._cleanup_lock = threading.Lock()
         self._next_cleanup = 0.0
+
+    def _receipt_path(self, upload_id: str) -> Path:
+        self._upload_dir(upload_id)
+        return safe_asset_path(self.settings.resolved_vault_dir, f"_receipts/{upload_id}.json")
+
+    def _receipt(self, upload_id: str) -> dict | None:
+        path = self._receipt_path(upload_id)
+        try:
+            record = json.loads(path.read_bytes())
+            if (record["upload_id"] != upload_id
+                    or not re.fullmatch(r"job_[a-f0-9]{12}", record["job_id"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+                raise ValueError
+            self.job_runner.vault.validate_space_id(record["space_id"])
+            UploadStatusResponse.model_validate(record)
+            return record
+        except FileNotFoundError:
+            return None
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise KeepSpaceError("ERR_STORAGE", "Upload receipt needs recovery", 409) from exc
+
+    def _clean(self, path: Path, *, known: bool = False) -> bool:
+        if clean_scratch(path, "upload", legacy_upload=known):
+            return True
+        self.job_runner.vault.retain_for_review(path)
+        return False
 
     def _upload_dir(self, upload_id: str) -> Path:
         root = self.settings.resolved_data_dir.resolve() / "uploads"
@@ -94,24 +122,31 @@ class UploadService:
         with self._cleanup_lock:
             if monotonic() >= self._next_cleanup:
                 self.cleanup_expired_uploads()
-            return self._reserve_upload(req)
+            with self.job_runner.capacity_lock:
+                return self._reserve_upload(req)
 
     def _reserve_upload(self, req: UploadInitRequest) -> UploadInitResponse:
         vault, data = self.settings.resolved_vault_dir, self.settings.resolved_data_dir
+        validate_layout(data, vault)
         vault.mkdir(parents=True, exist_ok=True)
         data.mkdir(parents=True, exist_ok=True)
         shared = _same_filesystem(vault, data)
         multiplier = 3 if shared else 2
         required_bytes = multiplier * req.total_size
         remaining = 0
+        vault_pending = 0
         for active in self.db.list_uploads(status="uploading"):
             if not self._expired(active):
                 size, chunk = active["total_size"], active["chunk_size"]
                 received = sum(min(chunk, size - i * chunk) for i in active["received_chunks"])
                 # Chunks stay on disk until the verified merge has been published.
                 remaining += max(0, size - received) + size
-        data_free = get_free_disk_bytes(data) - remaining
-        vault_free = get_free_disk_bytes(vault) - (remaining if shared else 0)
+                # On a separate volume the retained capture and published raw copy
+                # can coexist. Never spend another pending session's reservation.
+                vault_pending += size * 2
+        scratch, publishing = self.job_runner.workspace_reservation
+        data_free = get_free_disk_bytes(data) - remaining - scratch
+        vault_free = get_free_disk_bytes(vault) - (remaining if shared else vault_pending) - publishing
         free_bytes = max(0, min(vault_free, data_free))
         if free_bytes < required_bytes:
             raise KeepSpaceError(
@@ -165,6 +200,7 @@ class UploadService:
 
         self.settings.check_engine_choice(req.engine)
         engine_name = req.engine or self.settings.reconstruction_engine
+        create_scratch(self._upload_dir(upload_id), "upload")
         self.db.create_upload(
             {
                 "upload_id": upload_id,
@@ -204,6 +240,14 @@ class UploadService:
 
     def _require_upload(self, upload_id: str) -> dict[str, Any]:
         rec = self.db.get_upload(upload_id)
+        if rec is None or rec["status"] == "expired" or (rec["status"] == "uploading" and self._expired(rec)):
+            # The Vault survives queue DB loss. Never synthesize an affirmative
+            # acknowledgement here; completion rechecks the actual recording.
+            receipt = self._receipt(upload_id)
+            if receipt and (self.settings.resolved_vault_dir / "_captures" / receipt["job_id"] / "capture.json").is_file():
+                return receipt
+            if receipt and receipt.get("submitted"):
+                return receipt
         if rec is None:
             raise KeepSpaceError(
                 code="ERR_NOT_FOUND",
@@ -398,17 +442,55 @@ class UploadService:
         with storage_lock(self._upload_dir(upload_id)):
             return self._complete_upload(upload_id, req)
 
+    def delete_retained_capture(self, capture_id: str) -> None:
+        """Close an interrupted submission before removing its only durable original."""
+        vault = self.job_runner.vault
+        item, _ = read_capture(vault.vault_dir, capture_id)
+        sid = item["space_id"]
+        uid = item.get("upload_id")
+        space = vault.resolve_space_dir(sid, must_exist=False)
+        session = self._upload_dir(uid) if uid else None
+        # Both paths use the shared striped lock pool. Always take distinct
+        # locks in the same order, even for two simultaneous deletions.
+        locks = {storage_lock(space)}
+        if session:
+            locks.add(storage_lock(session))
+        with ExitStack() as stack:
+            for lock in sorted(locks, key=id):
+                stack.enter_context(lock)
+            stack.enter_context(self.job_runner.idle_space(sid))
+            if (space / "manifest.json").exists():
+                raise KeepSpaceError("ERR_SPACE_BUSY", "请在空间中选择是否删除原片", 409)
+            current, source = read_capture(vault.vault_dir, capture_id)
+            if current != item:
+                raise KeepSpaceError("ERR_STORAGE", "原片已变化，请刷新后重试", 409)
+            if session:
+                record = self.db.get_upload(uid)
+                if session.exists() or (record and record["status"] == "uploading"):
+                    receipt = self._receipt(uid) or self.db.get_upload_result(uid)
+                    if not receipt or (receipt["job_id"], receipt["space_id"], receipt["sha256"]) != (
+                        capture_id, sid, item["sha256"],
+                    ):
+                        raise KeepSpaceError("ERR_STORAGE", "无法确认关联上传，请先检查原片", 409)
+                    verify(source, item["sha256"])
+                    if record and record["status"] == "uploading":
+                        self.db.update_upload_status(uid, "expired")
+                    if not self._clean(session, known=record is not None):
+                        raise KeepSpaceError("ERR_STORAGE", "上传目录仍需检查，已保留原片", 409)
+            purge_retained(vault.vault_dir, capture_id, sid, self.settings.resolved_data_dir, item["sha256"])
+
     def _complete_upload(
         self, upload_id: str, req: UploadCompleteRequest
     ) -> UploadCompleteResponse:
         rec = self._require_upload(upload_id)
         if rec["status"] == "completed":
-            result = self.db.get_upload_result(upload_id)
+            receipt = self._receipt(upload_id)
+            result = self.db.get_upload_result(upload_id) or receipt
             if result:
                 if req.sha256 and req.sha256.strip().lower() != result["sha256"]:
                     raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
                 try:
-                    _, source = read_capture(self.settings.resolved_vault_dir, result["job_id"])
+                    _, source = read_capture(self.settings.resolved_vault_dir, (receipt or result)["job_id"])
                     with source.open("rb") as handle:
                         archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
                 except (KeepSpaceError, OSError):
@@ -419,7 +501,10 @@ class UploadService:
                             archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
                     except (KeepSpaceError, OSError):
                         archived = False
-                return UploadCompleteResponse(**result, status="QUEUED", archived=archived)
+                return UploadCompleteResponse(
+                    **{k: result[k] for k in ("upload_id", "job_id", "space_id", "sha256")},
+                    status="QUEUED", archived=archived,
+                )
         if rec["status"] != "uploading":
             raise KeepSpaceError(
                 code="ERR_INVALID_PAYLOAD",
@@ -442,39 +527,39 @@ class UploadService:
                 details=details,
             )
 
-        job_id = f"job_{secrets.token_hex(6)}"
+        previous = self._receipt(upload_id)
+        job_id = previous["job_id"] if previous else f"job_{secrets.token_hex(6)}"
         raw_ext = Path(rec["filename"]).suffix.lower() or ".mp4"
         if not re.fullmatch(r"\.[a-z0-9]{1,9}", raw_ext):
             raw_ext = ".mp4"
         # Unverified bytes share the session's lifetime. Once published, only
         # a successful vault export can retire the recording.
-        merged_tmp = self._upload_dir(upload_id) / f"{job_id}.merging{raw_ext}"
+        # An interrupted attempt may have left a partial merge under the
+        # stable capture ID. Give each attempt a private scratch name.
+        merged_tmp = self._upload_dir(upload_id) / f"job_{secrets.token_hex(16)}.merging{raw_ext}"
         merged_final = self.settings.resolved_data_dir / "recordings" / job_id / f"input{raw_ext}"
-        try:
-            return self._merge_and_submit(rec, req, job_id, merged_tmp, merged_final)
-        finally:
-            merged_tmp.unlink(missing_ok=True)
-
-    def _merge_and_submit(
-        self, rec: dict[str, Any], req: UploadCompleteRequest, job_id: str,
-        merged_tmp: Path, merged_final: Path,
-    ) -> UploadCompleteResponse:
-        upload_id = rec["upload_id"]
         hasher = hashlib.sha256()
         merged_size = 0
-        with open(merged_tmp, "xb") as out:
-            for idx in range(rec["total_chunks"]):
-                part_path = self._chunk_path(upload_id, idx)
-                with open(part_path, "rb") as src:
-                    while buf := src.read(1024 * 1024):
-                        hasher.update(buf)
-                        out.write(buf)
-                        merged_size += len(buf)
-            out.flush()
-            os.fsync(out.fileno())
+        with ExitStack() as cleanup:
+            with merged_tmp.open("xb") as out:
+                cleanup.callback(merged_tmp.unlink, missing_ok=True)
+                for idx in range(rec["total_chunks"]):
+                    with self._chunk_path(upload_id, idx).open("rb") as src:
+                        while buf := src.read(1024 * 1024):
+                            hasher.update(buf)
+                            out.write(buf)
+                            merged_size += len(buf)
+                out.flush()
+                os.fsync(out.fileno())
+            return self._submit_merged(
+                rec, req, job_id, merged_tmp, merged_final, merged_size, hasher.hexdigest(),
+            )
 
-        actual_sha256 = hasher.hexdigest()
-
+    def _submit_merged(
+        self, rec: dict[str, Any], req: UploadCompleteRequest, job_id: str,
+        merged_tmp: Path, merged_final: Path, merged_size: int, actual_sha256: str,
+    ) -> UploadCompleteResponse:
+        upload_id = rec["upload_id"]
         if merged_size != rec["total_size"]:
             raise KeepSpaceError(
                 code="ERR_CHECKSUM_MISMATCH",
@@ -509,17 +594,48 @@ class UploadService:
         if needs_gps and meta.location is not None:
             location = dict(meta.location) | ({"name": location.get("name")} if location else {})
 
-        space_id = generate_space_id(rec["title"], rec["captured_at"])
+        receipt = self._receipt(upload_id)
+        if receipt and receipt["sha256"] != actual_sha256:
+            raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "This session already owns another recording")
+        if not receipt:
+            for _ in range(12):
+                space_id = generate_space_id(rec["title"], rec["captured_at"])
+                if not (self.settings.resolved_vault_dir / space_id).exists() and not self.db.has_active_job(space_id):
+                    break
+            else:
+                raise KeepSpaceError("ERR_SPACE_BUSY", "Unable to reserve a fresh space ID", 409)
+            receipt = dict(upload_id=upload_id, job_id=job_id, space_id=space_id, sha256=actual_sha256,
+                           status="completed", filename=rec["filename"], total_size=merged_size,
+                           chunk_size=rec["chunk_size"], total_chunks=rec["total_chunks"],
+                           received_chunks=list(range(rec["total_chunks"])), received_bytes=merged_size)
+            atomic_write_bytes(self._receipt_path(upload_id), json.dumps(receipt).encode())
+        space_id = receipt["space_id"]
         upload_dir = self._upload_dir(upload_id)
-        merged_final.parent.mkdir(parents=True, exist_ok=False)
+        if merged_final.resolve() != merged_final:
+            raise KeepSpaceError("ERR_STORAGE", "Recording folder is unavailable", 409)
         try:
-            replace_file(merged_tmp, merged_final)
-            archive(self.settings.resolved_vault_dir, merged_final, {
-                "capture_id": job_id, "space_id": space_id, "upload_id": upload_id,
-                "sha256": actual_sha256, "title": rec["title"], "captured_at": rec["captured_at"],
-                "location": location, "engine": rec["engine"], "preset": rec["preset"],
-                "extract_audio": rec["extract_audio"],
-            })
+            vault = self.settings.resolved_vault_dir
+            if (vault / "_captures" / job_id).exists():
+                data, path = read_capture(vault, job_id)
+                if data.get("upload_id") != upload_id or data["space_id"] != space_id:
+                    raise KeepSpaceError("ERR_STORAGE", "Conflicting capture identity", 409)
+                verify(path, actual_sha256)
+            else:
+                # Publish before placing anything under the legacy recovery scanner.
+                # A crash here can never turn the same upload into a second recovered space.
+                archive(vault, merged_tmp, {
+                    "capture_id": job_id, "space_id": space_id, "upload_id": upload_id,
+                    "sha256": actual_sha256, "title": rec["title"], "captured_at": rec["captured_at"],
+                    "location": location, "engine": rec["engine"], "preset": rec["preset"],
+                    "extract_audio": rec["extract_audio"],
+                })
+            merged_final.parent.mkdir(parents=True, exist_ok=True)
+            if merged_final.exists():
+                verify(merged_final, actual_sha256)
+            else:
+                replace_file(merged_tmp, merged_final)
+            self.settings.check_engine_choice(rec["engine"])
+            atomic_write_bytes(self._receipt_path(upload_id), json.dumps(dict(receipt, submitted=True)).encode())
             self.job_runner.submit_upload_job(
                 job_id=job_id,
                 space_id=space_id,
@@ -534,9 +650,19 @@ class UploadService:
                 sha256=actual_sha256,
             )
         except BaseException:
-            shutil.rmtree(merged_final.parent, ignore_errors=True)
+            # Only discard our staging copy if the durable original is verified.
+            try:
+                data, saved = read_capture(self.settings.resolved_vault_dir, job_id)
+                if (merged_final.is_file() and data.get("upload_id") == upload_id
+                        and not self.db.get_upload_result(upload_id)):
+                    verify(saved, actual_sha256)
+                    verify(merged_final, actual_sha256)
+                    merged_final.unlink()
+                    merged_final.parent.rmdir()
+            except (KeepSpaceError, OSError):
+                pass
             raise
-        shutil.rmtree(upload_dir, ignore_errors=True)
+        self._clean(upload_dir, known=True)
         return UploadCompleteResponse(
             archived=True,
             upload_id=upload_id,
@@ -549,6 +675,7 @@ class UploadService:
     def cleanup_expired_uploads(self) -> int:
         """Expire stale upload sessions past TTL and delete orphaned chunk directories."""
         cleaned = 0
+        validate_layout(self.settings.resolved_data_dir, self.settings.resolved_vault_dir)
         active_ids: set[str] = set()
 
         for rec in self.db.list_uploads(status="uploading"):
@@ -563,8 +690,7 @@ class UploadService:
                     current = self.db.get_upload(upload_id)
                     if current and current["status"] == "uploading":
                         self.db.update_upload_status(upload_id, "expired")
-                        shutil.rmtree(folder, ignore_errors=True)
-                        cleaned += 1
+                        cleaned += int(self._clean(folder, known=True))
             else:
                 active_ids.add(upload_id)
 
@@ -575,8 +701,7 @@ class UploadService:
                     with storage_lock(child):
                         current = self.db.get_upload(child.name)
                         if not current or current["status"] != "uploading":
-                            shutil.rmtree(child, ignore_errors=True)
-                            cleaned += 1
+                            cleaned += int(self._clean(child, known=current is not None))
 
         if cleaned:
             logger.info("Cleaned up %d expired/orphaned upload directories", cleaned)

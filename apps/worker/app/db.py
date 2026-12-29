@@ -439,6 +439,17 @@ class WorkerDB:
             finally:
                 self._release_if_idle(conn)
 
+    def publication_candidates(self) -> set[str]:
+        """An earlier version could record FAILED after the manifest was committed."""
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                return {row[0] for row in conn.execute(
+                    f"SELECT DISTINCT space_id FROM jobs WHERE {_ACTIVE_JOB} OR status='FAILED'"
+                )}
+            finally:
+                self._release_if_idle(conn)
+
     def reconcile_publication(self, job_id: str, space_id: str, label: str) -> None:
         """The durable commit can precede the last status write by a process crash."""
         with self._lock:
@@ -446,10 +457,14 @@ class WorkerDB:
             try:
                 conn.execute(
                     f"UPDATE jobs SET status='COMPLETED', stage_label=?, progress=100, stage_progress=100, "
-                    f"eta_sec=0, updated_at=? WHERE job_id=? AND space_id=? AND {_ACTIVE_JOB}",
+                    f"eta_sec=0, error_code=NULL, error_message=NULL, updated_at=? "
+                    f"WHERE job_id=? AND space_id=? AND ({_ACTIVE_JOB} OR status='FAILED')",
                     (label, utc_iso_now(), job_id, space_id),
                 )
                 conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 self._release_if_idle(conn)
 

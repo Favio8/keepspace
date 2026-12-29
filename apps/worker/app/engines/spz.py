@@ -10,7 +10,7 @@ import secrets
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 import numpy as np
 
@@ -335,6 +335,7 @@ def prune_and_canonicalize(
     cloud: GaussianCloud,
     *,
     alignment: CanonicalAlignment | None = None,
+    register: Callable[[CanonicalAlignment], CanonicalAlignment] | None = None,
     min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     prune_floaters: bool = True,
@@ -383,6 +384,9 @@ def prune_and_canonicalize(
             effective_alignment = finalize_alignment_with_points(
                 effective_alignment, work.positions
             )
+        # Fit exactly once, after Gaussian-derived bounds have settled.
+        if register is not None:
+            effective_alignment = register(effective_alignment)
         new_pos, new_ls, new_q = transform_gaussians(
             work.positions,
             work.log_scales,
@@ -618,6 +622,7 @@ def _convert_cloud_to_spz(
     spz_path: Path,
     *,
     alignment: CanonicalAlignment | None = None,
+    register: Callable[[CanonicalAlignment], CanonicalAlignment] | None = None,
     min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     max_splats: int | None = None,
@@ -629,6 +634,7 @@ def _convert_cloud_to_spz(
     pruned, updated_alignment, counts = prune_and_canonicalize(
         cloud,
         alignment=alignment,
+        register=register,
         min_alpha=min_alpha,
         max_outlier_radius_factor=max_outlier_radius_factor,
         max_splats=max_splats,
@@ -672,6 +678,7 @@ def convert_ply_to_spz(
     spz_path: Path,
     *,
     alignment: CanonicalAlignment | None = None,
+    register: Callable[[CanonicalAlignment], CanonicalAlignment] | None = None,
     min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     max_splats: int | None = None,
@@ -686,6 +693,7 @@ def convert_ply_to_spz(
         input_bytes,
         spz_path,
         alignment=alignment,
+        register=register,
         min_alpha=min_alpha,
         max_outlier_radius_factor=max_outlier_radius_factor,
         max_splats=max_splats,
@@ -699,6 +707,7 @@ def convert_npz_to_spz(
     spz_path: Path,
     *,
     alignment: CanonicalAlignment | None = None,
+    register: Callable[[CanonicalAlignment], CanonicalAlignment] | None = None,
     min_alpha: float = 0.008,
     max_outlier_radius_factor: float = 12.0,
     max_splats: int | None = None,
@@ -713,6 +722,7 @@ def convert_npz_to_spz(
         input_bytes,
         spz_path,
         alignment=alignment,
+        register=register,
         min_alpha=min_alpha,
         max_outlier_radius_factor=max_outlier_radius_factor,
         max_splats=max_splats,

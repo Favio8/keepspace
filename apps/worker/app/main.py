@@ -30,7 +30,8 @@ from app.pairing import PairingManager, require_vault_access
 from app.remote_access import RemoteAccessManager
 from app.services.job_runner import JobRunner
 from app.services.upload_service import UploadService
-from app.storage import exclusive_directories
+from app.storage import exclusive_directories, validate_layout
+from app.startup import StartupProgress
 from app.vault import VaultService
 
 logger = logging.getLogger("keepspace.main")
@@ -136,6 +137,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        validate_layout(cfg.resolved_data_dir, cfg.resolved_vault_dir)
         with exclusive_directories(cfg.resolved_data_dir, cfg.resolved_vault_dir):
             async with run_services(application):
                 yield
@@ -151,12 +153,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     os.fsync(probe.fileno())
             except OSError as exc:
                 raise RuntimeError(f"Storage is not writable: {directory}. Check mount UID/GID and free space.") from exc
-        application.state.db.init_db()
-        application.state.vault.sweep_temporary_directories()
-        application.state.upload_service.cleanup_expired_uploads()
-        _ = application.state.pairing.node_id
-        _ = application.state.pairing.token
-        application.state.job_runner.start()
+        with StartupProgress() as progress:
+            progress.message = "正在检查任务数据库和临时文件"
+            application.state.db.init_db()
+            application.state.vault.sweep_temporary_directories()
+            application.state.upload_service.cleanup_expired_uploads()
+            _ = application.state.pairing.node_id
+            _ = application.state.pairing.token
+            progress.message = "正在核对已发布的模型"
+            application.state.job_runner.start(progress=progress)
         try:
             application.state.remote_access.startup()
             if cfg.seed_demo_scene:

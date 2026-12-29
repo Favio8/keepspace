@@ -18,6 +18,7 @@ services:
       ADVERTISED_HOST: "${ADVERTISED_HOST:-}"
       ADVERTISED_PORT: "${PORT:-8787}"
       SFM_ALLOW_PARTIAL: "${SFM_ALLOW_PARTIAL:-true}"
+      SFM_CACHE_MAX_BYTES: "${SFM_CACHE_MAX_BYTES:-4294967296}"
       SFM_MIN_REGISTRATION_RATIO: "${SFM_MIN_REGISTRATION_RATIO:-0.60}"
       COLAB_ENABLED: "false"
       # Docker image ships Python + FFmpeg (MockEngine ready out of the box).

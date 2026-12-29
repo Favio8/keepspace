@@ -5,6 +5,7 @@ vault/{space_id}/manifest.json is the Single Source of Truth for all spaces.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -21,7 +22,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from app.errors import KeepSpaceError
-from app.storage import replace_file, retry_locked, storage_lock
+from app.storage import OWNER, owned, replace_file, retry_locked, storage_lock, sync_directory
 from app.media import generate_demo_ambient_audio, generate_warm_cover, write_fallback_ply
 from app.schemas import (
     AttachmentUploadResponse,
@@ -79,6 +80,11 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         replace_file(tmp_path, target)
+        # Once replaced, a failure to sync the parent cannot roll back the visible file.
+        try:
+            sync_directory(target.parent)
+        except OSError as exc:
+            logger.warning("Directory sync failed for %s: %s", target.parent, exc)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -110,7 +116,8 @@ def load_manifest(space_dir: Path) -> SpaceManifest:
 def atomic_write_manifest(space_dir: Path, manifest: SpaceManifest) -> Path:
     """Atomically write manifest.json inside space_dir."""
     manifest_path = space_dir / "manifest.json"
-    payload = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+    validated = SpaceManifest.model_validate(manifest.model_dump(mode="json"))
+    payload = json.dumps(validated.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
     atomic_write_bytes(manifest_path, payload.encode("utf-8"))
     return manifest_path
 
@@ -122,6 +129,12 @@ class _CachedSpace:
     ino: int
     manifest: SpaceManifest
     has_raw_video: bool
+    snapshot_id: str
+
+
+def snapshot_id(manifest: SpaceManifest) -> str:
+    """Content identity survives DB rebuilds, and detects divergent backups at equal revisions."""
+    return hashlib.sha256(manifest.model_dump_json(exclude={"pin_receipts"}).encode()).hexdigest()
 
 
 class VaultService:
@@ -136,6 +149,12 @@ class VaultService:
         self.ffmpeg_path = ffmpeg_path
         self._cache_lock = threading.Lock()
         self._cache: dict[str, _CachedSpace] = {}
+        self.recovery_folders: set[str] = set()
+
+    def retain_for_review(self, path: Path) -> None:
+        logger.warning("Retaining unrecognized files for manual review: %s", path)
+        with self._cache_lock:
+            self.recovery_folders.add(f"{path.parent.name}/{path.name}")
 
     def validate_space_id(self, space_id: str) -> str:
         if (
@@ -211,7 +230,12 @@ class VaultService:
             if entry.name.startswith((".deleting-", ".export-")):
                 try:
                     if entry.is_dir() and entry.resolve() == entry:
-                        shutil.rmtree(entry)
+                        if entry.name.startswith(".deleting-") and owned(entry, "delete"):
+                            shutil.rmtree(entry)
+                        elif not any(entry.iterdir()):
+                            entry.rmdir()
+                        else:
+                            self.retain_for_review(entry)
                 except (OSError, RuntimeError) as exc:
                     logger.warning("Deferred cleanup of %s: %s", entry, exc)
 
@@ -219,11 +243,17 @@ class VaultService:
         """Caller holds the space lock from the busy check through removal."""
         space_dir = self.resolve_space_dir(space_id)
         tombstone = self.vault_dir / f".deleting-{space_id}-{secrets.token_hex(6)}"
+        if (space_dir / OWNER).exists():
+            raise KeepSpaceError("ERR_SPACE_BUSY", "Unexpected ownership marker in archive", 409)
         try:
             retry_locked(lambda: space_dir.rename(tombstone))
-        except PermissionError as exc:
-            raise KeepSpaceError("ERR_SPACE_BUSY", "Space is in use, retry shortly", 409) from exc
+        except OSError as exc:
+            if isinstance(exc, PermissionError):
+                raise KeepSpaceError("ERR_SPACE_BUSY", "Space is in use, retry shortly", 409) from exc
+            raise
         try:
+            # A crash before this marker leaves the entire hidden folder for review.
+            atomic_write_bytes(tombstone / OWNER, f"delete:{tombstone.name}".encode("ascii"))
             retry_locked(lambda: shutil.rmtree(tombstone))
         except OSError as exc:
             logger.warning("Space deleted, deferring cleanup of %s: %s", tombstone, exc)
@@ -267,10 +297,12 @@ class VaultService:
                         stat.st_ino,
                         manifest,
                         self._has_raw_video(folder, manifest),
+                        snapshot_id(manifest),
                     )
                 except FileNotFoundError:
                     continue
                 except (KeepSpaceError, ValueError, OSError, RuntimeError) as exc:
+                    self.retain_for_review(self.vault_dir / entry.name)
                     logger.warning("Skipping invalid vault entry %s: %s", entry.path, exc)
         with self._cache_lock:
             self._cache = current
@@ -288,7 +320,7 @@ class VaultService:
                 loc_name = (manifest.location.name or "") if manifest.location else ""
                 if needle not in manifest.title.lower() and needle not in loc_name.lower():
                     continue
-            summaries.append(self.to_summary(manifest, item.has_raw_video))
+            summaries.append(self.to_summary(manifest, item.has_raw_video, item.snapshot_id))
         return summaries
 
     def get_space_detail(self, space_id: str) -> SpaceDetail:
@@ -310,9 +342,10 @@ class VaultService:
         except OSError:
             return False
 
-    def to_summary(self, manifest: SpaceManifest, has_raw_video: bool) -> SpaceSummary:
+    def to_summary(self, manifest: SpaceManifest, has_raw_video: bool, snapshot: str | None = None) -> SpaceSummary:
         sid = manifest.id
         return SpaceSummary(
+            snapshot_id=snapshot or snapshot_id(manifest),
             id=sid,
             title=manifest.title,
             captured_at=manifest.captured_at,
@@ -347,7 +380,7 @@ class VaultService:
                 else None
             ),
         )
-        return SpaceDetail(**manifest.model_dump(), has_raw_video=has_raw, urls=urls)
+        return SpaceDetail(**manifest.model_dump(), snapshot_id=snapshot_id(manifest), has_raw_video=has_raw, urls=urls)
 
     def save_attachment(
         self, space_id: str, filename: str | None, data: bytes

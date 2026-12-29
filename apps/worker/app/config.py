@@ -49,11 +49,18 @@ class Settings(BaseSettings):
         if os.getenv("KEEPSPACE_STANDALONE") != "1":
             self.keepspace_demo_dir = None
         if root is not None:
-            # Explicit init arguments, OS variables and .env all take priority.
-            if "data_dir" not in self.model_fields_set:
-                self.data_dir = root / "data"
-            if "vault_dir" not in self.model_fields_set:
-                self.vault_dir = root / "vault"
+            # A source-tree template must never redirect an installed album into the bundle.
+            for field, default in (("data_dir", "data"), ("vault_dir", "vault")):
+                value = getattr(self, field)
+                if field not in self.model_fields_set or value == Path("../../vault"):
+                    value = Path(default)
+                if not value.is_absolute():
+                    value = (root / value).resolve()
+                    if not value.is_relative_to(root.resolve()):
+                        raise ValueError(f"{field} must stay under the user folder or be an absolute path")
+                if value.resolve().is_relative_to(WORKER_ROOT.parent.resolve()):
+                    raise ValueError(f"{field} cannot be inside the installed runtime")
+                setattr(self, field, value)
 
     # Storage & static directories
     keepspace_demo_dir: Path | None = None
@@ -116,6 +123,7 @@ class Settings(BaseSettings):
     min_sharp_frames: int = Field(default=20, ge=1, le=200)
     blur_variance_threshold: float = Field(default=45.0, ge=0.0)
     sfm_allow_partial: bool = True
+    sfm_cache_max_bytes: int = Field(default=4 * 1024**3, ge=0)
     sfm_min_registration_ratio: float = Field(default=0.60, ge=0.0, le=1.0)
 
     # Execution & mock timing

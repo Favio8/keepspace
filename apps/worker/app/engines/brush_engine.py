@@ -68,6 +68,30 @@ def _export_iteration(path: Path) -> int:
     return int(match[1]) if match else -1
 
 
+def validate_spz(path: Path, maximum: int) -> int:
+    """Read to EOF in bounded chunks so a header-only export or bad gzip trailer cannot pass."""
+    try:
+        with path.open("rb") as source:
+            compressed = source.read(2) == bytes((31, 139))
+            source.seek(0)
+            with (gzip.GzipFile(fileobj=source) if compressed else source) as stream:
+                magic, version, count, degree, bits, _, _ = struct.unpack("<IIIBBBB", stream.read(16))
+                if (magic != SPZ_MAGIC or version not in (2, 3) or not 0 < count <= maximum
+                        or degree > 3 or bits > 24):
+                    raise ValueError("Invalid SPZ header")
+                remaining = count * (16 + (4 if version == 3 else 3) + 3 * ((degree + 1)**2 - 1))
+                while remaining:
+                    chunk = stream.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("Truncated SPZ payload")
+                    remaining -= len(chunk)
+                if stream.read(1):
+                    raise ValueError("Unexpected SPZ trailing bytes")
+                return count
+    except (OSError, EOFError, struct.error, ValueError) as exc:
+        raise EngineError("ERR_RECONSTRUCTION_FAILED", f"Invalid SPZ export: {exc}") from exc
+
+
 def _prune_superseded_plys(export_dir: Path, *, keep_preview_step: int | None = None) -> None:
     """Remove older intermediate Brush export_*.ply checkpoints once a newer one appears."""
     plys = sorted(
@@ -751,39 +775,25 @@ class BrushEngine(BaseReconstructionEngine):
             )
 
         # Prefer the requested PLY so the COLMAP transform is applied before quantization.
-        candidates = sorted(export_dir.glob("*.ply"), key=_export_iteration, reverse=True)
-        if not candidates:
-            candidates = sorted(export_dir.glob("*.spz"))
-        if not candidates:
+        candidates = [*export_dir.glob("*.ply"), *export_dir.glob("*.spz")]
+        # A successful process exit alone cannot promote a preview to a final model.
+        exact = [p for p in candidates if _export_iteration(p) == iterations]
+        if not exact and frames is None:  # legacy dataset-only adapters emit scene.*
+            exact = [p for p in candidates if p.stem == "scene"]
+        if not exact:
             raise EngineError(
-                code="ERR_RECONSTRUCTION_FAILED",
-                message="Brush completed but no .ply or .spz export file was produced",
-                details={"export_dir": str(export_dir)},
+                "ERR_RECONSTRUCTION_FAILED", f"Brush did not export the final step {iterations}",
+                {"export_dir": str(export_dir)},
             )
-        splat_path = candidates[0]
+        splat_path = min(exact, key=lambda path: path.suffix.lower() != ".ply")
         if splat_path.suffix.lower() == ".ply":
-            for old_ply in candidates[1:]:
-                try:
-                    old_ply.unlink(missing_ok=True)
-                except OSError:
-                    pass
             splat_count = count_ply_vertices(splat_path)
+            if not splat_count:
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Empty Brush PLY export")
         else:
             if poses.alignment is not None:
                 raise EngineError("ERR_RECONSTRUCTION_FAILED", "Expected PLY for COLMAP alignment")
-            with splat_path.open("rb") as src:
-                compressed = src.read(2) == b"\x1f\x8b"
-                src.seek(0)
-                if compressed:
-                    with gzip.GzipFile(fileobj=src) as stream:
-                        header = stream.read(16)
-                else:
-                    header = src.read(16)
-            if len(header) != 16:
-                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Truncated SPZ header")
-            magic, version, splat_count = struct.unpack_from("<III", header)
-            if magic != SPZ_MAGIC or version not in (2, 3) or not splat_count:
-                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Invalid SPZ header")
+            splat_count = validate_spz(splat_path, max_splats)
         ctx.report_stage("TRAINING", 100.0)
         return TrainingResult(
             splat_path=splat_path, splat_count=splat_count,
@@ -813,11 +823,16 @@ class BrushEngine(BaseReconstructionEngine):
             spz_dest = training.splat_path.with_name("scene.spz")
             converter = convert_npz_to_spz if suffix == ".npz" else convert_ply_to_spz
             from app.engines.registration import register_to_archive
-            register_to_archive(ctx, frames, poses)
+            def register(alignment):
+                poses.alignment = alignment
+                register_to_archive(ctx, frames, poses)
+                return poses.alignment
+
             stats, updated_alignment = converter(
                 training.splat_path,
                 spz_dest,
                 alignment=poses.alignment,
+                register=register,
                 antialiased=self.antialiased,
                 min_alpha=0.008,
                 max_splats=max_splats,
@@ -839,6 +854,10 @@ class BrushEngine(BaseReconstructionEngine):
                 psnr=training.psnr,
             )
 
+        if effective_training.splat_path.suffix.lower() == ".spz":
+            count = validate_spz(effective_training.splat_path, ctx.params.get("max_splats", ctx.settings.max_splats))
+            if count != effective_training.splat_count:
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "SPZ count changed during export")
         ctx.report_stage("EXPORTING", 80.0)
         elapsed = max(0.01, time.monotonic() - ctx.started_monotonic)
         result = finalize_space_export(

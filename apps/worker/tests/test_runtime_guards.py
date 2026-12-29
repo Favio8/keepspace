@@ -110,8 +110,9 @@ def test_shutdown_disabled_and_signal_fallback(tmp_path, monkeypatch):
 
 
 def test_shutdown_signals_colab_before_http_drain(tmp_path, monkeypatch):
+    (tmp_path / "test.mp4").write_bytes(b"local test input")
     monkeypatch.setenv("KEEPSPACE_SHUTDOWN_SECRET", "control")
-    app = create_app(make_settings(tmp_path))
+    app = create_app(make_settings(tmp_path, colab_enabled=True))
     runner = app.state.job_runner
     started, cleaning, release = (threading.Event() for _ in range(3))
 
@@ -198,9 +199,10 @@ def test_standalone_dotenv_paths_and_demo(tmp_path, monkeypatch):
 
 
 def test_background_probes_and_gsplat_wait(tmp_path, monkeypatch):
+    (tmp_path / "test.mp4").write_bytes(b"local test input")
     release, recovering, banner, ran = (threading.Event() for _ in range(4))
     seeding = threading.Event()
-    app = create_app(make_settings(tmp_path, print_qr_on_startup=True, seed_demo_scene=True))
+    app = create_app(make_settings(tmp_path, print_qr_on_startup=True, seed_demo_scene=True, colab_enabled=True))
     runner = app.state.job_runner
 
     def block(event):

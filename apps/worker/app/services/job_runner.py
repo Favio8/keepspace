@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 from app.config import Settings
@@ -23,7 +23,7 @@ from app.engines import get_engine
 from app.engines.base import STAGE_LABELS, EngineError, JobCancelledError, JobContext
 from app.errors import KeepSpaceError
 from app.schemas import JobCancelResponse, JobStatus, ReconstructRequest, ReconstructResponse
-from app.storage import storage_lock
+from app.storage import clean_scratch, create_scratch, storage_lock, validate_layout
 from app.services import captures
 from app.vault import VaultService
 
@@ -59,7 +59,9 @@ class _QueuedTask:
 def _recover_legacy_input(work_dir: Path) -> None:
     """Rescue completed merges left in the pre-upgrade scratch layout."""
     inputs = work_dir / "input"
-    if not inputs.is_dir() or inputs.resolve() != inputs:
+    if (not re.fullmatch(r"job_[0-9a-f]{12}", work_dir.name)
+            or (work_dir / "manifest.json").exists() or (work_dir / "raw").exists()
+            or not inputs.is_dir() or inputs.resolve() != inputs):
         return
     for source in inputs.iterdir():
         if not re.fullmatch(r"capture\.[a-z0-9]{1,9}", source.name):
@@ -71,6 +73,17 @@ def _recover_legacy_input(work_dir: Path) -> None:
         # for this job on any error, keeping both originals for manual recovery.
         recording.mkdir(parents=True, exist_ok=False)
         source.rename(recording / f"input{source.suffix}")
+        # The old scratch format has no owner marker. Remove only its known residue.
+        for partial in inputs.glob("capture.*.merging"):
+            if partial.is_file() and partial.resolve() == partial:
+                partial.unlink()
+        if (work_dir / "log").is_file() and (work_dir / "log").resolve() == work_dir / "log":
+            (work_dir / "log").unlink()
+        if not any(inputs.iterdir()):
+            inputs.rmdir()
+        if not any(work_dir.iterdir()):
+            work_dir.rmdir()
+        return
 
 
 def _recording_matches_vault_archive(recording_dir: Path, raw_dir: Path) -> bool:
@@ -113,31 +126,6 @@ def _recording_matches_vault_archive(recording_dir: Path, raw_dir: Path) -> bool
     return True
 
 
-def _retire_recording(task: _QueuedTask, ctx: JobContext, raw: str | None) -> None:
-    """Retire only this upload, after confirming its archived bytes."""
-    recording = ctx.settings.resolved_data_dir / "recordings" / task.job_id
-    if (ctx.is_cancelled or task.raw_video_path.parent != recording
-            or not task.sha256 or not raw or Path(raw).parent != Path("raw")):
-        return
-    archive = ctx.vault_dir / task.space_id / raw
-    try:
-        if recording.resolve() != recording or archive.resolve() != archive or not archive.is_file():
-            return
-        try:
-            same_inode = os.path.samefile(archive, task.raw_video_path)
-        except OSError:
-            same_inode = False
-        if not same_inode:
-            with archive.open("rb") as handle:
-                if hashlib.file_digest(handle, "sha256").hexdigest() != task.sha256:
-                    logger.warning("Archived video mismatch. Keeping %s", recording)
-                    return
-        task.raw_video_path.unlink()
-        recording.rmdir()
-    except OSError as exc:
-        logger.warning("Unable to retire recording %s: %s", recording, exc)
-
-
 class JobRunner:
     """Sequential background worker executing 3DGS jobs with instant cancellation."""
 
@@ -148,6 +136,8 @@ class JobRunner:
 
         self._queue: queue.Queue[_QueuedTask | None] = queue.Queue()
         self._lock = threading.RLock()
+        self.capacity_lock = threading.Lock()
+        self.workspace_reservation = (0, 0)  # peak data and vault bytes for the one active solve
         self._active_contexts: dict[str, JobContext] = {}
         self._cancelled_queued: set[str] = set()
         self._stop_event = threading.Event()
@@ -173,12 +163,13 @@ class JobRunner:
                 )
         ctx.check_cancelled()
 
-    def start(self, *, lazy: bool = False) -> None:
+    def start(self, *, lazy: bool = False, progress=None) -> None:
         with self._lock:
             if lazy and self._stop_event.is_set():
                 raise KeepSpaceError("ERR_SPACE_BUSY", "Worker is shutting down", 503)
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 return
+            validate_layout(self.settings.resolved_data_dir, self.vault.vault_dir)
             if self._recovery_thread is None or not self._recovery_thread.is_alive():
                 self.colab_recovery_done.clear()
                 self._recovery_thread = threading.Thread(
@@ -186,12 +177,12 @@ class JobRunner:
                 )
                 self._recovery_thread.start()
             if not lazy:
-                for space_id in self.db.active_spaces():
+                for space_id in self.db.publication_candidates():
                     try:
                         m = self.vault.read_manifest(space_id)
                     except KeepSpaceError:
                         continue
-                    if m.completed_job_id:
+                    if m.completed_job_id and m.publication == "final":
                         self.db.reconcile_publication(m.completed_job_id, m.id, STAGE_LABELS["COMPLETED"])
             interrupted = self.db.fail_interrupted_jobs(STAGE_LABELS["FAILED"])
             if interrupted:
@@ -203,6 +194,8 @@ class JobRunner:
             if not lazy:
                 recordings_dir = self.settings.resolved_data_dir.resolve() / "recordings"
                 vault_root = self.settings.resolved_vault_dir.resolve()
+                if progress:
+                    progress.message = "正在核对原片归档"
                 if recordings_dir.is_dir() and recordings_dir.resolve() == recordings_dir:
                     for child in recordings_dir.iterdir():
                         try:
@@ -229,11 +222,15 @@ class JobRunner:
                     try:
                         if child.is_dir() and child.resolve() == child:
                             _recover_legacy_input(child)
-                            shutil.rmtree(child)
+                            if not clean_scratch(child, "job"):
+                                self.vault.retain_for_review(child)
                     except (OSError, RuntimeError) as exc:
                         logger.warning("Unable to clean orphaned job %s: %s", child, exc)
             if not lazy and recordings_dir.is_dir() and recordings_dir.resolve() == recordings_dir:
-                for child in recordings_dir.iterdir():
+                originals = list(recordings_dir.iterdir())
+                for index, child in enumerate(originals, 1):
+                    if progress:
+                        progress.message = f"正在恢复原片 {index}/{len(originals)}"
                     try:
                         if child.is_dir() and child.resolve() == child:
                             captures.adopt_legacy(vault_root, child, self.db.get_job(child.name))
@@ -269,7 +266,10 @@ class JobRunner:
             thread.join(timeout=timeout)
 
     def _job_work_dir(self, job_id: str) -> Path:
-        return (self.settings.resolved_data_dir / "jobs" / job_id).resolve()
+        path = self.settings.resolved_data_dir / "jobs" / job_id
+        if path.resolve() != path or path.name != job_id:
+            raise KeepSpaceError("ERR_STORAGE", "Invalid working directory", 409)
+        return path
 
     def submit_upload_job(
         self,
@@ -286,13 +286,19 @@ class JobRunner:
         upload_id: str | None = None,
         sha256: str | None = None,
         capture_id: str | None = None,
+        overrides: ReconstructRequest | None = None,
     ) -> dict[str, Any]:
-        params = self.settings.resolve_preset_params(preset, engine=engine_name)
+        self.settings.check_engine_choice(engine_name)
+        params = self.settings.resolve_preset_params(
+            preset, engine=engine_name,
+            **(overrides.model_dump(exclude={"preset", "engine"}, exclude_none=True) if overrides else {}),
+        )
         work_dir = self._job_work_dir(job_id)
         with self._lock:
             self.start(lazy=True)
             if self._stop_event.is_set():
                 raise KeepSpaceError("ERR_SPACE_BUSY", "Worker is shutting down", 503)
+            self._ensure_space_idle(space_id)
             job = self.db.create_job(
                 {
                     "job_id": job_id,
@@ -358,22 +364,9 @@ class JobRunner:
         space_id = space_dir.name
         manifest = self.vault.read_manifest(space_id)
 
-        if not manifest.assets.raw_video:
-            raise KeepSpaceError(
-                code="ERR_NO_RAW_VIDEO",
-                message=f"Space '{space_id}' has no archived raw video for reconstruction",
-                status_code=400,
-            )
-        raw_path = (space_dir / manifest.assets.raw_video).resolve()
-        if not raw_path.is_relative_to(space_dir.resolve()) or not raw_path.is_file():
-            raise KeepSpaceError(
-                code="ERR_NO_RAW_VIDEO",
-                message=f"Raw video file '{manifest.assets.raw_video}' is missing on disk",
-                status_code=400,
-            )
-
         engine_name = req.engine or self.settings.reconstruction_engine
         self.settings.check_engine_choice(req.engine)
+        raw_path = captures.resolve_original(space_dir, manifest)
         preset = req.preset or manifest.reconstruction.preset or self.settings.default_preset
         params = self.settings.resolve_preset_params(
             preset,
@@ -425,8 +418,9 @@ class JobRunner:
         data, path = captures.read_capture(self.vault.vault_dir, capture_id)
         sid = data["space_id"]
         engine = request.engine or data["engine"]
-        if engine == "gsplat":
-            self.settings.check_engine_choice(request.engine)
+        if engine == "gsplat" and request.engine is None:
+            raise KeepSpaceError("ERR_ENGINE_CHOICE", "恢复原片时请明确选择本地或云端引擎", 409)
+        self.settings.check_engine_choice(engine)
         with self.idle_space(sid) as space:
             if (space / "manifest.json").is_file():
                 published = self.vault.read_manifest(sid)
@@ -434,14 +428,20 @@ class JobRunner:
                     raise KeepSpaceError("ERR_SPACE_BUSY", "A different capture already owns this space", 409)
                 if published.publication != "preview":
                     raise KeepSpaceError("ERR_SPACE_BUSY", "Capture already published", 409)
-                return self._enqueue_reconstruction(space, ReconstructRequest(engine=engine, preset=request.preset))
+                return self._enqueue_reconstruction(space, request.model_copy(update={"engine": engine}))
             captures.verify(path, data["sha256"])
             job = f"job_{secrets.token_hex(6)}"
+            upload_id = data.get("upload_id")
+            if not upload_id or (self.db.get_upload(upload_id) or {}).get("status") != "uploading":
+                upload_id = None
+            elif self.db.get_job(capture_id) is None:
+                job = capture_id
             self.submit_upload_job(
                 job_id=job, space_id=sid, title=data["title"], captured_at=data["captured_at"],
                 location=data.get("location"), engine_name=engine, preset=request.preset or data["preset"],
                 extract_audio=data.get("extract_audio", True), raw_video_path=path,
                 sha256=data["sha256"], capture_id=capture_id,
+                upload_id=upload_id, overrides=request,
             )
             return ReconstructResponse(job_id=job, space_id=sid, status="QUEUED")
 
@@ -491,7 +491,7 @@ class JobRunner:
             ctx.terminate_active_processes()
         else:
             # Only scratch files may be removed.
-            shutil.rmtree(self._job_work_dir(job_id), ignore_errors=True)
+            clean_scratch(self._job_work_dir(job_id), "job")
 
         return JobCancelResponse(job_id=job_id, status="CANCELLED", message="Job cancelled")
 
@@ -508,19 +508,73 @@ class JobRunner:
             except Exception as exc:
                 logger.exception("Unexpected error in worker loop for job %s: %s", task.job_id, exc)
                 try:
+                    if self._reconcile_published(task):
+                        continue
                     self.db.update_job(task.job_id, status="FAILED", stage_label=STAGE_LABELS["FAILED"],
                                        error_code="ERR_STORAGE" if isinstance(exc, OSError) else "ERR_RECONSTRUCTION_FAILED",
                                        error_message=str(exc), eta_sec=None)
                 except Exception:
                     logger.exception("Could not persist terminal state for %s", task.job_id)
             finally:
+                with self.capacity_lock:
+                    self.workspace_reservation = (0, 0)
                 self._queue.task_done()
+
+    def _reconcile_published(self, task: _QueuedTask) -> bool:
+        try:
+            m = self.vault.read_manifest(task.space_id)
+        except KeepSpaceError:
+            return False
+        if m.publication != "final" or m.completed_job_id != task.job_id:
+            return False
+        self.db.reconcile_publication(task.job_id, task.space_id, STAGE_LABELS["COMPLETED"])
+        return True
+
+    def _complete(self, task: _QueuedTask, ctx: JobContext) -> None:
+        for delay in (0, .05, .2):
+            if delay:
+                sleep(delay)
+            try:
+                self.db.update_job(task.job_id, status="COMPLETED", stage_label=STAGE_LABELS["COMPLETED"],
+                                   progress=100.0, stage_progress=100.0, eta_sec=0, log_tail=ctx.log_tail())
+                return
+            except Exception:
+                logger.exception("Final job status delayed for %s", task.job_id)
+        if not self._reconcile_published(task):
+            raise RuntimeError("Could not confirm publication")
+
+    def _check_workspace(self, task: _QueuedTask) -> None:
+        """Budget one running solve. Recheck here since the upload can wait in the queue."""
+        if task.engine_name == "mock":
+            return
+        data, vault = self.settings.resolved_data_dir, self.vault.vault_dir
+        params = task.params
+        count, edge = params["target_frames"], params["max_image_edge"]
+        raw = task.raw_video_path.stat().st_size
+        # Selected + candidate JPEGs, COLMAP database, intermediate PLY export.
+        scratch = count * edge**2 * 2 + params["max_splats"] * 256
+        publication = params["max_splats"] * 66 + 4 * 1024**2
+        if not task.is_reconstruct and task.raw_video_path.stat().st_dev != vault.stat().st_dev:
+            publication += raw
+        same = data.stat().st_dev == vault.stat().st_dev
+        with self.capacity_lock:
+            chunks = raw_copies = 0
+            for rec in self.db.list_uploads(status="uploading"):
+                size, chunk = rec["total_size"], rec["chunk_size"]
+                received = sum(min(chunk, size - i * chunk) for i in rec["received_chunks"])
+                chunks += max(0, size - received) + size
+                raw_copies += size * 2
+            data_peak = scratch + (publication if same else 0)
+            if (shutil.disk_usage(data).free < data_peak + chunks or
+                    (not same and shutil.disk_usage(vault).free < publication + raw_copies)):
+                raise EngineError("ERR_INSUFFICIENT_DISK", "请释放重建工作目录或相册的可用空间，原片已保留")
+            self.workspace_reservation = (data_peak, data_peak if same else publication)
 
     def _execute_task(self, task: _QueuedTask) -> None:
         with self._lock:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
-                shutil.rmtree(task.work_dir, ignore_errors=True)
+                clean_scratch(task.work_dir, "job")
 
                 return
 
@@ -572,6 +626,7 @@ class JobRunner:
                     last_progress = current_progress
                     last_progress_flush = now
 
+        create_scratch(task.work_dir, "job")
         ctx = JobContext(
             job_id=task.job_id,
             space_id=task.space_id,
@@ -594,17 +649,18 @@ class JobRunner:
         with self._lock:
             if task.job_id in self._cancelled_queued:
                 self._cancelled_queued.discard(task.job_id)
-                shutil.rmtree(task.work_dir, ignore_errors=True)
+                clean_scratch(task.work_dir, "job")
 
                 return
             if self._stop_event.is_set():
-                shutil.rmtree(task.work_dir, ignore_errors=True)
+                clean_scratch(task.work_dir, "job")
                 return
             ctx.capture_id = task.capture_id
             ctx.raw_sha256 = task.sha256
             self._active_contexts[task.job_id] = ctx
 
         try:
+            self._check_workspace(task)
             if task.engine_name == "gsplat":
                 self._wait_for_colab(ctx)
             engine = get_engine(task.engine_name)
@@ -623,6 +679,9 @@ class JobRunner:
             )
 
         except EngineError as err:
+            if ctx.final_published or self._reconcile_published(task):
+                completed = True
+                return
             ctx.log(f"ERROR [{err.code}]: {err.message}")
             self.db.update_job(
                 task.job_id,
@@ -635,6 +694,9 @@ class JobRunner:
             )
 
         except Exception as exc:
+            if ctx.final_published or self._reconcile_published(task):
+                completed = True
+                return
             logger.exception("Job %s failed unexpectedly: %s", task.job_id, exc)
             ctx.log(f"ERROR [ERR_RECONSTRUCTION_FAILED]: {exc}")
             self.db.update_job(
@@ -650,18 +712,19 @@ class JobRunner:
         else:
             if ctx.final_published:
                 raw = result.manifest.assets.raw_video
-                _retire_recording(task, ctx, raw)
                 capture_id = task.capture_id or result.manifest.capture_id
                 if capture_id and raw:
                     captures.retire(ctx.vault_dir, capture_id, ctx.vault_dir / task.space_id / raw,
                                     ctx.settings.resolved_data_dir)
         finally:
-            with self._lock:
-                self._active_contexts.pop(task.job_id, None)
-                if completed:
-                    self.db.update_job(task.job_id, status="COMPLETED", stage_label=STAGE_LABELS["COMPLETED"],
-                                       progress=100.0, stage_progress=100.0, eta_sec=0, log_tail=ctx.log_tail())
-            shutil.rmtree(task.work_dir, ignore_errors=True)
+            try:
+                if completed or ctx.final_published:
+                    self._complete(task, ctx)
+            finally:
+                with self._lock:
+                    self._active_contexts.pop(task.job_id, None)
+                if not clean_scratch(task.work_dir, "job"):
+                    self.vault.retain_for_review(task.work_dir)
 
     @staticmethod
     def _to_schema(row: dict[str, Any]) -> JobStatus:

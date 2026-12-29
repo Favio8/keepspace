@@ -64,7 +64,8 @@ def trajectory(poses, frames):
 
 
 def register_to_archive(ctx, frames, poses):
-    if not ctx.is_reconstruct or poses.alignment is None:
+    poses.registered_frame = None
+    if not ctx.is_reconstruct or poses.alignment is None or not poses.alignment.has_points:
         return
     space = ctx.vault_dir / ctx.space_id
     with storage_lock(space):
@@ -97,5 +98,16 @@ def register_to_archive(ctx, frames, poses):
             centroid=a.centroid - matrix.T @ shift / (k * a.scale),
             initial_camera=old.initial_camera,
         )
+        # Validate the exact transform going into the exporter, not just the fit.
+        aligned = np.asarray(trajectory(poses, frames), dtype=float)[keep, 1:]
+        target = previous[j[keep], 1:]
+        residual = np.linalg.norm(aligned - target, axis=1)
+        radius = np.median(np.linalg.norm(target - np.median(target, axis=0), axis=1))
+        limit = min(0.09, 0.045 * radius)
+        if (not np.isfinite(residual).all() or np.median(residual) > limit / 2
+                or (residual <= limit).sum() < max(8, 0.75 * len(residual))):
+            poses.alignment = a
+            ctx.log("Final camera residual too high, using an independent frame")
+            return
         poses.registered_frame = old.coordinate_frame_id
         ctx.log(f"Registered reconstruction to previous frame using {keep.sum()} shared camera times")
