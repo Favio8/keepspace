@@ -26,16 +26,19 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLE = REPO_ROOT / "apps/desktop/src-tauri/resources/bundle"
@@ -95,9 +98,23 @@ def make_tiny_jpeg() -> bytes:
         return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
 
 
-def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> subprocess.Popen[str]:
+@dataclass
+class TestWorker:
+    process: subprocess.Popen[str]
+    url: str
+    shutdown_key: str
+    ready: bool = False
+
+
+def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> TestWorker:
+    progress = data_dir.parent / f"startup-{port}-{secrets.token_hex(6)}"
+    shutdown_key = secrets.token_hex(24)
     env = os.environ.copy()
     env.update({
+        "KEEPSPACE_STARTUP_PROGRESS": str(progress),
+        "KEEPSPACE_SHUTDOWN_SECRET": shutdown_key,
+        "KEEPSPACE_STANDALONE": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "HOST": "127.0.0.1",
         "PORT": str(port),
         "VAULT_DIR": str(vault_dir),
@@ -124,38 +141,81 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> subp
             [pick_worker_python(), "run.py"], cwd=str(WORKER_DIR), env=env,
             stdout=log, stderr=subprocess.STDOUT, text=True,
         )
-    base_url = f"http://127.0.0.1:{port}"
-    deadline = time.time() + 30.0
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Worker exited prematurely ({proc.returncode}): " +
-                               log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
+    worker = TestWorker(proc, f"http://127.0.0.1:{port}", shutdown_key)
+    start = time.monotonic()
+    deadline = start + 30
+    previous = ""
+    try:
+        with httpx.Client(base_url=worker.url, timeout=2, trust_env=False) as probe:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Worker exited prematurely ({proc.returncode}): " +
+                                       log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
+                try:
+                    message = progress.read_text(encoding="utf-8")
+                    if message and message != previous:
+                        previous = message
+                        deadline = min(start + 180, time.monotonic() + 90)
+                except (OSError, UnicodeError):
+                    pass
+                try:
+                    if probe.get("/api/health").status_code == 200:
+                        info = probe.get("/api/pairing/info").json()
+                        if (info.get("token") != token or info.get("engine") != "mock"
+                                or Path(info.get("vault_path", "")).resolve() != vault_dir.resolve()):
+                            raise RuntimeError("Unexpected Worker identity. Refusing to run write tests.")
+                        worker.ready = True
+                        return worker
+                except httpx.TransportError:
+                    pass
+                time.sleep(0.25)
+        raise RuntimeError(f"Worker readiness timed out ({previous or 'no progress'}): " +
+                           log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
+    except BaseException:
+        stop_worker(worker)
+        raise
+
+
+def stop_worker(worker: TestWorker) -> None:
+    proc = worker.process
+    if proc.poll() is not None:
+        return
+    if worker.ready:
         try:
-            r = httpx.get(f"{base_url}/api/health", timeout=1.5)
-            if r.status_code == 200:
-                return proc
-        except Exception:
+            response = httpx.post(
+                worker.url + "/api/internal/shutdown",
+                headers={"X-KeepSpace-Shutdown-Secret": worker.shutdown_key},
+                timeout=3, trust_env=False,
+            )
+            if response.status_code == 202:
+                proc.wait(timeout=12)
+                return
+        except (httpx.TransportError, subprocess.TimeoutExpired):
             pass
-        time.sleep(0.25)
-    stop_worker(proc)
-    raise RuntimeError("Timed out waiting for KeepSpace Worker /api/health: " +
-                       log_path.read_text(encoding="utf-8", errors="replace")[-1600:])
-
-
-def stop_worker(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is None:
-        proc.terminate()
+    # A Windows venv may launch the interpreter through a redirector.
+    # Terminating only that wrapper leaves the isolated gallery locked.
+    try:
+        children = psutil.Process(proc.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        children = []
+    for child in reversed(children):
         try:
-            proc.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=4)
+            child.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=4)
+    psutil.wait_procs(children, timeout=4)
 
 
 def poll_job(client: httpx.Client, job_id: str, timeout_sec: float = 30.0) -> dict[str, Any]:
-    deadline = time.time() + timeout_sec
+    deadline = time.monotonic() + timeout_sec
     last_status = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         r = client.get(f"/api/jobs/{job_id}")
         assert r.status_code == 200, f"GET job failed: {r.status_code} {r.text}"
         data = r.json()
@@ -180,10 +240,10 @@ def main() -> int:
     data_dir = tmp_root / "data"
     vault_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
-    token = "ks_e2e_verify_token_2026"
+    token = secrets.token_urlsafe(32)
 
-    proc1: subprocess.Popen[str] | None = None
-    proc2: subprocess.Popen[str] | None = None
+    proc1: TestWorker | None = None
+    proc2: TestWorker | None = None
 
     try:
         # ------------------------------------------------------------------
@@ -194,7 +254,7 @@ def main() -> int:
         print(f"[1/6] Starting Worker (MockEngine) on {base_url} ...")
         proc1 = start_worker(port, vault_dir, data_dir, token)
 
-        with httpx.Client(base_url=base_url, timeout=15.0) as anon:
+        with httpx.Client(base_url=base_url, timeout=15.0, trust_env=False) as anon:
             health = anon.get("/api/health")
             assert health.status_code == 200 and health.json()["mock_mode"] is True
 
@@ -210,7 +270,7 @@ def main() -> int:
         print("  PASS: Health, localhost pairing info, and 401 auth guard verified.")
 
         headers = {"X-KeepSpace-Token": token}
-        with httpx.Client(base_url=base_url, headers=headers, timeout=15.0) as client:
+        with httpx.Client(base_url=base_url, headers=headers, timeout=15.0, trust_env=False) as client:
             # --------------------------------------------------------------
             # Step 2: Resumable Chunked Upload with Simulated Interruption (AC-04)
             # --------------------------------------------------------------
@@ -387,7 +447,7 @@ def main() -> int:
         base_url2 = f"http://127.0.0.1:{port2}"
         proc2 = start_worker(port2, vault_dir, data_dir, token)
 
-        with httpx.Client(base_url=base_url2, headers=headers, timeout=15.0) as client2:
+        with httpx.Client(base_url=base_url2, headers=headers, timeout=15.0, trust_env=False) as client2:
             spaces_res = client2.get("/api/spaces")
             assert spaces_res.status_code == 200
             spaces = spaces_res.json()["spaces"]

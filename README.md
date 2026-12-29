@@ -35,6 +35,13 @@ English · **[简体中文](README.zh-CN.md)**
 
 ## Upgrading and recovery
 
+These instructions describe the current source tree. The Preview 1 download links above still point to the earlier release. See the [30-item verification record (Chinese)](docs/INTEGRITY.zh-CN.md).
+
+- The phone keeps its recording until the Worker verifies both a final model and the matching archived original. Cancelled or failed jobs leave an exportable recording on the phone.
+- Removing a space retains the original by default. Permanent removal is a separate choice. Cleared phone caches stay cleared until you request a download.
+- Pins above the 100-pin limit remain in the local draft list. Review legacy offline deletions in node settings. Export any newer local work before accepting a restored backup.
+- Keep the data and Vault directories separate. The [installed desktop template](apps/desktop/standalone.env.example) uses paths relative to the user data directory.
+
 Update the desktop and phone together. Existing albums remain readable. Strict older clients require an upgrade to accept the added metadata fields. Stop the Worker and back up the entire vault and data directory first. Pending recordings can live under `vault/_captures/` or the legacy `data/recordings/`.
 
 The desktop sidebar lists recoverable captures. Open the reconstruction drawer for version history and the pin list to place unmatched pins. Long-press a phone gallery card to rename a space offline or export a portable ZIP without the raw video and precise location fields. Check photos and notes before sharing. Cloud training is opt-in and can use paid GPU quota.
@@ -108,7 +115,7 @@ flowchart LR
 
 ### From Source (Windows / macOS / Linux)
 
-Prerequisites: **[Python 3.11+](https://www.python.org/downloads/)** and **[Node.js 20+ LTS](https://nodejs.org/)**.
+Use **[Python 3.11+](https://www.python.org/downloads/)** and **[Node.js 22.13+](https://nodejs.org/)** for the complete test suite including in-memory SQLite.
 
 ```powershell
 # Windows 11 — double-click start.bat or run:
@@ -267,8 +274,9 @@ apps/worker/.venv/Scripts/pytest.exe apps/worker/tests -v -W error
 # End-to-end API, resumable upload, pins & SQLite-loss recovery (6/6)
 apps/worker/.venv/Scripts/python.exe scripts/e2e_verify.py
 
-# Viewer unit + headless WebGL2 browser verification (81/81)
-npm --prefix packages/viewer run verify
+# Build both viewers and run WebGL2 checks in a disposable gallery
+npm --prefix packages/viewer run build:all
+npm --prefix packages/viewer run verify -- --with-worker
 
 # Desktop Rust tests & formatting
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

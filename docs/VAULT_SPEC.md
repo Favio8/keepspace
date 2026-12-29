@@ -29,3 +29,15 @@ vault/
 See [CONTRACTS.md](./CONTRACTS.md) for the JSON and HTTP fields.
 
 A verified sparse reconstruction may be reused from `data/sfm-cache/` only for identical ordered frame contents, tool fingerprint and registration settings. The cache is optional. A missing or damaged entry triggers a new solve. Back up the vault separately.
+
+## Recovery boundaries
+
+The upload identity and whole-file digest are recorded in `vault/_receipts/{upload_id}.json` before the reconstruction enters the queue. An interrupted submission keeps its identity. A receipt records an upload, and bytes are verified separately. An interrupted job may still need an explicit local retry.
+
+Removing a space retains its verified recording in `_captures` unless permanent removal is explicitly selected. Retained footage supports a new reconstruction. The deleted notes, photos, model history and other gallery metadata can only be recovered from a separate backup. Permanent removal targets that node's copies. Independent backups and other devices have their own lifetimes.
+
+The Worker rejects nested storage roots and checks ownership before sweeping scratch files. A review entry means the directory was retained. Back it up before deciding whether to move or discard anything. Never place an album in a task, upload or cache directory.
+
+For imported duplicates, stop the Worker and open a terminal under `apps/worker` with its Python environment active. Run `python -m app.repair "<space-directory>"` to inspect one space. Add `--apply` to assign new IDs to repeated occurrences and save the original bytes in a hidden sibling backup. The first occurrence keeps its ID. Other validation failures require separate review.
+
+Mobile SQLite schema 5 journals each document together with its local operations, retains in-flight payloads and remembers explicit evictions. Preserve app data while changes or drafts are pending. ZIP export omits synchronization metadata. A ZIP made from a mobile derivative contains the reduced model. Use the full desktop Vault for long-term backup.

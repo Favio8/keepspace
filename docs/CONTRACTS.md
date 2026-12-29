@@ -53,6 +53,18 @@ vault/
   ],
   "properties": {
     "revision": {"type": "integer", "minimum": 0},
+    "pin_receipts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["pin_id", "outcome", "fingerprint"],
+        "properties": {
+          "pin_id": {"type": "string"},
+          "outcome": {"enum": ["applied", "deleted", "kept_remote", "conflict"]},
+          "fingerprint": {"type": "string"}
+        }
+      }
+    },
     "model_version": {"type": ["string", "null"]},
     "coordinate_frame_id": {"type": ["string", "null"]},
     "publication": {"enum": ["preview", "final"]},
@@ -449,12 +461,13 @@ Request JSON:
 }
 ```
 
-A completion receipt includes `archived`. Repeating completion with the original upload ID and whole-file digest returns the same job identity. Only a matching affirmative receipt permits phone cleanup. A completed session and a completed reconstruction have distinct meanings.
+A completion receipt includes `archived`. Repeating completion with the original upload ID and whole-file digest returns the same job identity. The initial receipt is retained under `_receipts`. A replay verifies original bytes. The response status describes initial submission. Clients query the job for current progress. An affirmative receipt permits clearing the Web resume key. Phone cleanup additionally requires a matching final publication and verified original through the cache proof endpoint.
 
 ### 2.4 Jobs Endpoints
 
-- `GET /api/captures` lists pending originals outside the volatile queue. The response has a `captures` array with `capture_id`, `space_id`, `title`, `captured_at` and `engine`.
+- `GET /api/captures` lists pending originals outside the volatile queue. The response has a `captures` array with `capture_id`, `space_id`, `title`, `captured_at`, `engine` and `has_preview`. A separate `recovery_folders` list identifies files retained for manual review.
 - `POST /api/captures/{capture_id}/retry` accepts optional engine and preset overrides, verifies the saved recording and returns a new job receipt. Cloud execution requires explicit `engine=gsplat` and an enabled node.
+- `DELETE /api/captures/{capture_id}` permanently removes a retained original without an active space. It expires an interrupted submission and clears verified staging files first. An active job, a published space or unknown files prevent completion.
 - A system shutdown interrupting active training records `FAILED / ERR_WORKER_STOPPED`. Explicit cancellation records `CANCELLED`. Both retain original footage.
 
 
@@ -596,8 +609,15 @@ Request JSON (all fields optional):
 ```
 Response `200 OK`: Updated `SpaceDetail` object.
 
+#### Snapshot and cache verification
+
+Summaries and details include `snapshot_id`, a content fingerprint of the manifest excluding the operation receipt map. A lower revision or different snapshot at the same revision calls for explicit recovery. Unchanged snapshots permit skipping repeated detail requests. The phone verifies cached assets on full refresh and periodically.
+
+- `GET /api/spaces/{id}/cache-proof` verifies the active model and reports its digest, the optional audio digest, snapshot, publication, space ID and capture ID. Adding `?include_original=true` verifies and returns `raw_sha256` for a final publication. Missing or mismatching bytes prevent local cleanup.
+- `GET /api/spaces/{id}/mobile-model?snapshot=...` returns a disposable derivative in the original format, or 409 if the snapshot changed. `X-Model-SHA256` and `X-Model-Count` accompany the file. Models are capped at 500,000 points and SPZ at SH2. Standard binary vertex-only PLY and fixed-row SPLAT are also supported. A phone share of a derivative records the derivative's count and digest.
+
 #### `DELETE /api/spaces/{id}`
-Permanently deletes a space archive directory `vault/{id}/` after confirming no active reconstruction job targets `{id}` (otherwise returns `409 ERR_SPACE_BUSY`). A sharing violation during rename returns `409 ERR_SPACE_BUSY`. Once the rename succeeds the space is gone from the gallery. The next startup retries removal of any locked temporary directories.
+Removes the published space and its models, pins and photos after confirming no active job targets it. The default keeps a verified original in `_captures`. Only the explicitly confirmed `?purge_original=true` path also removes the associated original and staging copy. When applicable the response includes `capture_id` and `original` equal to `retained` or `purged`. Busy spaces return 409. A successful directory rename removes the space from the gallery. A marked deletion folder may be reclaimed at restart if files were locked.
 Response `200 OK`:
 ```json
 {
@@ -607,6 +627,8 @@ Response `200 OK`:
 ```
 
 #### `PATCH /api/spaces/{id}/pins`
+
+New callers supply a unique `operation_id` on each change. The result's `applied_changes[operation_id]` gives `pin_id`, `outcome` and `fingerprint`. A retry with the same content can recover this mapping from the root manifest. A reused ID with different content fails with 409. Non-overlapping field edits merge. An actual conflict returns the destination copy's ID and subsequent edits follow that copy. An explicit `reposition=true` with the active `source_frame` clears pending placement even when the numeric position did not change. Pin IDs must be unique at import and publication as well as during edits.
 Current clients submit `base_revision` and an array of `changes`. Each entry contains a unique `id`, `before` and `after` snapshots (null for absent), plus an optional `source_frame`. The Worker checks the revision under the space lock. Retry a conflict with a fresh revision and the original change set. Different IDs merge independently. Concurrent updates to one ID preserve a deterministic `conflict_` copy. A concurrent edit takes precedence over deletion. Unregistered positions are retained in `unplaced_pins` until repositioned. An over-limit merge leaves both sides unchanged.
 
 The legacy form below atomically replaces the `pins` array in `vault/{id}/manifest.json` (max 100 pins; >100 returns `400 ERR_PIN_LIMIT_EXCEEDED`).
@@ -662,6 +684,8 @@ Response `200 OK`:
 
 #### Model versions
 
+Restoring a version in the current coordinate frame keeps the user's current view. Set `?restore_camera=true` to opt into its historical camera. Changing frames restores the selected version's camera and re-evaluates unplaced pins.
+
 `GET /api/spaces/{id}/versions` returns a `versions` array with version ID, active flag, publication state and reconstruction statistics. `POST /api/spaces/{id}/versions/{version}/restore` verifies geometry, switches the active manifest and returns updated space details. The live title, location, attachments and pin text survive a restore. Clients follow the manifest paths and invalidate cached geometry by model version.
 
 #### `GET /vault/{space_id}/{file_path:path}`
@@ -693,7 +717,7 @@ Static file route serving files inside `vault/`. Must block `..` traversal, serv
   Mobile sends JSON string via `webViewRef.current?.postMessage(raw)` (or `injectJavaScript` dispatching a `MessageEvent`).  
   Viewer MUST listen on **both** `window.addEventListener("message", handler)` and `document.addEventListener("message", handler)` (for Android WebView compatibility) and parse both string and object `event.data`.
 
-### 3.2 Strongly Typed Message Definitions (Locked 8 Event Types)
+### 3.2 Strongly Typed Message Definitions
 
 ```ts
 export type BridgeProtocolVersion = "keepspace-bridge/v1";
@@ -719,6 +743,8 @@ export type ViewerMode = "orbit" | "pin" | "clean";
 // --- Host (Mobile / Parent) -> Viewer ---
 
 export interface LoadSpacePayload {
+  requestId?: string;
+  coordinateFrame?: string | null;
   spaceId: string;
   splatUrl: string;
   /** Optional base64-encoded splat binary for strict offline Android WebView environments */
@@ -776,6 +802,7 @@ export interface CameraSaveDefaultEventPayload {
 }
 
 export interface ErrorPayload {
+  requestId?: string;
   code:
     | "ERR_NO_SURFACE_HIT"
     | "ERR_LOAD_FAILED"
@@ -793,6 +820,8 @@ export type HostToViewerMessage =
   | { protocol: BridgeProtocolVersion; type: "CAMERA_SAVE_DEFAULT"; payload: CameraSaveDefaultRequestPayload; timestamp: number };
 
 export type ViewerToHostMessage =
+  | { protocol: BridgeProtocolVersion; type: "MODEL_LOADED"; payload: {spaceId: string; requestId: string}; timestamp: number }
+  | { protocol: BridgeProtocolVersion; type: "FIRST_FRAME"; payload: {spaceId: string; requestId: string}; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: "READY"; payload: ReadyPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: "PIN_PLACED"; payload: PinPlacedPayload; timestamp: number }
   | { protocol: BridgeProtocolVersion; type: "PIN_SELECTED"; payload: PinSelectedPayload; timestamp: number }
@@ -801,6 +830,8 @@ export type ViewerToHostMessage =
 ```
 
 ### 3.3 Behavioral Invariants
+
+For a correlated load, `MODEL_LOADED` confirms decoding and GPU setup. `FIRST_FRAME` follows a successful sorted draw. Transfer completion and watchdog expiry cannot signal success. The native host ignores stale request IDs and offers retry on timeout or failure.
 1. On startup in `?embed=1` mode, Viewer emits `READY` once the WebGL2 context is initialized.
 2. When `LOAD_SPACE` arrives with the **same** `spaceId` and `splatUrl` (and no new `splatBase64`), Viewer updates `pins` and `initialCamera` in-place without reloading the 3D splat geometry.
 3. In `"pin"` mode, tapping a 3D surface raycasts/unprojects against the splat cloud and emits `PIN_PLACED` with the world `(x, y, z)` coordinates; tapping empty background with no splat hit emits `ERROR` with `code: "ERR_NO_SURFACE_HIT"`.

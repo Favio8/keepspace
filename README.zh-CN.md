@@ -35,11 +35,17 @@
 
 ## 升级与恢复
 
+本节适用于当前源码。上面的预览版 1 下载链接仍指向历史发行包。本轮改动见 [30 项修复和验证记录](docs/INTEGRITY.zh-CN.md)。
+
 请一起更新电脑与手机。旧版空间可直接读取。新版本会写入额外字段，严格校验旧格式的程序需要同步升级。升级前请停止节点，独立备份整个相册和数据目录。未完成的原片可能保存在 `vault/_captures/` 或旧版 `data/recordings/`。
 
 - 在电脑侧栏的「待恢复原片」重试中断的计算。进入「重新生成」可恢复模型历史版本。若相机轨迹无法可靠对齐，打开「锚点列表」，选择「待定位」并点选新位置。
 - 手机长按相册卡片，可离线重命名或导出 ZIP 分享包。分享前检查锚点文字和照片内容。原片和精确位置字段不会打包。
 - 默认关闭 Colab。主动选择云端训练会发送抽帧图片及稀疏点云，可能消耗付费配额。异常退出后请核对会话状态。
+- 手机在电脑确认原片并成功发布正式模型后才自动清理录像。失败或取消时可以导出原片。删除电脑空间默认保留原片，彻底删除需要单独确认。
+- 手机每个空间显示最多 100 个锚点。新增内容超限时请打开「锚点列表」处理草稿。旧版未同步的删除操作可能需要在「节点与设置」中确认。
+- 电脑恢复旧备份后，手机保留本机副本。请先导出需要保留的内容，再在「节点与设置」中选择重下。手动清除缓存后，须再次点开空间才会下载模型。
+- 源码和安装版使用不同的路径基准。安装版请参考 [专用配置模板](apps/desktop/standalone.env.example)。相册目录和任务数据目录必须彼此独立。
 
 [归档与备份说明](docs/VAULT_SPEC.md) · [跨端接口](docs/CONTRACTS.md) · [34 项整改与验收记录](docs/RELIABILITY.zh-CN.md)
 
@@ -110,7 +116,7 @@ flowchart LR
 
 ### 从源码一键启动（Windows / macOS / Linux）
 
-提前安装 **[Python 3.11+](https://www.python.org/downloads/)** 与 **[Node.js 20+ LTS](https://nodejs.org/)** 即可：
+安装 **[Python 3.11+](https://www.python.org/downloads/)** 与 **[Node.js 22.13+](https://nodejs.org/)**，以便运行包含内存 SQLite 的手机端测试。
 
 ```powershell
 # Windows 11：直接双击 start.bat，或在终端执行：
@@ -267,14 +273,15 @@ apps/worker/.venv/Scripts/pytest.exe apps/worker/tests -v -W error
 # 端到端闭环验证（断点续传 -> 重建 -> 锚点附件 -> 删 SQLite 零丢失恢复，6/6）
 apps/worker/.venv/Scripts/python.exe scripts/e2e_verify.py
 
-# Viewer 单测+ 无头浏览器 WebGL2 全链路验收（81/81）
-npm --prefix packages/viewer run verify
+# 重新构建两种查看器。浏览器联调自行创建临时相册。
+npm --prefix packages/viewer run build:all
+npm --prefix packages/viewer run verify -- --with-worker
 
 # Desktop Rust 单元测试与格式校验
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 
-# Mobile TypeScript 与 Expo Doctor（18/18）
+# Mobile 业务回归与 TypeScript
 npm --prefix apps/mobile test
 npm --prefix apps/mobile run typecheck
 ```
