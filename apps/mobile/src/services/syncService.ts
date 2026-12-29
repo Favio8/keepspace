@@ -364,6 +364,27 @@ function sameGeneration(a: Manifest, b: Manifest): boolean {
   );
 }
 
+/** Drafts occupy no server slots. A desktop deletion must still reach the phone
+ * so the user can promote a draft without deleting another pin locally. */
+async function onlyDraftOperations(m: Manifest): Promise<boolean> {
+  const ids = new Set(m.pending_pins?.map((pin) => pin.id));
+  if (!ids.size) return false;
+  const [batch, rows] = await Promise.all([getPinBatch(m.id), listPinChanges(m.id)]);
+  return !batch && rows.length === ids.size && rows.every((row) => row.op === 'upsert' && ids.has(row.pinId));
+}
+
+function carryDrafts(current: Manifest, next: Manifest): void {
+  next.pending_pins = current.pending_pins;
+  const frame = next.coordinate_frame_id ?? 'legacy';
+  for (const draft of current.pending_pins ?? []) {
+    const from = current.unplaced_pins?.[draft.id] ?? current.coordinate_frame_id ?? 'legacy';
+    if (from !== frame) {
+      next.unplaced_pins ??= {};
+      next.unplaced_pins[draft.id] = from;
+    }
+  }
+}
+
 async function pinSnapshot(spaceId: string, row: PendingSyncRow): Promise<PinBatch | null> {
   const m = await readManifest(spaceId);
   if (!m) throw new Error('本地空间暂不可读，已保留待同步修改');
@@ -1081,23 +1102,28 @@ async function downloadSpaceTrackedImpl(
         listPendingAttachments(spaceId),
       ]);
       const isDirty = dirtyKinds.size > 0 || pendingAtts.length > 0;
-      if (isDirty) {
-        const cur = await readManifest(spaceId);
-        if (cur) {
-          // A concurrent edit owns its original model until it has been acknowledged.
-          finalManifest = cur;
-          return;
-        }
-      }
       const current = await readManifest(spaceId);
+      if (isDirty && !current) throw new Error('本地有未同步的记录，暂缓更新');
       if (
         current &&
-        (!sameJson(current, local) ||
-          current.pending_pins?.length ||
-          (!force && (current.revision ?? 0) > (manifest.revision ?? 0)))
+        (!sameJson(current, local) || (!force && (current.revision ?? 0) > (manifest.revision ?? 0)))
       ) {
         finalManifest = current;
         return;
+      }
+      if (current && (isDirty || current.pending_pins?.length)) {
+        // Recheck after network I/O, under the same lock as savePin and promoteDraft.
+        // A live edit, in-flight operation or pending photo still owns the local scene.
+        if (
+          pendingAtts.length ||
+          dirtyKinds.size !== 1 ||
+          !dirtyKinds.has('pins') ||
+          !(await onlyDraftOperations(current))
+        ) {
+          finalManifest = current;
+          return;
+        }
+        carryDrafts(current, manifest);
       }
       if (splatMode === 'always' && !(await hasLocalSplat(manifest))) throw new Error('模型未能完整缓存');
       if (await writeManifestIfChanged(manifest)) changed = true;
@@ -1154,7 +1180,6 @@ export async function pullSpaces(client: ApiClient, full = false): Promise<PullR
   const [dirty, policies] = await Promise.all([dirtySpaceIds(), cachePolicies()]);
   const now = Date.now();
   const candidates = list.spaces.filter((s) => {
-    if (dirty.has(s.id)) return false;
     const record = policies.get(s.id);
     return (
       full ||
@@ -1177,6 +1202,13 @@ export async function pullSpaces(client: ApiClient, full = false): Promise<PullR
       if (idx >= candidates.length) return;
       const summary = candidates[idx];
       try {
+        if (dirty.has(summary.id)) {
+          const local = await readManifest(summary.id);
+          if (!local || !(await onlyDraftOperations(local))) continue;
+          const kinds = await dirtyKindsForSpace(summary.id);
+          if (kinds.size !== 1 || !kinds.has('pins') || (await listPendingAttachments(summary.id)).length)
+            continue;
+        }
         const policy = policies.get(summary.id);
         const audit = full || (!!policy && (now < policy.checked || now - policy.checked >= 24 * 60 * 60 * 1000));
         if ((await downloadSpaceTracked(client, summary.id, { audit })).changed) changed = true;

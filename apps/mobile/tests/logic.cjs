@@ -226,6 +226,58 @@ sqliteTest("a full server shows the real 100 pins plus drafts and retries indepe
   );
 });
 
+sqliteTest("desktop can free a slot while an offline draft survives restart and promotion", async (t) => {
+  const first = await fixture(t);
+  const shared = Array.from({ length: 100 }, (_, i) => pin("slot" + i));
+  await first.vault.writeManifestAtomic(album(shared));
+  first.mem.set(first.vault.spaceFileUri("s", "old.spz"), "model");
+  const saved = await first.edits.savePin("s", { ...pin("offline"), id: null, frame: "old-frame" });
+  const [draft] = saved.pending_pins;
+  const { client, sql, vault, sync, edits } = await first.open();
+  const before = await sql.listPinChanges("s");
+  const remote = { ...album(shared.slice(1)), revision: 2, snapshot_id: "s2" };
+  client.listSpaces = async () => ({ spaces: [remote] });
+  client.getSpace = async () => remote;
+  assert.deepEqual((await sync.pullSpaces(client)).failures, []);
+  const refreshed = await vault.readManifest("s");
+  assert.equal(refreshed.pins.length, 99);
+  assert.deepEqual(refreshed.pending_pins, [draft]);
+  assert.deepEqual(await sql.listPinChanges("s"), before);
+  assert.equal(refreshed.unplaced_pins[draft.id], "old-frame");
+  await edits.promoteDraft("s", draft.id);
+  client.patchPins = async (_, { changes }) => {
+    assert.equal(changes.length, 1);
+    const [op] = changes;
+    assert.deepEqual(op.after, draft);
+    assert.equal(op.source_frame, "old-frame");
+    return ack({ ...remote, pins: [...remote.pins, draft], unplaced_pins: { [draft.id]: "old-frame" } }, op);
+  };
+  assert.equal((await sync.pushDirty(client)).pushed, 1);
+  assert.deepEqual(await sql.listPinChanges("s"), []);
+  const confirmed = await vault.readManifest("s");
+  assert.equal(confirmed.pins.length, 100);
+  assert.equal(confirmed.pending_pins, undefined);
+  assert.equal(confirmed.pins.filter((p) => p.id === draft.id).length, 1);
+});
+
+sqliteTest("refreshing drafts cannot overwrite an edit saved during the request", async (t) => {
+  const { client, vault, sync, edits, mem } = await fixture(t);
+  const shared = Array.from({ length: 100 }, (_, i) => pin("slot" + i));
+  await vault.writeManifestAtomic(album(shared));
+  mem.set(vault.spaceFileUri("s", "old.spz"), "model");
+  await edits.savePin("s", { ...pin("offline"), id: null });
+  const remote = { ...album(shared.slice(1)), revision: 2, snapshot_id: "s2" };
+  client.listSpaces = async () => ({ spaces: [remote] });
+  client.getSpace = async () => {
+    await edits.savePin("s", { ...shared[1], title: "saved during request", opened: shared[1] });
+    return remote;
+  };
+  assert.deepEqual((await sync.pullSpaces(client)).failures, []);
+  const local = await vault.readManifest("s");
+  assert.equal(local.pins[1].title, "saved during request");
+  assert.equal(local.pending_pins[0].title, "offline");
+});
+
 sqliteTest("open editor preserves desktop photos and keeps both conflicting titles", async (t) => {
   const { vault, edits } = await fixture(t);
   const opened = pin("p"),

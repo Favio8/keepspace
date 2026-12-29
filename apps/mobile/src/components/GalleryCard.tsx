@@ -193,7 +193,7 @@ const styles = StyleSheet.create({
   /** The status chip yields space first on narrow (360 dp, 2-column) cards. */
   chipMain: { flexShrink: 1, minWidth: 0 },
   chipCloud: { backgroundColor: colors.glassDarkStrong },
-  chipDirty: { backgroundColor: colors.glassDark },
+  chipDirty: { backgroundColor: colors.glassDark, position: 'absolute', top: 24, right: 0 },
   chipText: { fontSize: 10, lineHeight: 13, fontWeight: '600', color: colors.onDark, flexShrink: 1 },
   dirtyDot: { width: 5, height: 5, borderRadius: 3, backgroundColor: colors.warn },
   pinBadge: {
