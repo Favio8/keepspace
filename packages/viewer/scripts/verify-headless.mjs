@@ -662,13 +662,19 @@ function encodeVeilPly(back, veilAlpha) {
   return Buffer.concat([Buffer.from(header, "latin1"), Buffer.from(body.buffer)]);
 }
 
-/** Streams `bytes` into an embed page through __ksStream* and waits `waitMs`; returns an ERROR payload or null. */
-async function streamInto(page, bytes, spaceId, format, cam, waitMs = 1600) {
+/** Inspect the pose in the same microtask as the load, before the next animation frame. */
+async function streamAndInspect(page, bytes, spaceId, format, cam) {
   await page.evaluate("window.__out.length = 0; 0");
   await page.evaluate(`window.__ksStreamStart(${bytes.length})`);
   const b64 = bytes.toString("base64");
   for (let o = 0; o < b64.length; o += 1 << 20) await page.evaluate(`window.__ksStreamChunk(${JSON.stringify(b64.slice(o, o + (1 << 20)))})`);
-  await page.evaluate(`window.__ksStreamFinish(${JSON.stringify({ spaceId, splatUrl: "", splatFormat: format, initialCamera: cam, pins: [] })})`);
+  const payload = { spaceId, splatUrl: "", splatFormat: format, initialCamera: cam, pins: [] };
+  return page.evaluate(`window.__ksStreamFinish(${JSON.stringify(payload)}).then(() => window.KeepSpaceViewer.inspect())`);
+}
+
+/** Streams `bytes` into an embed page through __ksStream* and waits `waitMs`; returns an ERROR payload or null. */
+async function streamInto(page, bytes, spaceId, format, cam, waitMs = 1600) {
+  await streamAndInspect(page, bytes, spaceId, format, cam);
   if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
   const err = await page.evaluate("window.__out.find(m=>m.type==='ERROR')");
   return err ? JSON.stringify(err.payload) : null;
@@ -1022,55 +1028,57 @@ if (!process.argv.includes("--worker-only")) {
   const camInit = { ...manifest.initial_camera };
   const initOffset = vsub(camInit.position, camInit.target);
   const initDist = vlen(initOffset);
-  const pollIntro = async (timeout = 6000) => {
-    const t0 = Date.now();
-    for (;;) {
-      const st = await inspect().catch(() => null);
-      if (st?.intro) return st;
-      if (Date.now() - t0 > timeout) return null;
-      await sleep(20);
+  const setReducedMotion = async (reduce) => {
+    const value = reduce ? "reduce" : "no-preference";
+    await p.cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
+    if (await p.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches") !== reduce) {
+      throw new Error("Could not emulate prefers-reduced-motion " + value);
     }
   };
   {
-    await streamInto(p, plyBytes, "intro_a", "ply", camInit, 0);
-    const first = await pollIntro();
-    const firstOff = first ? vsub(first.camera.position, first.camera.target) : [0, 0, 0];
+    // A Windows host can request reduced motion by default. Exercise both
+    // settings explicitly and leave enough frame time for a real pointer event.
+    await setReducedMotion(false);
+    await p.setViewport(720, 450);
+    const first = await streamAndInspect(p, plyBytes, "intro_a", "ply", camInit);
+    const firstOff = vsub(first.camera.position, first.camera.target);
     await p.waitFor("!window.KeepSpaceViewer.inspect().intro", 4000).catch(() => null);
     const landed = await inspect();
     const exact = maxDiff(landed.camera.position, camInit.position) < 2e-3 && maxDiff(landed.camera.target, camInit.target) < 2e-3;
     check("opening micro-dolly starts pulled back / offset and lands exactly on initial_camera",
-      !!first && vlen(firstOff) / initDist > 1.004 && vlen(firstOff) / initDist <= 1.0501 && angleDeg(firstOff, initOffset) > 0.2 && angleDeg(firstOff, initOffset) <= 2.6 && !landed.intro && exact,
-      first ? `start ×${(vlen(firstOff) / initDist).toFixed(4)} dist, ${angleDeg(firstOff, initOffset).toFixed(2)}° side → landed ${JSON.stringify(landed.camera.position)} vs ${JSON.stringify(camInit.position)}` : "intro never started");
+      first.intro && vlen(firstOff) / initDist > 1.004 && vlen(firstOff) / initDist <= 1.0501 && angleDeg(firstOff, initOffset) > 0.2 && angleDeg(firstOff, initOffset) <= 2.6 && !landed.intro && exact,
+      first.intro ? `start ×${(vlen(firstOff) / initDist).toFixed(4)} dist, ${angleDeg(firstOff, initOffset).toFixed(2)}° side → landed ${JSON.stringify(landed.camera.position)} vs ${JSON.stringify(camInit.position)}` : "intro never started");
 
     // Capture the pose at dispatch. Under load several frames can elapse between
     // a CDP poll and mousePressed, so the remaining travel is not a reliable test.
-    await p.mouse("mouseMoved", 720, 450, 0);
+    await p.mouse("mouseMoved", 360, 225, 0);
     await p.evaluate(`window.addEventListener("pointerdown", () => {
       window.__poseAtPress = window.KeepSpaceViewer.inspect();
     }, { capture: true, once: true }); 0`);
-    await streamInto(p, plyBytes, "intro_b", "ply", camInit, 0);
-    const running = await pollIntro();
-    await p.mouse("mousePressed", 720, 450);
+    const running = await streamAndInspect(p, plyBytes, "intro_b", "ply", camInit);
+    await p.mouse("mousePressed", 360, 225);
     const afterPress = await inspect();
     const beforePress = await p.evaluate("window.__poseAtPress");
     await sleep(350);
     const held = await inspect();
-    await p.mouse("mouseReleased", 720, 450);
+    await p.mouse("mouseReleased", 360, 225);
     const drift = beforePress ? Math.max(...[afterPress, held].flatMap(({ camera }) => [
       maxDiff(camera.position, beforePress.camera.position),
       maxDiff(camera.target, beforePress.camera.target),
     ])) : Infinity;
     check("pointer down cancels the micro-dolly immediately (camera stays where it was, user in control)",
-      !!running && beforePress?.intro === true && afterPress.intro === false && !held.intro && drift < 1e-5,
+      running.intro && beforePress?.intro === true && afterPress.intro === false && !held.intro && drift < 1e-5,
       `intro at press=${beforePress?.intro} → after press=${afterPress.intro}, maximum pose drift ${drift.toExponential(2)}`);
 
-    await p.cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    await streamInto(p, plyBytes, "intro_reduced", "ply", camInit, 0);
-    const sawIntro = await pollIntro(1500);
-    await p.cdp("Emulation.setEmulatedMedia", { features: [] });
+    await setReducedMotion(true);
+    const reduced = await streamAndInspect(p, plyBytes, "intro_reduced", "ply", camInit);
+    await sleep(1500);
     const still = await inspect();
     check("prefers-reduced-motion: no micro-dolly, camera opens exactly on initial_camera",
-      !sawIntro && maxDiff(still.camera.position, camInit.position) < 2e-3, `intro seen ${!!sawIntro}, pose ${JSON.stringify(still.camera.position)}`);
+      !reduced.intro && !still.intro && maxDiff(reduced.camera.position, camInit.position) < 2e-3 &&
+      maxDiff(still.camera.position, camInit.position) < 2e-3, `intro seen ${reduced.intro}, pose ${JSON.stringify(still.camera.position)}`);
+    await p.cdp("Emulation.setEmulatedMedia", { features: [] });
+    await p.setViewport(1440, 900);
   }
 
   // ---- volumetric sway via window.__ksSetSway (outside keepspace-bridge/v1) ----
