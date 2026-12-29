@@ -167,12 +167,33 @@ def test_slow_existing_worker_cannot_spawn_duplicate(isolated):
     isolated.run_tray.assert_called_once_with(9012, False, None)
 
 
+@pytest.mark.parametrize("progressing", [True, False])
+def test_recovery_wait_needs_fresh_progress(tmp_path, monkeypatch, progressing):
+    marker = tmp_path / "test.startup"
+    marker.write_text("正在加载节点运行环境", encoding="utf-8")
+    child = SimpleNamespace(keepspace_progress=marker, poll=lambda: None)
+    ticks = [0, 1, 1, 65, 65, 120] if progressing else [0, 1, 1, 65, 92]
+
+    def advance(_):
+        if progressing:
+            marker.write_text("正在恢复原片 1/2", encoding="utf-8")
+
+    monkeypatch.setattr(desktop, "time", SimpleNamespace(monotonic=Mock(side_effect=ticks), sleep=advance))
+    monkeypatch.setattr(desktop, "is_worker_healthy", Mock(side_effect=[False, False, True]))
+    if progressing:
+        desktop.wait_for_worker(child, 9012)
+    else:
+        with pytest.raises(RuntimeError, match="超时"):
+            desktop.wait_for_worker(child, 9012)
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("early_exit", [True, False])
 def test_startup_error_stops_child_and_reports(isolated, monkeypatch, early_exit):
     isolated.is_worker_healthy.return_value = False
     child = isolated.start_worker.return_value
     child.poll.return_value = 1 if early_exit else None
-    clock = Mock(side_effect=[0, 1, 16])
+    clock = Mock(side_effect=[0, 1, 31])
     monkeypatch.setattr(isolated, "time", SimpleNamespace(monotonic=clock, sleep=Mock()))
     assert isolated.main([]) == 1
     isolated.show_error.assert_called_once()

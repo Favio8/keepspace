@@ -75,7 +75,7 @@ def stage(destination: Path) -> None:
     demo.mkdir(parents=True)
     for name in ("scene.ply", "manifest.json"):
         shutil.copy2(ROOT / "samples/demo_scene" / name, demo)
-    shutil.copy2(ROOT / ".env.example", destination)
+    shutil.copy2(ROOT / "apps/desktop/standalone.env.example", destination / ".env.example")
 
 
 # A ._pth would suppress PYTHONPATH. Check the normal Windows path calculation

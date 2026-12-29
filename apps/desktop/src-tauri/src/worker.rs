@@ -131,6 +131,13 @@ impl Runtime {
                 let key = caps.get(1).or_else(|| caps.get(2)).unwrap().as_str();
                 env::var(key).unwrap_or_else(|_| caps[0].to_owned())
             });
+            if let Some(data) = &self.user_data {
+                let path = Path::new(expanded.as_ref());
+                if path == Path::new("../../vault") {
+                    return Some(data.join("vault"));
+                }
+                return Some(data.join(path));
+            }
             Some(self.worker.join(expanded.as_ref()))
         })
         .unwrap_or_else(|| self.user_data.as_ref().unwrap_or(&self.root).join("vault"))
@@ -140,7 +147,12 @@ impl Runtime {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
         let secret = format!("{:032x}", u128::from_le_bytes(bytes));
+        getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
+        let progress = ProgressFile(
+            env::temp_dir().join(format!("ks-start-{:032x}.txt", u128::from_le_bytes(bytes))),
+        );
         let mut vars: Vec<(&str, OsString)> = vec![
+            ("KEEPSPACE_STARTUP_PROGRESS", progress.0.clone().into()),
             ("PYTHONUNBUFFERED", "1".into()),
             ("PYTHONIOENCODING", "utf-8".into()),
             ("PYTHONNOUSERSITE", "1".into()),
@@ -162,6 +174,7 @@ impl Runtime {
         let process = ManagedWorker::spawn(&self.python, &self.worker, log, &vars)?;
         Ok(Child {
             process,
+            progress,
             secret,
             ready: false,
         })
@@ -278,7 +291,41 @@ fn rotate_log_if_needed(path: &Path, max_bytes: u64) {
     let _ = fs::rename(path, &backup);
 }
 
+struct ProgressFile(PathBuf);
+
+impl Drop for ProgressFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct StartupWindow {
+    deadline: Instant,
+    hard_stop: Instant,
+    message: String,
+}
+
+impl StartupWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + Duration::from_secs(30),
+            hard_stop: now + Duration::from_secs(1800),
+            message: String::new(),
+        }
+    }
+
+    fn advance(&mut self, now: Instant, message: String) -> bool {
+        if message.is_empty() || message == self.message {
+            return false;
+        }
+        self.message = message;
+        self.deadline = (now + Duration::from_secs(90)).min(self.hard_stop);
+        true
+    }
+}
+
 struct Child {
+    progress: ProgressFile,
     process: ManagedWorker,
     secret: String,
     ready: bool,
@@ -459,7 +506,11 @@ impl WorkerSupervisor {
         }
     }
 
-    fn ensure_running(&self, child: &mut Option<Child>) -> io::Result<()> {
+    fn ensure_running(
+        &self,
+        child: &mut Option<Child>,
+        on_progress: impl Fn(String),
+    ) -> io::Result<()> {
         let runtime = self.runtime()?;
         if healthy(self.port, PROBE_TIMEOUT) {
             // Never send shutdown to an external worker, including on restart.
@@ -479,7 +530,7 @@ impl WorkerSupervisor {
         }
         rotate_log_if_needed(&self.log_path, MAX_LOG_BYTES);
         let managed = child.insert(runtime.spawn(self.port, self.open_log()?)?);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut startup = StartupWindow::new(Instant::now());
         while !self.quitting.load(Ordering::Acquire)
             && !self.restart_requested.load(Ordering::Acquire)
         {
@@ -488,18 +539,23 @@ impl WorkerSupervisor {
                     "算力节点启动失败（退出码 {code}），请查看运行日志。"
                 )));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(message) = fs::read_to_string(&managed.progress.0) {
+                if startup.advance(Instant::now(), message) {
+                    on_progress(startup.message.clone());
+                }
+            }
+            let remaining = startup.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "算力节点启动超时（30 秒）。",
+                    "算力节点启动或恢复超时，请检查磁盘及日志。".to_string(),
                 ));
             }
             if healthy(self.port, PROBE_TIMEOUT.min(remaining)) {
                 managed.ready = true;
                 return Ok(());
             }
-            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            thread::sleep(POLL.min(startup.deadline.saturating_duration_since(Instant::now())));
         }
         Ok(())
     }
@@ -523,7 +579,7 @@ impl WorkerSupervisor {
     // sends requests, so startup, watchdog, restart and exit cannot race a drop.
     pub fn run(&self, rx: Receiver<Action>, notify: impl Fn(WorkerState)) {
         let publish = |status, message: Option<String>| {
-            if let Some(error) = &message {
+            if let ("error", Some(error)) = (status, &message) {
                 self.report(error);
             }
             let state = WorkerState {
@@ -542,7 +598,7 @@ impl WorkerSupervisor {
                 break;
             }
             self.restart_requested.store(false, Ordering::SeqCst);
-            let result = self.ensure_running(&mut child);
+            let result = self.ensure_running(&mut child, |msg| publish("starting", Some(msg)));
             if self.quitting.load(Ordering::Acquire) {
                 break;
             }
@@ -736,6 +792,20 @@ mod tests {
         .unwrap();
         assert_eq!(r.port(Some("0")), 9234);
         assert_eq!(r.port(Some("\u{feff}\"9001\"")), 9001);
+    }
+
+    #[test]
+    fn startup_only_extends_for_fresh_recovery_progress() {
+        let now = Instant::now();
+        let mut window = StartupWindow::new(now);
+        let original = window.deadline;
+        assert!(window.advance(now + Duration::from_secs(20), "recover 1".into()));
+        assert!(window.deadline > original);
+        let first = window.deadline;
+        assert!(!window.advance(now + Duration::from_secs(60), "recover 1".into()));
+        assert_eq!(window.deadline, first);
+        window.advance(now + Duration::from_secs(1799), "recover 2".into());
+        assert_eq!(window.deadline, window.hard_stop);
     }
 
     #[test]

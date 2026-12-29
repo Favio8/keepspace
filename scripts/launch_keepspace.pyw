@@ -194,14 +194,16 @@ def show_error(message: str) -> None:
 def start_worker(port: int) -> subprocess.Popen:
     global _owned_worker
     secret = secrets.token_urlsafe(32)
+    progress = LOG.parent / f".startup-{secrets.token_hex(8)}"
     with LOG.open("ab") as log:
         child = subprocess.Popen(
             [str(SCRIPTS / "python.exe"), "run.py"], cwd=WORKER,
             creationflags=NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env={**os.environ, "PORT": str(port), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
-                 "KEEPSPACE_SHUTDOWN_SECRET": secret},
+                 "KEEPSPACE_SHUTDOWN_SECRET": secret, "KEEPSPACE_STARTUP_PROGRESS": str(progress)},
         )
+    child.keepspace_progress = progress
     _owned_worker = (child.pid, port, secret)
     return child
 
@@ -215,16 +217,30 @@ def port_in_use(port: int) -> bool:
 
 
 def wait_for_worker(child: subprocess.Popen | None, port: int) -> None:
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if child is not None and child.poll() is not None:
-            raise RuntimeError(f"相册启动时意外退出，请检查端口 {port} 是否已被占用。")
-        if is_worker_healthy(port):
-            return
-        time.sleep(0.25)
+    start = time.monotonic()
+    deadline = start + (30 if child else 15)
+    marker = getattr(child, "keepspace_progress", None)
+    previous = ""
+    try:
+        while time.monotonic() < deadline:
+            if child is not None and child.poll() is not None:
+                raise RuntimeError(f"相册启动时意外退出，请检查端口 {port} 是否已被占用。")
+            if is_worker_healthy(port):
+                return
+            if isinstance(marker, Path):
+                with suppress(OSError):
+                    message = marker.read_text(encoding="utf-8")
+                    if message and message != previous:
+                        previous = message
+                        deadline = min(start + 1800, time.monotonic() + 90)
+            time.sleep(0.25)
+    finally:
+        if isinstance(marker, Path):
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
     if child is None:
         raise RuntimeError(f"端口 {port} 已被占用，无法连接 KeepSpace。请关闭占用该端口的程序后重试。")
-    raise RuntimeError("等待相册启动超过 15 秒，请稍后重试。")
+    raise RuntimeError("相册启动或恢复超时，请检查磁盘和日志。")
 
 
 def request_shutdown(group: int) -> None:
