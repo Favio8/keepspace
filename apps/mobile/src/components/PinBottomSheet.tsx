@@ -13,7 +13,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -48,6 +48,8 @@ export type PinSheetState =
   | { kind: 'edit'; pinId: string; opened: MemoryPin; frame: string }
   | { kind: 'list' };
 
+export type PinEditStatus = 'clean' | 'dirty' | 'saving';
+
 export interface PinBottomSheetProps {
   spaceId: string;
   manifest: Manifest;
@@ -55,6 +57,8 @@ export interface PinBottomSheetProps {
   bottomInset: number;
   onClose: () => void;
   onChange: (next: PinSheetState) => void;
+  onReposition: (pin: MemoryPin) => void;
+  editStatus: MutableRefObject<PinEditStatus>;
   /** Called with the freshly persisted manifest after save / delete. */
   onPersisted: (manifest: Manifest, action: 'saved' | 'deleted') => void;
 }
@@ -241,6 +245,7 @@ function PinForm({
   position,
   frame,
   pin,
+  editStatus,
   onCancel,
   onSaved,
 }: {
@@ -248,6 +253,7 @@ function PinForm({
   position: Vec3;
   frame: string;
   pin: MemoryPin | null;
+  editStatus: MutableRefObject<PinEditStatus>;
   onCancel: () => void;
   onSaved: (m: Manifest) => void;
 }): JSX.Element {
@@ -258,6 +264,12 @@ function PinForm({
   const [error, setError] = useState<string | null>(null);
   const noteRef = useRef<TextInput>(null);
   const left = MANIFEST_LIMITS.pinPhotosMax - photos.length;
+  const dirty = title !== (pin?.title ?? '') || note !== (pin?.note ?? '') ||
+    photos.length !== (pin?.photos.length ?? 0) || photos.some((uri, index) => pin?.photos[index] !== uri);
+  useLayoutEffect(() => {
+    editStatus.current = saving ? 'saving' : dirty ? 'dirty' : 'clean';
+    return () => { editStatus.current = 'clean'; };
+  }, [dirty, saving, editStatus]);
 
   const pick = async (): Promise<void> => {
     if (left <= 0) return;
@@ -277,12 +289,13 @@ function PinForm({
   };
 
   const save = async (): Promise<void> => {
-    if (saving) return;
+    if (editStatus.current === 'saving') return;
     if (!title.trim()) {
       setError('请填写记忆标题');
       return;
     }
     Keyboard.dismiss();
+    editStatus.current = 'saving';
     setSaving(true);
     setError(null);
     try {
@@ -290,6 +303,7 @@ function PinForm({
       onSaved(next);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      editStatus.current = dirty ? 'dirty' : 'clean';
       setSaving(false);
     }
   };
@@ -301,6 +315,7 @@ function PinForm({
       </View>
       <TextInput
         value={title}
+        editable={!saving}
         onChangeText={setTitle}
         placeholder="标题，例如：窗边的那盆绿萝"
         placeholderTextColor={colors.stoneLight}
@@ -313,6 +328,7 @@ function PinForm({
       <TextInput
         ref={noteRef}
         value={note}
+        editable={!saving}
         onChangeText={setNote}
         placeholder="写点什么：那天发生了什么、和谁在一起…"
         placeholderTextColor={colors.stoneLight}
@@ -339,6 +355,7 @@ function PinForm({
               {uri ? <Image source={{ uri }} style={styles.thumbImg} /> : <View style={styles.thumbImg} />}
               <Pressable
                 onPress={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
+                disabled={saving}
                 style={styles.thumbRemove}
                 hitSlop={10}
                 accessibilityRole="button"
@@ -350,7 +367,7 @@ function PinForm({
           );
         })}
         {left > 0 ? (
-          <Pressable onPress={() => void pick()} style={styles.addThumb} accessibilityRole="button" accessibilityLabel="添加照片">
+          <Pressable disabled={saving} onPress={() => void pick()} style={styles.addThumb} accessibilityRole="button" accessibilityLabel="添加照片">
             <Ionicons name="images-outline" size={20} color={colors.stone} />
             <Text style={styles.addThumbText}>添加</Text>
           </Pressable>
@@ -379,7 +396,7 @@ function PinForm({
           )}
         </Pressable>
       </View>
-      <Text style={styles.footNote}>保存后立即存在手机上，连上电脑后自动同步</Text>
+      <Text style={styles.footNote}>保存后可在手机离线查看</Text>
     </>
   );
 }
@@ -391,12 +408,16 @@ function PinForm({
 function PinDetail({
   spaceId,
   pin,
+  unplaced,
+  onReposition,
   onEdit,
   onDelete,
   onBackToList,
 }: {
   spaceId: string;
   pin: MemoryPin;
+  unplaced: boolean;
+  onReposition: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onBackToList: () => void;
@@ -459,7 +480,17 @@ function PinDetail({
       </View>
       <View style={styles.detailMeta}>
         <Text style={styles.metaMono}>{formatDateTime(pin.created_at)}</Text>
+        <Pressable
+          onPress={onReposition}
+          accessibilityRole="button"
+          accessibilityLabel={unplaced ? '在当前模型上定位这条记忆' : '重新定位锚点'}
+          style={({ pressed }) => [styles.moveBtn, unplaced && styles.moveBtnActive, pressed && styles.pressed]}
+        >
+          <Ionicons name="locate-outline" size={17} color={colors.amber} />
+          <Text style={styles.label}>{unplaced ? '在画面上定位' : '重新定位'}</Text>
+        </Pressable>
       </View>
+      {unplaced ? <Text style={styles.noteEmpty}>模型已更新，选好新位置后，记忆会重新显示在画面上。</Text> : null}
       {pin.note ? <Text style={styles.note}>{pin.note}</Text> : <Text style={styles.noteEmpty}>没有写下文字</Text>}
       <View style={styles.formActions}>
         <Pressable onPress={onBackToList} style={styles.ghostBtn} accessibilityRole="button" accessibilityLabel="全部锚点">
@@ -539,7 +570,7 @@ function PinList({ manifest, onSelect, onPersisted }: { manifest: Manifest; onSe
                 <View style={styles.pinMark} />
                 <View style={{ flex: 1 }}>
                   <Text style={styles.listTitle} numberOfLines={1}>
-                    {manifest.unplaced_pins?.[item.id] ? '待电脑定位 · ' : item.id.startsWith('conflict_') ? '冲突副本 · ' : ''}{item.title}
+                    {manifest.unplaced_pins?.[item.id] ? '待定位 · ' : item.id.startsWith('conflict_') ? '冲突副本 · ' : ''}{item.title}
                   </Text>
                   <Text style={styles.metaMono}>{formatDateTime(item.created_at)}</Text>
                 </View>
@@ -570,6 +601,8 @@ export function PinBottomSheet({
   bottomInset,
   onClose,
   onChange,
+  onReposition,
+  editStatus,
   onPersisted,
 }: PinBottomSheetProps): JSX.Element | null {
   const { height: screenH } = useWindowDimensions();
@@ -675,7 +708,8 @@ export function PinBottomSheet({
           const y = Math.max(maxY, dragStart.current + g.dy);
           const visible = sheetH - y;
           if (visible < minH - 60 || g.vy > 1.4) {
-            releaseVelocity.current = g.vy;
+            if (editStatus.current === 'clean') releaseVelocity.current = g.vy;
+            else animateTo(maxY); // Dismissal can be declined or blocked while saving.
             onCloseRef.current();
             return;
           }
@@ -685,7 +719,7 @@ export function PinBottomSheet({
         },
         onPanResponderTerminate: () => animateTo(tyNow.current < minY / 2 ? maxY : minY),
       }),
-    [animateTo, minH, minY, sheetH, ty],
+    [animateTo, editStatus, minH, minY, sheetH, ty],
   );
 
   if (!rendered) return null;
@@ -701,6 +735,7 @@ export function PinBottomSheet({
         frame={view.frame}
         position={view.position}
         pin={null}
+        editStatus={editStatus}
         onCancel={onClose}
         onSaved={(m) => safePersisted(m, 'saved')}
       />
@@ -714,6 +749,7 @@ export function PinBottomSheet({
         frame={view.frame}
         position={pin.position}
         pin={pin}
+        editStatus={editStatus}
         onCancel={() => onChange({ kind: 'view', pinId: pin.id })}
         onSaved={(m) => safePersisted(m, 'saved')}
       />
@@ -725,6 +761,8 @@ export function PinBottomSheet({
         key={pin.id}
         spaceId={spaceId}
         pin={pin}
+        unplaced={!!manifest.unplaced_pins?.[pin.id]}
+        onReposition={() => onReposition(pin)}
         onEdit={() => onChange({ kind: 'edit', pinId: pin.id, opened:pin,
           frame:manifest.unplaced_pins?.[pin.id] ?? manifest.coordinate_frame_id ?? 'legacy' })}
         onBackToList={() => onChange({ kind: 'list' })}
@@ -914,6 +952,8 @@ const styles = StyleSheet.create({
   },
   detailTitle: { ...type.title, fontSize: 20, lineHeight: 27, flex: 1 },
   detailMeta: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: spacing.sm },
+  moveBtn: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingHorizontal: spacing.md, minHeight: 44, borderRadius: radius.pill },
+  moveBtnActive: { backgroundColor: colors.amberSoft },
   metaMono: { ...mono, fontSize: 12, color: colors.stone },
   note: { ...type.body, lineHeight: 23 },
   noteEmpty: { ...type.caption, fontSize: 13 },

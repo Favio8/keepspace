@@ -1,17 +1,4 @@
-/**
- * Screen 2 · 采集页 (Capture).
- * Full-bleed #0B0B0C video camera, collapsible 3-rule scanning guide, IMU stability glow that
- * never interrupts recording, SVG elapsed ring (30–60 s recommended, <10 s gentle warning,
- * auto-stop at 180 s), then the post-capture sheet that enqueues a resumable upload.
- *
- * Render budget: the recording clock lives in a tiny local store; only the timer pill, the hint
- * line and the ring colour subscribe to it (whole seconds), so <CameraView> never re-renders
- * while recording. Background heartbeat / job polling pause during a take.
- * Ambient audio: a top-bar toggle (persisted as `capture_record_audio`) chooses between recording
- * room sound and silent capture; it is locked during a take and also reflects a denied mic.
- * Compact landscape (phone on its side): shutter + controls dock to the right edge and the guide
- * scrolls, so nothing overlaps.
- */
+/** Offline capture. Stop is a local save, even when a computer is online. */
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
 import * as FileSystem from 'expo-file-system';
@@ -39,21 +26,21 @@ import { PostCaptureModal, type CaptureResult } from '../components/PostCaptureM
 import { RecordingRing } from '../components/RecordingRing';
 import { showToast } from '../components/Toast';
 import { useStabilityMonitor } from '../hooks/useStabilityMonitor';
-import { persistTake } from '../services/uploadQueue';
+import { enqueueCapture } from '../services/uploadQueue';
+import { beginCameraTake, finishCameraTake, CaptureSaveError, type EnqueueParams } from '../services/captureStorage';
 import { setCaptureActive } from '../services/nodeService';
 import { createStore, useStore, type Store } from '../state/store';
 import { getSetting, setSetting } from '../storage/database';
 import { colors, mono, radius, spacing, TOUCH_MIN } from '../theme/tokens';
-import { UPLOAD_LIMITS } from '../types/contracts';
-import { formatSeconds } from '../utils/format';
+import { CAMERA_STOP_SECONDS as MAX_SEC, recordingBudget, recordingHint, type Movement } from '../utils/captureGuide';
+import { formatSeconds, isoWithOffset } from '../utils/format';
 
 export interface CaptureScreenProps {
   onClose: () => void;
-  onQueued: () => void;
+  onQueued: (taskId?: string) => void;
 }
 
-const MAX_SEC = UPLOAD_LIMITS.maxDurationSec; // 180
-const MIN_SEC = UPLOAD_LIMITS.minRecommendedDurationSec; // 10
+type Phase = 'idle' | 'preparing' | 'recording' | 'saving';
 const RECOMMENDED: [number, number] = [30, 60];
 /** CameraX can crash when a recording is stopped immediately after it starts. */
 const MIN_RECORD_MS = 1000;
@@ -66,7 +53,6 @@ const RECORD_AUDIO_KEY = 'capture_record_audio';
 const SIDE_DOCK_W = 132;
 const KEEP_AWAKE_TAG = 'keepspace-capture';
 const LOW_DISK_WARN_BYTES = 500 * 1024 * 1024;
-const MIN_RECORD_DISK_BYTES = 50 * 1024 * 1024;
 
 const RULES: Array<{ icon: keyof typeof Ionicons.glyphMap; title: string; body: string }> = [
   { icon: 'sync-outline', title: '缓慢环绕 · 退后一步留足画面', body: '绕物体或房间慢慢走一圈，相邻画面保持大量重叠' },
@@ -75,14 +61,6 @@ const RULES: Array<{ icon: keyof typeof Ionicons.glyphMap; title: string; body: 
 ];
 
 type Clock = Store<{ sec: number }>;
-
-function hintFor(sec: number): { text: string; color: string } {
-  if (sec < MIN_SEC) return { text: `至少录制 ${MIN_SEC} 秒 · 推荐 30–60 秒`, color: colors.warn };
-  if (sec < RECOMMENDED[0]) return { text: '继续环绕 · 推荐 30–60 秒', color: colors.onDark };
-  if (sec <= RECOMMENDED[1]) return { text: '时长理想，可随时停止', color: colors.online };
-  if (sec < MAX_SEC - 15) return { text: '素材已足够 · 180 秒自动停止', color: colors.onDarkMuted };
-  return { text: `${Math.max(0, Math.ceil(MAX_SEC - sec))} 秒后自动停止`, color: colors.warn };
-}
 
 /** Pulsing red dot (native driver). */
 function RecDot(): JSX.Element {
@@ -111,13 +89,22 @@ function TimerPill({ clock }: { clock: Clock }): JSX.Element {
   );
 }
 
-function HintLine({ clock, recording, ready }: { clock: Clock; recording: boolean; ready: boolean }): JSX.Element {
-  const sec = useStore(clock, (s) => s.sec);
-  const hint = hintFor(sec);
+function HintLine({ clock, phase, ready, movement }: {
+  clock: Clock;
+  phase: Phase;
+  ready: boolean;
+  movement: Movement;
+}): JSX.Element {
+  const sec = useStore(clock, s => s.sec);
+  const text = phase === 'recording' ? recordingHint(sec, movement)
+    : phase === 'saving' ? '正在保存到手机…'
+    : phase === 'preparing' ? '正在检查可用空间…'
+    : ready ? '轻点开始 · 推荐 30–60 秒' : '相机准备中…';
   return (
-    <Text style={[styles.hint, { color: recording ? hint.color : colors.onDarkMuted }]} numberOfLines={2}>
-      {recording ? hint.text : ready ? '点击开始 · 推荐 30–60 秒' : '相机准备中…'}
-    </Text>
+    <View style={styles.hintWrap} pointerEvents="none">
+      <Text style={[styles.hint, phase === 'recording' && sec >= MAX_SEC - 12 && { color: colors.warn }]}
+        numberOfLines={3} accessibilityLiveRegion="polite">{text}</Text>
+    </View>
   );
 }
 
@@ -134,7 +121,7 @@ function Shutter({
   disabled: boolean;
   onPress: () => void;
 }): JSX.Element {
-  const inIdeal = useStore(clock, (s) => s.sec >= RECOMMENDED[0]);
+  const inIdeal = useStore(clock, s => s.sec >= RECOMMENDED[0] && s.sec <= RECOMMENDED[1]);
   return (
     <RecordingRing
       progress={progress}
@@ -211,7 +198,7 @@ function PermissionGate({
       </View>
       <Text style={styles.permTitle}>需要相机权限</Text>
       <Text style={styles.permBody}>
-        KeepSpace 用相机录制环绕视频生成 3D 空间；麦克风可选，用于保存现场环境音（拒绝则静音录制）。录像只会上传到你自己的电脑。
+        原片保存在手机上。麦克风用于录下环境声，拒绝也能静音拍摄。只有你选择外部设备生成时，才会发送这段视频。
       </Text>
       <View style={styles.permList}>
         <View style={styles.permItem}>
@@ -241,13 +228,15 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   const cameraRef = useRef<CameraView>(null);
   const { width: winW, height: winH } = useWindowDimensions();
   const [ready, setReady] = useState(false);
-  const [recording, setRecording] = useState(false);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const recording = phase === 'recording';
+  const busy = phase !== 'idle';
   // Collapsed until the persisted "dismissed" flag is read, so returning users never see a flash.
   const [guideOpen, setGuideOpen] = useState(false);
   /** User preference (persisted); the effective state also needs the mic permission. */
-  const [recordAudio, setRecordAudio] = useState(true);
+  const [recordAudio, setRecordAudio] = useState<boolean | null>(null);
   const [result, setResult] = useState<CaptureResult | null>(null);
-  const startRef = useRef<{ at: Date; ms: number } | null>(null);
+  const startRef = useRef<number | null>(null);
   const stopRequested = useRef(false);
   /** Synchronous guard: React state is too slow to block a rapid double tap on the shutter. */
   const recordingRef = useRef(false);
@@ -283,9 +272,9 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     let alive = true;
     getSetting(RECORD_AUDIO_KEY)
       .then((v) => {
-        if (alive && v === '0' && !recordingRef.current) setRecordAudio(false);
+        if (alive) setRecordAudio(v !== '0');
       })
-      .catch(() => undefined);
+      .catch(() => { if (alive) setRecordAudio(false); });
     return () => {
       alive = false;
     };
@@ -312,8 +301,8 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
 
   // Pause background polling & keep screen awake while the camera records; always release on unmount.
   useEffect(() => {
-    setCaptureActive(recording);
-    if (recording) {
+    setCaptureActive(busy);
+    if (busy) {
       void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
     } else {
       void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
@@ -322,7 +311,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       setCaptureActive(false);
       void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
     };
-  }, [recording]);
+  }, [busy]);
 
   // Whole-second clock + native-driven ring + belt-and-braces auto-stop (recordAsync maxDuration is primary).
   useEffect(() => {
@@ -337,11 +326,12 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
     ring.start();
     const timer = setInterval(() => {
       const s = startRef.current;
-      if (!s) return;
-      const sec = (Date.now() - s.ms) / 1000;
+      if (s === null || stopRequested.current) return;
+      const sec = (performance.now() - s) / 1000;
       clock.set({ sec: Math.floor(sec) });
       if (sec >= MAX_SEC + 0.5 && !stopRequested.current) {
         stopRequested.current = true;
+        setPhase('saving');
         cameraRef.current?.stopRecording();
       }
     }, 250);
@@ -355,8 +345,8 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (result) return false; // the modal's onRequestClose handles it
-      if (recording) {
-        showToast('录制中 · 请先点击停止', { tone: 'info' });
+      if (recordingRef.current) {
+        showToast(recording ? '请先点击停止录制' : '请稍候', { tone: 'info' });
         return true;
       }
       onClose();
@@ -367,93 +357,87 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
 
   const start = useCallback(async () => {
     const cam = cameraRef.current;
-    if (!cam || !ready || recordingRef.current) return;
+    if (!cam || !ready || recordAudio === null || recordingRef.current || AppState.currentState !== 'active') return;
     recordingRef.current = true;
-    try {
-      const freeBytes = await FileSystem.getFreeDiskStorageAsync();
-      if (!mountedRef.current) {
-        recordingRef.current = false;
-        return;
-      }
-      if (Number.isFinite(freeBytes) && freeBytes >= 0) {
-        if (freeBytes < MIN_RECORD_DISK_BYTES) {
-          recordingRef.current = false;
-          showToast('手机存储空间严重不足', { tone: 'error', detail: '请先清理至少 500 MB 空间后再录制' });
-          return;
-        }
-        if (freeBytes < LOW_DISK_WARN_BYTES) {
-          showToast('手机剩余空间不足 500 MB', {
-            tone: 'warn',
-            detail: '建议先清理空间，避免长视频保存失败',
-            durationMs: 3600,
-          });
-        }
-      }
-    } catch {
-      // Storage query unsupported on this device; continue recording.
-    }
-    if (!mountedRef.current || stopRequested.current && AppState.currentState !== 'active') {
-      recordingRef.current = false;
-      return;
-    }
     stopRequested.current = false;
-    const at = new Date();
-    startRef.current = { at, ms: Date.now() };
-    const micOk = micPerm?.granted ?? false;
-    // The CameraView `mute` prop (same value) is what the native recorder reads at record() time.
-    const muted = !(recordAudio && micOk);
-    const mutedReason: CaptureResult['mutedReason'] = muted ? (!micOk ? 'permission' : 'user') : undefined;
-    clock.set({ sec: 0 });
-    setGuideOpen(false);
-    rememberGuideDismissed();
-    ringProgress.setValue(0);
-    setRecording(true);
+    setPhase('preparing');
+    let pending: EnqueueParams | null = null;
     try {
-      const video = await cam.recordAsync({ maxDuration: MAX_SEC });
-      const ended = Date.now();
-      let temporary = false;
-      const uri = video?.uri ? await persistTake(video.uri).catch(() => {
-        temporary = true;
-        return video.uri;
-      }) : null;
-      if (!mountedRef.current) {
+      const freeBytes = await FileSystem.getFreeDiskStorageAsync().catch(() => null);
+      if (!mountedRef.current || stopRequested.current || AppState.currentState !== 'active') return;
+      const maxFileSize = recordingBudget(freeBytes);
+      if (!maxFileSize) {
+        showToast('手机存储空间不足', { tone: 'error', detail: '请先清理空间，建议预留 500 MB 以上' });
         return;
       }
-      const s = startRef.current;
-      const durationSec = s ? Math.min(MAX_SEC, Math.max(0,ended - s.ms) / 1000) : 0;
-      if (uri) {
-        // Unmount CameraView while PostCaptureModal is open to save battery & camera thermal load.
-        setReady(false);
-        setResult({ uri, temporary, durationSec, startedAt: s?.at ?? at, muted, mutedReason });
-      } else {
-        showToast('未能保存录像，请重试', { tone: 'warn' });
+      if (freeBytes !== null && freeBytes >= 0 && freeBytes < LOW_DISK_WARN_BYTES) {
+        showToast('手机剩余空间不足 500 MB', { tone: 'warn', detail: '空间不足时会提前结束并保存' });
       }
-    } catch (e) {
+      const at = new Date();
+      const extractAudio = recordAudio && !!micPerm?.granted;
+      await beginCameraTake(at, extractAudio).catch(() => undefined);
+      if (!mountedRef.current || stopRequested.current || AppState.currentState !== 'active' || cam !== cameraRef.current) {
+        await finishCameraTake();
+        return;
+      }
+      const startedMs = performance.now();
+      startRef.current = startedMs;
+      clock.set({ sec: 0 });
+      setGuideOpen(false);
+      rememberGuideDismissed();
+      ringProgress.setValue(0);
+      setPhase('recording');
+      const video = await cam.recordAsync({ maxDuration: MAX_SEC, maxFileSize });
+      if (!video?.uri) throw new Error('相机没有返回录像，请检查存储空间');
+      stopRequested.current = true;
+      if (mountedRef.current) setPhase('saving');
+      pending = {
+        sourceUri: video.uri,
+        durationSec: Math.max(0, performance.now() - startedMs) / 1000,
+        capturedAt: isoWithOffset(at),
+        extractAudio,
+      };
+      // Complete the handoff even when the screen was unmounted during native finalization.
+      const task = await enqueueCapture(pending);
+      await finishCameraTake();
       if (mountedRef.current) {
-        showToast('录制失败', { tone: 'error', detail: e instanceof Error ? e.message : String(e) });
+        setReady(false);
+        onQueued(task.id);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        const note = error instanceof Error ? error.message : '请检查手机剩余空间';
+        if (pending) {
+          setReady(false);
+          setResult({ take: error instanceof CaptureSaveError ? error.take : pending, note });
+        } else {
+          showToast('录制失败', { tone: 'error', detail: note });
+        }
       }
     } finally {
       if (stopTimer.current) clearTimeout(stopTimer.current);
       stopTimer.current = null;
       recordingRef.current = false;
       startRef.current = null;
-      if (mountedRef.current) setRecording(false);
+      if (mountedRef.current) setPhase('idle');
     }
-  }, [clock, micPerm?.granted, ready, recordAudio, rememberGuideDismissed, ringProgress]);
+  }, [clock, micPerm?.granted, onQueued, ready, recordAudio, rememberGuideDismissed, ringProgress]);
 
-  /** Stops the take, but never earlier than MIN_RECORD_MS after it started. */
+  /** The native recorder must be running before we can tell it to stop. Freeze the clock at once. */
   const stop = useCallback(() => {
     if (!recordingRef.current || stopRequested.current) return;
     stopRequested.current = true;
-    const startedMs = startRef.current?.ms ?? 0;
-    const wait = Math.max(0, startedMs + MIN_RECORD_MS - Date.now());
+    const startedMs = startRef.current;
+    if (startedMs === null) return;
+    setPhase('saving');
+    const wait = Math.max(0, startedMs + MIN_RECORD_MS - performance.now());
     if (wait === 0) {
       cameraRef.current?.stopRecording();
       return;
     }
     stopTimer.current = setTimeout(() => {
       stopTimer.current = null;
-      if (recordingRef.current) cameraRef.current?.stopRecording();
+      if (recordingRef.current && startRef.current === startedMs) cameraRef.current?.stopRecording();
     }, wait);
   }, []);
 
@@ -493,14 +477,14 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
 
   // Microphone is optional: ask once when the camera is already allowed, never block on it.
   useEffect(() => {
-    if (!camGranted || !micPerm || micPerm.granted || !micPerm.canAskAgain || micAsked.current) return;
+    if (!camGranted || !recordAudio || !micPerm || micPerm.granted || !micPerm.canAskAgain || micAsked.current) return;
     if (micPerm.status !== 'undetermined') return;
     micAsked.current = true;
     void requestMic();
-  }, [camGranted, micPerm, requestMic]);
+  }, [camGranted, micPerm, recordAudio, requestMic]);
 
   const onShutter = useCallback(() => (recordingRef.current ? stop() : void start()), [start, stop]);
-  const effectiveRecordAudio = recordAudio && micGranted;
+  const effectiveRecordAudio = !!recordAudio && micGranted;
 
   const saveRecordAudio = useCallback((on: boolean) => {
     setRecordAudio(on);
@@ -537,7 +521,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
   const onCameraReady = useCallback(() => setReady(true), []);
   const onMountError = useCallback((e: { message: string }) => showToast('相机启动失败', { tone: 'error', detail: e.message }), []);
 
-  if (!camPerm || !micPerm) {
+  if (!camPerm || !micPerm || recordAudio === null) {
     return (
       <View style={styles.root}>
         <StatusBar style="light" />
@@ -552,15 +536,7 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
         needMic={!micGranted}
         blocked={blocked}
         onClose={onClose}
-        onGrant={() => {
-          void (async () => {
-            await requestCam();
-            if (!micGranted && micPerm.canAskAgain) {
-              micAsked.current = true;
-              await requestMic();
-            }
-          })();
-        }}
+        onGrant={() => void requestCam().catch(() => showToast('未获得相机权限', { tone: 'warn' }))}
       />
     );
   }
@@ -622,16 +598,18 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
       >
         <Pressable
           onPress={onClose}
-          disabled={recording}
-          style={[styles.roundBtn, recording && { opacity: 0.35 }]}
+          disabled={busy}
+          style={[styles.roundBtn, busy && { opacity: 0.35 }]}
           hitSlop={8}
           accessibilityLabel="返回相册"
         >
           <Ionicons name="close" size={22} color={colors.onDark} />
         </Pressable>
-        {recording ? <TimerPill clock={clock} /> : <Text style={styles.topTitle} numberOfLines={1}>环绕录制空间</Text>}
+        {recording ? <TimerPill clock={clock} /> : (
+          <Text style={styles.topTitle} numberOfLines={1}>{phase === 'saving' ? '正在保存' : '环绕拍摄'}</Text>
+        )}
         <View style={styles.topRight}>
-          <AudioPill on={effectiveRecordAudio} recording={recording} onPress={onToggleAudio} />
+          <AudioPill on={effectiveRecordAudio} recording={busy} onPress={onToggleAudio} />
           <Pressable
             onPress={() => (guideOpen ? closeGuide() : setGuideOpen(true))}
             style={[styles.roundBtn, guideOpen && { backgroundColor: colors.amberSoft }]}
@@ -708,24 +686,17 @@ export function CaptureScreen({ onClose, onQueued }: CaptureScreenProps): JSX.El
             },
           ]}
         >
-          <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready} onPress={onShutter} />
-          <HintLine clock={clock} recording={recording} ready={ready} />
+          <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready || (busy && !recording)} onPress={onShutter} />
+          <HintLine clock={clock} phase={phase} ready={ready} movement={stability.movement} />
         </View>
       ) : (
         <View style={[styles.bottom, { paddingBottom: insets.bottom + spacing.xl }]}>
-          <HintLine clock={clock} recording={recording} ready={ready} />
-          <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready} onPress={onShutter} />
+          <HintLine clock={clock} phase={phase} ready={ready} movement={stability.movement} />
+          <Shutter clock={clock} progress={ringProgress} recording={recording} disabled={!ready || (busy && !recording)} onPress={onShutter} />
         </View>
       )}
 
-      <PostCaptureModal
-        capture={result}
-        onDiscard={() => setResult(null)}
-        onQueued={() => {
-          setResult(null);
-          onQueued();
-        }}
-      />
+      {result ? <PostCaptureModal capture={result} onQueued={onQueued} onExit={onClose} /> : null}
     </View>
   );
 }
@@ -831,7 +802,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.md,
   },
-  hint: { fontSize: 13, lineHeight: 18, fontWeight: '600', textAlign: 'center', paddingHorizontal: spacing.sm },
+  hintWrap: { alignSelf: 'center', borderRadius: radius.md, paddingVertical: spacing.sm, paddingHorizontal: spacing.md, backgroundColor: colors.glassDarkStrong, maxWidth: '94%' },
+  hint: { fontSize: 13, lineHeight: 18, fontWeight: '600', color: colors.onDark, textAlign: 'center' },
   audioPill: {
     flexDirection: 'row',
     alignItems: 'center',

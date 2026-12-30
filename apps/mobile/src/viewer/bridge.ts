@@ -17,6 +17,42 @@ export function hostMessage<T extends HostType>(type: T, payload: HostPayload<T>
   return JSON.stringify({ protocol: BRIDGE_PROTOCOL, type, payload, timestamp: Date.now() });
 }
 
+/** One request owns both the file:// attempt and the streamed fallback. */
+export function viewerRequest(id = '', url = '') {
+  return { id, url, modelLoaded: false, ready: false, metadataPending: false };
+}
+
+type ViewerRequest = ReturnType<typeof viewerRequest>;
+type ModelEvent = Extract<ViewerToHostMessage, { type: 'MODEL_LOADED' | 'FIRST_FRAME' }>;
+
+/** Retain only the newest metadata while a model is loading. Sending another
+ * LOAD_SPACE in that interval can interrupt an older WebView's stream. */
+export function planViewerLoad(request: ViewerRequest, url: string, inline: boolean): 'start' | 'defer' | 'refresh' {
+  if (!request.id || request.url !== url || inline) return 'start';
+  if (request.ready) return 'refresh';
+  request.metadataPending = true;
+  return 'defer';
+}
+
+export function acceptModelEvent(
+  request: ViewerRequest,
+  spaceId: string,
+  msg: ModelEvent,
+): 'ignore' | 'loaded' | 'ready' | 'refresh' {
+  if (request.ready || !request.id || msg.payload.spaceId !== spaceId || msg.payload.requestId !== request.id)
+    return 'ignore';
+  if (msg.type === 'MODEL_LOADED') {
+    if (request.modelLoaded) return 'ignore';
+    request.modelLoaded = true;
+    return 'loaded';
+  }
+  if (!request.modelLoaded) return 'ignore';
+  request.ready = true;
+  const action = request.metadataPending ? 'refresh' : 'ready';
+  request.metadataPending = false;
+  return action;
+}
+
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -32,12 +68,13 @@ function isPin(v: unknown): v is MemoryPin {
     isVec3(v.position) &&
     typeof v.title === 'string' &&
     typeof v.note === 'string' &&
-    Array.isArray(v.photos)
+    Array.isArray(v.photos) &&
+    v.photos.every((photo) => typeof photo === 'string')
   );
 }
 
 function isPose(v: unknown): boolean {
-  return isObj(v) && isVec3(v.position) && isVec3(v.target) && isVec3(v.up) && typeof v.fov === 'number';
+  return isObj(v) && isVec3(v.position) && isVec3(v.target) && isVec3(v.up) && Number.isFinite(v.fov);
 }
 
 export function parseViewerMessage(raw: string): ViewerToHostMessage | null {

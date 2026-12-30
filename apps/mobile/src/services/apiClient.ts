@@ -9,6 +9,7 @@
 import type {
   ApiErrorEnvelope,
   AttachmentUploadResponse,
+  EngineName,
   HealthResponse,
   JobCancelResponse,
   JobListResponse,
@@ -240,6 +241,17 @@ export class ApiClient {
     return this.request<UploadStatusResponse>(`/api/uploads/${encodeURIComponent(uploadId)}`, { signal });
   }
 
+  /** A read-only check. Never use POST /complete to locate a legacy recording. */
+  uploadReceipt(uploadId: string): Promise<UploadCompleteResponse> {
+    return this.request<UploadCompleteResponse>(`/api/uploads/${encodeURIComponent(uploadId)}/receipt`, {
+      timeoutMs: 120000,
+    });
+  }
+
+  cancelUpload(uploadId: string): Promise<{upload_id: string; cancelled: boolean; cleaned: boolean}> {
+    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE', timeoutMs: 3000 });
+  }
+
   /** Raw octet-stream PUT. RN's networking layer serialises Uint8Array bodies as binary. */
   uploadChunk(
     uploadId: string,
@@ -297,11 +309,18 @@ export class ApiClient {
     return this.request<SpaceDetail>(`/api/spaces/${encodeURIComponent(this.remoteId(id))}`, { method: 'PATCH', json: patch }).then(d => this.detail(d));
   }
 
-  /** Permanently deletes `vault/{id}/` on the node. 409 `ERR_SPACE_BUSY` while a job targets it. */
+  /** Verify published assets against the originating node before reclaiming storage. */
   cacheProof(id: string, original = false): Promise<{snapshot_id:string; model_sha256:string; audio:string|null;
-    raw_sha256:string|null; capture_id:string|null; publication:string; space_id:string}> {
+    raw_sha256:string|null; capture_id:string|null; publication:string; space_id:string;
+    engine?: EngineName | 'device'; partial?: boolean; completed_job_id?: string | null}> {
     const url = `/api/spaces/${encodeURIComponent(this.remoteId(id))}/cache-proof`;
     return this.request(url + (original ? '?include_original=true' : ''), {timeoutMs:120000});
+  }
+
+  retryCapture(captureId: string, req: ReconstructRequest): Promise<ReconstructResponse> {
+    return this.request<ReconstructResponse>(`/api/captures/${encodeURIComponent(captureId)}/retry`, {
+      method: 'POST', json: req, timeoutMs: 120000,
+    });
   }
 
   deleteSpace(id: string, purgeOriginal = false): Promise<SpaceDeleteResponse> {

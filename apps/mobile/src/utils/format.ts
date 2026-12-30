@@ -86,5 +86,6 @@ export function weightedProgress(state: JobState, stageProgress: number): number
 
 export function defaultCaptureTitle(placeName: string | null, date: Date = new Date()): string {
   const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-  return `${day} · ${placeName && placeName.trim().length > 0 ? placeName.trim() : '地点'}`.slice(0, 60);
+  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  return placeName?.trim() ? `${day} · ${placeName.trim()}`.slice(0, 60) : `${day} ${time}`;
 }

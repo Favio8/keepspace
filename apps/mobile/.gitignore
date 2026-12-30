@@ -7,3 +7,6 @@ web-build/
 # Native projects are generated from app.json by `npx expo prebuild` (Continuous Native Generation).
 /android
 /ios
+modules/*/android/.cxx/
+modules/*/android/.gradle/
+modules/*/android/build/

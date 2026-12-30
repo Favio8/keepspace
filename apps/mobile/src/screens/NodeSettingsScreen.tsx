@@ -26,6 +26,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTabBarClearance } from '../components/FloatingTabBar';
+import { BackupSection } from '../components/BackupSection';
+import { canGenerateHere, deviceStore, setAutomaticGeneration } from '../services/deviceReconstruction';
 import { BreathingDot } from '../components/NodeStatusBadge';
 import { ProgressBar } from '../components/ProgressBar';
 import { QrScannerModal } from '../components/QrScannerModal';
@@ -150,8 +152,9 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const clearance = useTabBarClearance();
   const node = useStore(nodeStore);
   const gyro = useStore(prefsStore, (s) => s.gyroParallax);
+  const automatic = useStore(deviceStore, s => s.auto);
   const wifiOnly = useStore(prefsStore, (s) => s.wifiOnlyUpload);
-  const sync = useStore(syncStore, (s) => ({ vaultVersion: s.vaultVersion, syncing: s.syncing, lastSyncAt: s.lastSyncAt }));
+  const sync = useStore(syncStore, (s) => ({ vaultVersion: s.vaultVersion, syncing: s.syncing, lastSyncAt: s.lastSyncAt, conflicts: s.conflicts }));
 
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
@@ -162,7 +165,6 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const [techOpen, setTechOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [legacyDeletes,setLegacyDeletes] = useState<string[]>([]);
-  const [metadataIds, setMetadataIds] = useState<string[]>([]);
   const [cache, setCache] = useState<CachedSpaceInfo[]>([]);
   const [pending, setPending] = useState({ rows: 0, spaces: 0 });
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -174,9 +176,10 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
   const pairing = node.pairing;
   const mock = node.health?.mock_mode ?? pairing?.mock_mode ?? false;
   const paired = node.creds !== null;
-  const showManual = !paired || manualOpen;
+  const showManual = manualOpen;
+  const client = getClient();
   const totalBytes = cache.reduce((sum, c) => sum + c.sizeBytes, 0);
-  const clearable = cache.filter((c) => c.hasSplat).length;
+  const clearable = cache.filter((c) => c.hasSplat && client?.owns(c.id)).length;
 
   // Mirror the saved node into the manual form (initial load, QR scan, keepspace://pair deep link).
   // `pairedAt` also fires when a deep link re-pairs the very same URL + token, so an error left
@@ -208,10 +211,13 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
     try {
       // One walk of the vault: the total is the sum of the per-space sizes.
       const [list, rows, dirty] = await Promise.all([listCachedSpaces(), listPendingSync(), dirtySpaceIds()]);
-      setLegacyDeletes(await oldDeletionSpaces());
+      const owner = getClient();
+      setLegacyDeletes((await oldDeletionSpaces()).filter(id => owner?.owns(id)));
       setCache(list.sort((a, b) => b.sizeBytes - a.sizeBytes));
-      setMetadataIds(rows.filter(r => r.kind !== 'pins').map(r => r.spaceId));
-      setPending({ rows: rows.length, spaces: dirty.size });
+      setPending({
+        rows: rows.filter(r => owner?.owns(r.spaceId)).length,
+        spaces: [...dirty].filter(id => owner?.owns(id)).length,
+      });
     } catch {
       // Cache stats are informational only.
     }
@@ -219,7 +225,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
 
   useEffect(() => {
     if (active) void reloadCache();
-  }, [active, reloadCache, sync.vaultVersion]);
+  }, [active, reloadCache, sync.vaultVersion, node.creds?.nodeId, sync.lastSyncAt]);
 
   const connect = useCallback(async (rawUrl: string, rawToken: string, extraEndpoints?: NodeEndpoint[]) => {
     setFormError(null);
@@ -298,7 +304,9 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       await syncAll();
       const err = syncStore.get().lastError;
       if (err) showToast('同步未全部完成', { tone: 'warn', detail: err.split('\n')[0] });
-      else showToast('离线修改已同步', { tone: 'success' });
+      else if ([...(await dirtySpaceIds())].some(id => getClient()?.owns(id)))
+        showToast('仍有待处理的本机内容', { tone: 'warn', detail: '请检查锚点草稿或不同版本' });
+      else showToast('当前电脑的离线修改已同步', { tone: 'success' });
     } finally {
       setSyncingNow(false);
       void reloadCache();
@@ -374,7 +382,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               try {
                 let kept = 0;
                 for (const c of cache) {
-                  if (!c.hasSplat) continue;
+                  if (!c.hasSplat || !client?.owns(c.id)) continue;
                   try { freed += await deleteSpaceAssets(c.id); } catch { kept++; }
                 }
                 bumpVault();
@@ -436,10 +444,10 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
       onPress: () => void runDelete(item, false),
     });
     const body = canRemote
-      ? '仅删除手机副本也会丢弃未同步修改。电脑上的原片可在下一步选择保留。'
+      ? '仅删除手机副本会丢弃未同步修改。下次同步仍能看到封面，模型不会自动下载。'
       : onNode
         ? '只删除手机上的副本（含未同步的修改）。节点当前离线，电脑上的空间不受影响，下次同步会重新出现。'
-        : '这个空间只保存在手机上，删除后无法恢复（含记忆锚点与照片）。';
+        : '将删除手机上的模型、锚点、照片和未同步内容。原片单独保留。请先确认已有备份。';
     Alert.alert(`删除「${item.title}」？`, body, buttons);
   };
 
@@ -519,8 +527,9 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
       >
-        <Text style={styles.heading}>节点与设置</Text>
-        <Text style={styles.sub}>本地计算保留在电脑 · 选用云端时会发送抽帧图片与稀疏点云</Text>
+        <Text style={styles.heading}>设置</Text>
+        <Text style={styles.sub}>原片和本机空间保存在手机上。换机或卸载前请先备份。</Text>
+        <BackupSection />
 
         {/* Connection */}
         <View style={[styles.card, styles.hero]}>
@@ -532,7 +541,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             )}
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={styles.heroName} numberOfLines={1}>
-                {nodeName ? `电脑节点 · ${nodeName}` : paired ? '电脑节点' : '尚未配对电脑'}
+                {nodeName ? `电脑 · ${nodeName}` : paired ? '计算设备' : '使用电脑增强画质'}
               </Text>
               <Text style={[styles.heroStatus, { color: statusColor }]} numberOfLines={1}>
                 {statusLabel}
@@ -548,7 +557,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
             ) : null}
           </View>
           {node.creds ? null : (
-            <Text style={styles.heroHint}>在电脑上运行 KeepSpace，然后扫描电脑上显示的配对二维码。</Text>
+            <Text style={styles.heroHint}>可选。需要处理更大的场景时，打开电脑端 KeepSpace，扫描配对码。</Text>
           )}
           {formError ? (
             <View style={styles.heroError} accessibilityLiveRegion="polite">
@@ -593,7 +602,6 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
 
         {/* Manual */}
         <View style={styles.section}>
-          {paired ? (
             <Pressable
               onPress={() => setManualOpen((v) => !v)}
               style={styles.disclosure}
@@ -603,11 +611,6 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
               <Text style={styles.sectionTitle}>手动连接 · 局域网 / Tailscale</Text>
               <Ionicons name={manualOpen ? 'chevron-up' : 'chevron-down'} size={16} color={colors.stone} />
             </Pressable>
-          ) : (
-            <View style={styles.sectionHead}>
-              <Text style={styles.sectionTitle}>手动连接 · 局域网 / Tailscale</Text>
-            </View>
-          )}
           {showManual ? (
             <View style={styles.card}>
               <Text style={styles.label}>节点地址</Text>
@@ -672,7 +675,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         </View>
 
         {/* Consumer summary: free disk space + active mode. Engineering telemetry lives in 技术详情. */}
-        <Section
+        {paired && <Section
           title="电脑空间"
           right={
             mock ? (
@@ -696,10 +699,24 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
           ) : (
             <Text style={styles.empty}>{node.creds ? '等待电脑响应…' : '配对后显示电脑剩余空间'}</Text>
           )}
-        </Section>
+        </Section>}
 
         {/* Preferences */}
         <Section title="偏好">
+          {canGenerateHere && <>
+            <View style={styles.prefRow}>
+              <Ionicons name="cube-outline" size={18} color={colors.stone} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.prefTitle}>拍摄或导入后在本机生成</Text>
+                <Text style={styles.prefSub}>只在手机上计算。低电量、节电或温度偏高时仅保存原片。</Text>
+              </View>
+              <Switch value={automatic} accessibilityLabel="自动在本机生成"
+                onValueChange={v => void setAutomaticGeneration(v).catch(() => showToast('偏好保存失败'))}
+                trackColor={{ false: colors.border, true: colors.amberMuted }}
+                thumbColor={automatic ? colors.amber : colors.card} />
+            </View>
+            <View style={styles.divider} />
+          </>}
           <View style={styles.prefRow}>
             <Ionicons name="phone-portrait-outline" size={18} color={colors.stone} />
             <View style={{ flex: 1 }}>
@@ -717,8 +734,8 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
           <View style={styles.prefRow}>
             <Ionicons name="wifi-outline" size={18} color={colors.stone} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.prefTitle}>仅在家中 Wi-Fi 自动上传</Text>
-              <Text style={styles.prefSub}>出门拍完先存手机，回家再高速上传；也可随时手动远程上传</Text>
+              <Text style={styles.prefTitle}>仅在家中 Wi-Fi 自动续传</Text>
+              <Text style={styles.prefSub}>只续传你已选择发送的原片，也支持 USB 直连。</Text>
             </View>
             <Switch
               value={wifiOnly}
@@ -730,12 +747,13 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
         </Section>
 
         {/* Offline cache */}
-        <Section title="离线缓存" right={<Text style={styles.total}>{formatBytes(totalBytes)}</Text>}>
+        <Section title="本机空间" right={<Text style={styles.total}>{formatBytes(totalBytes)}</Text>}>
+          {paired && <>
           <View style={styles.syncRow}>
             <View style={{ flex: 1 }}>
               <Text style={styles.prefTitle}>离线修改</Text>
               <Text style={styles.prefSub}>
-                {pending.spaces > 0 ? `${pending.spaces} 个空间有待同步的锚点 / 视角修改` : '全部已同步'}
+                {pending.spaces > 0 ? `${pending.spaces} 个空间有待同步修改` : '当前电脑没有待同步修改'}
                 {sync.lastSyncAt ? `  · 上次 ${formatDateTime(new Date(sync.lastSyncAt).toISOString())}` : ''}
               </Text>
             </View>
@@ -755,8 +773,9 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
           </Pressable>
 
           <View style={styles.divider} />
+          </>}
           {cache.length === 0 ? (
-            <Text style={styles.empty}>还没有缓存到手机的空间</Text>
+            <Text style={styles.empty}>还没有保存在本机的空间</Text>
           ) : (
             <>
               {cache.map((c) => (
@@ -773,7 +792,7 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                       {c.title}
                     </Text>
                     <Text style={styles.cacheSize} numberOfLines={1}>
-                      {formatBytes(c.sizeBytes)} · {c.hasSplat ? '可离线浏览' : '未下载 3D 模型'}
+                      {formatBytes(c.sizeBytes)} · {c.id.startsWith('local~') ? '手机保存' : client?.owns(c.id) ? '当前电脑' : '其他来源'} · {c.hasSplat ? '可离线浏览' : '未下载'}
                     </Text>
                   </View>
                   {busyId === c.id ? (
@@ -791,17 +810,20 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                             {text:'确认删除',style:'destructive',onPress:()=>choose(true)},
                           ]);
                         }} />}
-                      {online && metadataIds.includes(c.id) && <SmallBtn icon="git-compare-outline"
-                        a11yLabel="选择标题和视角版本" onPress={() => {
-                          const choose = (local: boolean) => void resolveMetadata(c.id, local).catch(e => Alert.alert('同步失败', String(e)));
-                          Alert.alert('标题和视角冲突', '仅处理未同步的标题和默认视角，锚点及照片继续保留。', [
+                      {online && client?.owns(c.id) && sync.conflicts[c.id]?.length > 0 && <SmallBtn icon="git-compare-outline"
+                        a11yLabel="选择要保留的版本" onPress={() => {
+                          const kind = sync.conflicts[c.id][0];
+                          const name = kind === 'meta' ? '标题' : '默认视角';
+                          const choose = (local: boolean) => void resolveMetadata(c.id, local, kind)
+                            .then(reloadCache).catch(e => Alert.alert('暂未同步', String(e)));
+                          Alert.alert(`选择要保留的${name}`, `仅更新${name}，其他编辑不会改变。`, [
                             { text:'取消',style:'cancel' },{text:'保留手机版本',onPress:()=>choose(true)},
                             {text:'使用电脑版本',onPress:()=>choose(false)},
                           ]);
                         }} />}
-                      <SmallBtn icon="download-outline" label="重下" onPress={() => void redownload(c)} disabled={!online || clearingAll} />
-                      {c.hasSplat ? (
-                        <SmallBtn icon="layers-outline" label="清除" tone="danger" onPress={() => clearAssets(c)} disabled={clearingAll} />
+                      {client?.owns(c.id) && <SmallBtn icon="download-outline" label="重下" onPress={() => void redownload(c)} disabled={!online || clearingAll} />}
+                      {c.hasSplat && client?.owns(c.id) ? (
+                        <SmallBtn icon="layers-outline" label="清除" tone="danger" onPress={() => clearAssets(c)} disabled={!online || clearingAll} />
                       ) : null}
                       <SmallBtn
                         icon="trash-outline"
@@ -814,10 +836,11 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                   )}
                 </View>
               ))}
+              {paired && <>
               <View style={styles.divider} />
               <Pressable
                 onPress={clearAll}
-                disabled={clearingAll || clearable === 0}
+                disabled={!online || clearingAll || clearable === 0}
                 style={({ pressed }) => [styles.dangerBtn, (pressed || clearingAll) && { backgroundColor: colors.errorSoft }]}
                 accessibilityRole="button"
               >
@@ -830,7 +853,8 @@ export function NodeSettingsScreen({ active, scanRequest = 0 }: NodeSettingsScre
                   一键清除全部缓存{clearable > 0 ? `（${clearable} 个模型）` : ''}
                 </Text>
               </Pressable>
-              <Text style={styles.cacheNote}>清除前会核对电脑副本。清除后暂停自动下载，点开空间可重新缓存。</Text>
+              <Text style={styles.cacheNote}>仅清理已在当前电脑核实的模型。手机生成的空间和原片会保留。</Text>
+              </>}
             </>
           )}
         </Section>

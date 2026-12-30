@@ -161,6 +161,171 @@ function sizeProbe(t, size) {
 }
 
 const sqliteTest = Number(process.versions.node.split(".")[0]) >= 22 ? test : test.skip;
+sqliteTest("the private album can be renamed, pinned and replayed without acquiring a sync recipient", async t => {
+  const { vault, edits, sql, open } = await fixture(t);
+  const id = "local~study";
+  await vault.writeManifestAtomic({ ...album(), id, local_capture_id: "take" });
+  await edits.renameSpace(id, "my own space");
+  await edits.savePin(id, { ...pin("desk"), id: null });
+  await edits.saveDefaultCamera(id, { ...album().initial_camera, fov: 64 });
+  const restored = await (await open()).vault.readManifest(id);
+  assert.equal(restored.local_capture_id, "take");
+  assert.equal(restored.initial_camera.fov, 64);
+  assert.equal(restored.title, "my own space");
+  assert.equal(restored.pins.length, 1);
+  assert.deepEqual(await sql.listPendingSync(), []);
+  assert.deepEqual(await sql.listPinChanges(id), []);
+  assert.deepEqual(await sql.pendingWriteIds(), []);
+  const { shareManifest } = load("services/shareSpace");
+  assert.equal(shareManifest(restored).local_capture_id, undefined);
+});
+
+sqliteTest("relocation survives same coordinates and a later note edit, rejects stale selection", async t => {
+  const { vault, edits, sync, client, sql } = await fixture(t);
+  const p = pin("desk");
+  await vault.writeManifestAtomic({ ...album([p]), unplaced_pins: { desk: "old-frame" } });
+  await assert.rejects(edits.repositionPin("s", "desk", p.position, "old-frame", p), /更新/);
+  await assert.rejects(edits.repositionPin("s", "desk", p.position, "f1", { ...p, position: [9,9,9] }), /变化/);
+  const saved = await edits.repositionPin("s", "desk", p.position, "f1", p);
+  assert.deepEqual(saved.unplaced_pins, {});
+  await edits.savePin("s", { ...p, note: "still here", opened: p, frame: "f1" });
+  assert.equal((await sql.listPinChanges("s"))[0].reposition, true);
+  client.getSpace = async () => album([p]);
+  let request;
+  client.patchPins = async (_, args) => {
+    request = args.changes[0];
+    return ack(album([request.after]), request);
+  };
+  assert.equal((await sync.pushDirty(client)).pushed, 1);
+  assert.equal(request.reposition, true);
+  assert.equal(request.source_frame, "f1");
+  assert.equal(request.after.note, "still here");
+  assert.deepEqual(await sql.listPinChanges("s"), []);
+});
+
+sqliteTest("old dirty-only journals retain independent edits when the server reaches the pin limit", async t => {
+  const { vault, sync, client, sql, db, api } = await fixture(t);
+  const shared = Array.from({ length: 99 }, (_, i) => pin("p" + i));
+  await vault.writeManifestAtomic({
+    ...album([{ ...shared[0], title: "my correction" }, ...shared.slice(1), pin("local")]),
+    base_pins: shared,
+  });
+  db.exec("INSERT INTO pending_sync VALUES ('s','pins','2026-12-22',2)");
+  const remote = vault.toManifest(album([...shared, pin("last")]));
+  client.getSpace = async () => remote;
+  client.patchPins = async () => { throw new api.ApiError(400, "ERR_PIN_LIMIT_EXCEEDED", "capacity"); };
+  assert.equal((await sync.pushDirty(client)).failures.length, 1);
+  const m = await vault.readManifest("s");
+  assert.equal(m.pins[0].title, "my correction");
+  assert.equal(m.pins.length, 100);
+  assert.deepEqual(m.pending_pins.map(p => p.id), ["local"]);
+  assert.deepEqual((await sql.listPinChanges("s")).map(r => r.pinId).sort(), ["local", "p0"]);
+  client.patchPins = async (_, args) => {
+    const [op] = args.changes;
+    return ack(album([op.after, ...remote.pins.slice(1)]), op);
+  };
+  assert.equal((await sync.pushDirty(client)).pushed, 1);
+  assert.deepEqual((await sql.listPinChanges("s")).map(r => r.pinId), ["local"]);
+});
+
+sqliteTest("a changed camera frame doesn't block the title or discard it on a 409", async t => {
+  const { vault, sync, client, edits, sql, api } = await fixture(t);
+  await vault.writeManifestAtomic(album());
+  await edits.saveDefaultCamera("s", { ...album().initial_camera, fov: 66 });
+  await edits.renameSpace("s", "New name");
+  const newer = { ...album(), coordinate_frame_id: "different", revision: 2 };
+  let calls = 0;
+  client.getSpace = async () => newer;
+  client.patchSpace = async (_, args) => {
+    if (!calls++) throw new api.ApiError(409, "ERR_REVISION_CONFLICT", "retry");
+    return { ...newer, title: args.title };
+  };
+  const r = await sync.pushDirty(client);
+  assert.equal(calls, 2);
+  assert.equal(r.failures.length, 1);
+  assert.equal((await vault.readManifest("s")).base_title, "New name");
+  assert.deepEqual((await sql.listPendingSync()).map(r => r.kind), ["camera"]);
+  assert.deepEqual(sync.syncStore.get().conflicts.s, ["camera"]);
+});
+
+sqliteTest("manual download fails early on pending edits, local and other-node assets are never fetched", async t => {
+  const { vault, sync, client, edits } = await fixture(t);
+  await vault.writeManifestAtomic(album());
+  await edits.renameSpace("s", "offline edits");
+  let requests = 0;
+  client.getSpace = async () => { requests++; return album(); };
+  const options = { force: true, splat: "always" };
+  await assert.rejects(sync.downloadSpace(client, "s", options), /未同步/);
+  await assert.rejects(sync.downloadSpace(client, "local~s", options), /原计算设备/);
+  client.owns = () => false;
+  await assert.rejects(sync.downloadSpace(client, "another~s", options), /原计算设备/);
+  assert.equal(requests, 0);
+});
+
+sqliteTest("gallery lists offline originals from multiple sources even when one computer is selected", async t => {
+  const { vault, sync, client, disk, mem } = await fixture(t);
+  const ids = ["old-unscoped", "local~phone", "a~same", "b~same"];
+  for (const id of ids) {
+    const m = { ...album(), id };
+    await vault.writeManifestAtomic(m);
+    mem.set(vault.spaceFileUri(id, "old.spz"), "model");
+  }
+  disk.readDirectoryAsync = async () => ids;
+  client.owns = id => id.startsWith("a~");
+  const items = await sync.loadGallery();
+  assert.deepEqual(items.map(m=>m.id).sort(), [...ids].sort());
+  assert.ok(items.every(i => i.cached));
+  assert.equal(sync.filterGallery(items, "2026-01").length, 4);
+});
+
+sqliteTest("a local job recognizes atomic publication after an interrupted return; cancellation preserves originals", async t => {
+  const { vault, sql, mem, sync, db } = await fixture(t);
+  const task = { id: "one", nodeId: null, fileUri: "memory://captures/one.mp4", filename: "one.mp4",
+    totalSize: 256, chunkSize: 1024, sha256: null, title: "my desk", capturedAt: "2026-01-02T00:00:00Z",
+    location: null, extractAudio: false, preset: "balanced", engine: null, durationSec: 12, uploadId: null,
+    totalChunks: 1, receivedChunks: [], hashedBytes: 0, sha256State: null, sha256Chunks: 0, status: "local",
+    jobId: null, spaceId: null, error: null, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
+  await sql.insertUploadTask(task);
+  await sql.updateUploadTask("one", { title: "edit", location: { name: "room", lat: null, lng: null }, extractAudio: true });
+  const take = await sql.getUploadTask("one");
+  assert.deepEqual([take.title, take.location.name, take.extractAudio], ["edit", "room", true]);
+  const spaceId = "local~device_" + "1".repeat(24);
+  const m = { ...album(), id: spaceId, assets: { ...album().assets, splat: "scene.splat" },
+    local_capture_id: task.id, model_sha256: "a".repeat(64), publication: "final",
+    reconstruction: { ...album().reconstruction, engine: "device" }};
+  await vault.writeManifestAtomic(m);
+  mem.set(vault.spaceFileUri(spaceId, "scene.splat"), Buffer.alloc(3200));
+  db.prepare("INSERT INTO device_jobs VALUES(?,?,?,?,?)").run(task.id, spaceId, "running", "", 1);
+  let stop, started;
+  const began = new Promise(resolve => { started = resolve; });
+  const native = { lowMemory:()=>true, recover:async()=>{}, canAutoGenerate:()=>false,
+    addListener: () => ({remove(){}}),
+    generate: async () => new Promise((_,reject)=>{ stop=reject; started(); }),
+    cancel: () => stop(new Error("stopped")),
+  };
+  const device = load("services/deviceReconstruction", {
+    expo: { requireOptionalNativeModule: () => native },
+    "expo-keep-awake": {activateKeepAwakeAsync: async()=>{},deactivateKeepAwake: async()=>{}},
+    "react-native": { Platform: { OS: "android" } },
+    "../state/store": load("state/store"), "../storage/database": sql, "../storage/localVault": vault,
+    "../utils/ids": { randomId: () => "device_"+"2".repeat(24) },
+    "./captureStorage": {isStoredCapture:()=>true,captureLimit:()=>null}, "./syncService": sync,
+  });
+  await device.initDeviceJobs();
+  assert.equal(device.deviceStore.get().jobs.one.state, "ready");
+  await device.generateDeviceSpace("one", true);
+  assert.equal(device.deviceStore.get().activeId, null);
+  const pending = device.generateDeviceSpace("one");
+  await began;
+  await assert.rejects(device.generateDeviceSpace("one"), /正在生成/);
+  device.stopDeviceGeneration("one");
+  await pending;
+  assert.equal(device.deviceStore.get().jobs.one.state,"paused");
+  assert.equal((await sql.getUploadTask("one")).status, "local");
+  assert.equal((await vault.readManifest(spaceId)).local_capture_id, "one");
+  assert.equal(await vault.hasLocalSplat(m), true);
+});
+
 sqliteTest("98 pins plus two devices and a later edit never truncate the 101st", async (t) => {
   const { vault, edits, sync, client, sql } = await fixture(t);
   const shared = Array.from({ length: 98 }, (_, i) => pin("b" + i));
@@ -351,7 +516,7 @@ sqliteTest("the SQLite journal recovers a killed manifest write and an unacknowl
 sqliteTest("v3 unbased offline deletion stays pending until confirmed", async (t) => {
   const { vault, sql, client, sync, db } = await fixture(t, true);
   await vault.writeManifestAtomic({ ...album(), base_pins: undefined });
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 6);
   const remote = pin("p");
   client.getSpace = async () => album([remote]);
   assert.equal((await sync.pushDirty(client)).failures.length, 1);
@@ -576,11 +741,20 @@ sqliteTest("a periodic audit replaces damaged model bytes after verifying the ne
   assert.equal(await vault.hasLocalSplat(await vault.readManifest("s")), true);
 });
 
+function loadQueue(deps) {
+  deps["../utils/videoMetadata"] = load("utils/videoMetadata", {
+    "expo-file-system": deps["expo-file-system"],
+    "./base64": load("utils/base64"),
+  });
+  deps["./captureStorage"] = load("services/captureStorage", deps);
+  return load("services/uploadQueue", deps);
+}
+
 test("camera handoff failures keep an exportable temporary take instead of auto-uploading", async () => {
   const store = load("state/store");
   let saved;
   const temporary = "file:///private/cache/only.mp4";
-  const queue = load("services/uploadQueue", {
+  const queue = loadQueue({
     "../state/store": store,
     "../utils/format": load("utils/format"),
     "../types/contracts": load("types/contracts"),
@@ -702,7 +876,7 @@ test("receipt recovery uses exact upload ID and never looks up a title", async (
       return { archived: true, upload_id: id, sha256: "test", job_id: "ours", space_id: "space" };
     },
   };
-  const queue = load("services/uploadQueue", {
+  const queue = loadQueue({
     "./apiClient": load("services/apiClient"),
     "../state/store": store,
     "../storage/database": { updateUploadTask: async () => {}, deleteUploadTask: async () => {} },
@@ -753,12 +927,17 @@ test("receipt recovery uses exact upload ID and never looks up a title", async (
   await assert.rejects(queue.releaseTasksForSpace(client, "space"));
   assert.equal(removed, 0);
   proof.raw_sha256 = "test";
+  proof.engine = "mock";
+  await assert.rejects(queue.releaseTasksForSpace(client, "space"));
+  assert.equal(queue.uploadStore.get().tasks[0].status, "retained");
+  proof.engine = "brush";
   await queue.releaseTasksForSpace(client, "space");
-  assert.equal(removed, 1);
+  assert.equal(removed, 0);
+  assert.equal(queue.uploadStore.get().tasks[0].status, "archived");
   client.completeUpload = async () => ({ archived: false });
   queue.uploadStore.set({ tasks: [task] });
   await queue.pump();
-  assert.equal(removed, 1);
+  assert.equal(removed, 0);
 });
 
 test("portable archives omit raw video, precise location, node prefix and sync base", () => {
@@ -794,7 +973,7 @@ test("disk pressure during format change keeps previous offline scene", async ()
     "../state/store": load("state/store"),
     "./apiClient": load("services/apiClient"),
     "expo-file-system": fs,
-    "../storage/database": { cachePolicies: async () => new Map() },
+    "../storage/database": { cachePolicies: async () => new Map(), dirtySpaceIds: async () => new Set() },
     "../utils/ids": { randomId: () => "gen" },
     "../storage/localVault": {
       readManifest: async () => base,
@@ -812,6 +991,7 @@ test("disk pressure during format change keeps previous offline scene", async ()
   await assert.rejects(
     sync.downloadSpace(
       {
+        owns: () => true,
         getSpace: async () => ({
           ...base,
           model_version: "v2",
@@ -843,6 +1023,7 @@ test("ZIP round trip includes all referenced files without capture or private sy
   };
   const chunks = [];
   const bytes = Buffer.alloc(530000, 42);
+  source.model_sha256 = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
   let shared;
   class File {
     constructor(uri) {
@@ -864,10 +1045,12 @@ test("ZIP round trip includes all referenced files without capture or private sy
   }
   const service = load("services/shareSpace", {
     fflate: z,
+    "../utils/sha256": load("utils/sha256"),
     "expo-file-system": {
       cacheDirectory: "memory://",
       readDirectoryAsync: async () => [],
       getFreeDiskStorageAsync: async () => 1e9,
+      deleteAsync: async () => {},
     },
     "expo-file-system/next": { File },
     "expo-sharing": { shareAsync: async () => (shared = z.unzipSync(Buffer.concat(chunks))) },
@@ -888,12 +1071,16 @@ test("ZIP round trip includes all referenced files without capture or private sy
   ]);
   assert.equal(JSON.parse(z.strFromU8(shared["desk/manifest.json"])).title, source.title);
   assert.deepEqual(Buffer.from(shared["desk/versions/v1/scene.spz"]), bytes);
+  shared = null;
+  bytes[543] ^= 1;
+  await assert.rejects(service.shareSpace("a~desk"), /校验/);
+  assert.equal(shared, null);
 });
 
 test("camera crash recovery isolates unknown files and never auto-uploads them", async () => {
   let inserted;
   const store = load("state/store");
-  const queue = load("services/uploadQueue", {
+  const queue = loadQueue({
     "../state/store": store,
     "../utils/format": load("utils/format"),
     "../types/contracts": load("types/contracts"),

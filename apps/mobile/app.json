@@ -3,7 +3,7 @@
     "name": "KeepSpace",
     "slug": "keepspace",
     "scheme": "keepspace",
-    "version": "1.0.0",
+    "version": "1.0.0-preview.3",
     "icon": "./assets/icon.png",
     "orientation": "default",
     "userInterfaceStyle": "light",
@@ -18,7 +18,8 @@
     ],
     "android": {
       "package": "app.keepspace.mobile",
-      "versionCode": 1,
+      "versionCode": 3,
+      "allowBackup": false,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -66,6 +67,9 @@
         "expo-build-properties",
         {
           "android": {
+            "packagingOptions": {
+              "pickFirst": ["**/libc++_shared.so"]
+            },
             "usesCleartextTraffic": true
           }
         }

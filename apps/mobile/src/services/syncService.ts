@@ -90,12 +90,16 @@ import {
   onNodeUnpair,
   reportUnauthorized,
 } from './nodeService';
-import { releaseTasksForSpace, retainTasksForJob, uploadStore } from './uploadQueue';
+import { onUploadArchived, releaseTasksForSpace, retainTasksForJob, uploadStore } from './uploadQueue';
 
 export { recordAttachmentRemap, resolveAttachmentRemap, withSpaceLock };
 
 /** Larger source models are downloaded on demand as phone-sized copies. */
 export const AUTO_SPLAT_MAX_BYTES = 32 * 1024 * 1024;
+let mobilePointBudget: 250000 | 500000 = 500000;
+export function configureMobileBudget(lowMemoryDevice: boolean): void {
+  mobilePointBudget = lowMemoryDevice ? 250000 : 500000;
+}
 /** Pending attachment rows not referenced by any pin are dropped only after this grace period. */
 const STALE_PENDING_MS = 2 * 60 * 1000;
 /** Rough lower bound for an SH-degree-0 binary PLY when the node does not report a size. */
@@ -117,6 +121,7 @@ export interface SyncState {
   downloading: ReadonlySet<string>;
   /** Remote splat size (bytes) for spaces whose splat was too large to auto-download. */
   deferredSplatBytes: Record<string, number>;
+  conflicts: Record<string, ('camera' | 'meta')[]>;
 }
 
 export const syncStore = createStore<SyncState>({
@@ -128,7 +133,19 @@ export const syncStore = createStore<SyncState>({
   vaultVersion: 0,
   downloading: new Set<string>(),
   deferredSplatBytes: {},
+  conflicts: {},
 });
+
+function flagConflict(id: string, kind: 'camera' | 'meta', active: boolean): void {
+  const previous = syncStore.get().conflicts;
+  const kinds = previous[id] ?? [];
+  if (kinds.includes(kind) === active) return;
+  const next = { ...previous };
+  if (active) next[id] = [...kinds, kind];
+  else if (kinds.length > 1) next[id] = kinds.filter(v => v !== kind);
+  else delete next[id];
+  syncStore.set({ conflicts: next });
+}
 
 function setDownloading(spaceId: string, active: boolean): void {
   const prev = syncStore.get().downloading;
@@ -409,6 +426,7 @@ async function pinSnapshot(spaceId: string, row: PendingSyncRow): Promise<PinBat
     if (after === undefined) throw new Error('找不到待同步的锚点，操作记录已保留');
     changes.push({
       id,
+      ...(entry.reposition ? { reposition: true } : {}),
       operation_id: entry.operationId ?? randomId('op', 32),
       source_frame: entry.frame ?? m.unplaced_pins?.[id] ?? m.coordinate_frame_id ?? 'legacy',
       before: before ?? null,
@@ -489,6 +507,19 @@ async function parkRejectedPins(spaceId: string, batch: PinBatch, remote: SpaceD
   const m = await readManifest(spaceId);
   if (!m) throw new Error('请保留待同步的锚点');
   const entries = await listPinChanges(spaceId);
+  // A v1 journal only marked the space dirty. Reconstitute its exact outstanding
+  // operations before splitting an overflow batch. Newer edits take precedence.
+  const logged = new Set(entries.map(entry => entry.pinId));
+  for (const op of batch.changes) {
+    if (logged.has(op.id)) continue;
+    const accepted = remote.pins.find(p => p.id === op.id);
+    if (op.after && accepted && sameJson(op.after, accepted)) continue;
+    entries.push({
+      pinId: op.id, op: op.after ? 'upsert' : 'delete', operationId: op.operation_id,
+      before: op.before, frame: op.source_frame, reposition: op.reposition,
+      rev: batch.rev, updatedAt: new Date().toISOString(),
+    });
+  }
   const extra = [...(m.pending_pins ?? [])];
   const compatible = sameGeneration(m, remote);
   const pending = { ...(compatible ? remote.unplaced_pins : m.unplaced_pins) };
@@ -571,6 +602,8 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
   if (!manifest) {
     throw new Error('无法读取本地空间，待同步修改已保留');
   }
+  // A camera conflict must not prevent independent title or pin changes.
+  const conflicts: string[] = [];
   for (const row of rows) {
     if (row.kind === 'pins') {
       const ok = await pushPins(client, spaceId, row);
@@ -578,35 +611,45 @@ async function pushSpace(client: ApiClient, spaceId: string, rows: PendingSyncRo
     } else {
       const latest = await withSpaceLock(spaceId, () => readManifest(spaceId));
       if (!latest) throw new Error('本地空间不可读');
-      const remote = await client.getSpace(spaceId);
       const camera = row.kind === 'camera';
       const base = camera ? latest.base_camera : latest.base_title;
       const target = camera ? latest.initial_camera : latest.title;
-      const current = camera ? remote.initial_camera : remote.title;
-      if (camera && (remote.coordinate_frame_id ?? null) !== (latest.coordinate_frame_id ?? null))
-        throw new Error('空间已重建，旧视角保留在手机，需选择同步版本');
-      if (
-        !sameJson(current, target) &&
-        !sameJson(current, base) &&
-        (base !== undefined || remote.revision !== latest.revision)
-      )
-        throw new Error('电脑和手机都修改了' + (camera ? '视角' : '标题') + '，请在节点设置中选择同步版本');
-      const saved = sameJson(current, target)
-        ? remote
-        : await client.patchSpace(spaceId, {
+      let saved: SpaceDetail | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const remote = await client.getSpace(spaceId);
+        const current = camera ? remote.initial_camera : remote.title;
+        const newFrame = camera && (remote.coordinate_frame_id ?? 'legacy') !== (latest.coordinate_frame_id ?? 'legacy');
+        if (newFrame || (!sameJson(current, target) && !sameJson(current, base) &&
+            (base !== undefined || remote.revision !== latest.revision))) {
+          conflicts.push(newFrame ? '重建后需重新选择视角' : (camera ? '视角' : '标题') + '有不同版本');
+          flagConflict(spaceId, row.kind, true);
+          break;
+        }
+        try {
+          saved = sameJson(current, target) ? remote : await client.patchSpace(spaceId, {
             base_revision: remote.revision,
             ...(camera ? { initial_camera: latest.initial_camera } : { title: latest.title }),
           });
+          break;
+        } catch (e) {
+          if (!attempt && toApiError(e).code === 'ERR_REVISION_CONFLICT') continue;
+          throw e;
+        }
+      }
+      if (!saved) continue;
+      const confirmed = saved;
       await withSpaceLock(spaceId, () =>
         updateManifest(spaceId, (m) => ({
           ...m,
-          ...(camera ? { base_camera: saved.initial_camera } : { base_title: saved.title }),
+          ...(camera ? { base_camera: confirmed.initial_camera } : { base_title: confirmed.title }),
         })),
       );
+      flagConflict(spaceId, row.kind, false);
     }
     if (row.kind !== 'pins') await clearDirty(spaceId, row.kind, row.rev);
     pushed += 1;
   }
+  if (conflicts.length) throw new Error(conflicts.join('、') + '，请在设置中选择要保留的内容');
   return pushed;
 }
 
@@ -931,6 +974,20 @@ export async function downloadSpace(
   spaceId: string,
   opts: DownloadOptions = {},
 ): Promise<Manifest> {
+  if (opts.splat === 'always') {
+    if (spaceId.startsWith('local~') || !client.owns(spaceId)) throw new Error('请连接此空间的原计算设备');
+    if ((await dirtySpaceIds()).has(spaceId)) {
+      if (isOnline()) await syncAll();
+      if (opts.cancel?.cancelled) throw new DownloadCancelledError();
+      if ((await dirtySpaceIds()).has(spaceId)) {
+        const m = await readManifest(spaceId);
+        if (!m || !(await onlyDraftOperations(m)) || (await dirtyKindsForSpace(spaceId)).size !== 1 ||
+            (await listPendingAttachments(spaceId)).length) {
+          throw new Error('本机仍有未同步的编辑，请先在设置中处理，再更新模型');
+        }
+      }
+    }
+  }
   return (await downloadSpaceTracked(client, spaceId, opts)).manifest;
 }
 
@@ -1017,8 +1074,11 @@ async function downloadSpaceTrackedImpl(
           if (!allowed) allowed = size !== null && size <= AUTO_SPLAT_MAX_BYTES;
         }
         if (allowed) {
-          const useMobile =
-            !!manifest.snapshot_id && (!!opts.compact || size === null || size > AUTO_SPLAT_MAX_BYTES);
+          // Android low-RAM devices cannot retain a 500k copy in the decoder.
+          // Request one derivation from the master instead of dropping detail twice.
+          const maxPoints = mobilePointBudget;
+          const useMobile = !!manifest.snapshot_id && (!!opts.compact || size === null || size > AUTO_SPLAT_MAX_BYTES ||
+            (maxPoints === 250000 && manifest.reconstruction.splat_count > maxPoints));
           await assertEnoughDiskSpace(useMobile ? AUTO_SPLAT_MAX_BYTES : size);
           setDownloading(spaceId, true);
           try {
@@ -1026,7 +1086,7 @@ async function downloadSpaceTrackedImpl(
               ? '/api/spaces/' +
                 encodeURIComponent(client.remoteId(spaceId)) +
                 '/mobile-model?snapshot=' +
-                encodeURIComponent(manifest.snapshot_id!)
+                encodeURIComponent(manifest.snapshot_id!) + '&max_points=' + maxPoints
               : detail.urls.splat;
             manifest.mobile_copy = await download(
               client,
@@ -1279,10 +1339,10 @@ export function syncAll(full = false): Promise<void> {
 }
 
 /** Explicitly reconcile pending title/camera changes without clearing pin edits. */
-export async function resolveMetadata(spaceId: string, keepLocal: boolean): Promise<void> {
+export async function resolveMetadata(spaceId: string, keepLocal: boolean, kind: 'camera' | 'meta'): Promise<void> {
   const client = getClient();
-  if (!client || !isOnline()) throw new Error('请先连接原节点');
-  const pending = (await listPendingSync()).filter((r) => r.spaceId === spaceId && r.kind !== 'pins');
+  if (!client?.owns(spaceId) || !isOnline()) throw new Error('请先连接原节点');
+  const pending = (await listPendingSync()).filter((r) => r.spaceId === spaceId && r.kind === kind);
   const remote = await client.getSpace(spaceId);
   await withSpaceLock(spaceId, async () => {
     const dirty = await listPendingSync();
@@ -1302,10 +1362,12 @@ export async function resolveMetadata(spaceId: string, keepLocal: boolean): Prom
           : { ...m, base_title: remote.title, title: keepLocal ? m.title : remote.title };
       });
       if (!keepLocal) await clearDirty(spaceId, row.kind, row.rev);
+      flagConflict(spaceId, kind, false);
     }
   });
   bumpVault();
   await syncAll();
+  if ((await dirtyKindsForSpace(spaceId)).has(kind)) throw new Error('本机选择已保存，尚未完成同步');
 }
 
 export async function deleteSpace(
@@ -1323,6 +1385,9 @@ export async function deleteSpace(
     withSpaceLock(spaceId, async () => {
       await deleteSpaceCache(spaceId);
       await clearAllForSpace(spaceId);
+      if (!opts.remote && !spaceId.startsWith('local~')) await setCacheManual(spaceId, true);
+      flagConflict(spaceId, 'camera', false);
+      flagConflict(spaceId, 'meta', false);
       clearAttachmentRemaps(spaceId);
       setDeferred(spaceId, null);
     }),
@@ -1390,7 +1455,7 @@ export async function loadGallery(): Promise<GalleryItem[]> {
   const remoteById = new Map(remote.map((r) => [r.id, r] as const));
 
   const localItems = await mapVaultItems(
-    manifests.filter((m) => !client?.nodeId || client.owns(m.id)),
+    manifests,
     async (m): Promise<GalleryItem> => {
       const [cached, coverUri] = await Promise.all([hasLocalSplat(m), localCoverUri(m)]);
       const summary = remoteById.get(m.id);
@@ -1441,7 +1506,8 @@ export function filterGallery(items: GalleryItem[], query: string): GalleryItem[
   const q = query.trim().toLowerCase();
   if (!q) return items;
   return items.filter(
-    (i) => i.title.toLowerCase().includes(q) || (i.locationName ?? '').toLowerCase().includes(q),
+    (i) => i.title.toLowerCase().includes(q) || (i.locationName ?? '').toLowerCase().includes(q) ||
+      i.capturedAt.slice(0, 10).includes(q),
   );
 }
 
@@ -1516,7 +1582,7 @@ export async function pollJobs(): Promise<void> {
         if (t.status !== 'retained' || t.nodeId !== client.nodeId || !t.spaceId || !t.jobId) continue;
         try {
           const remote = await client.getSpace(client.localId(t.spaceId));
-          if (remote.publication === 'final' && remote.capture_id === t.jobId && remote.raw_sha256 === t.sha256)
+          if (remote.publication === 'final' && remote.capture_id === (t.captureId ?? t.jobId) && remote.raw_sha256 === t.sha256)
             await releaseTasksForSpace(client, t.spaceId);
         } catch {
           /* Keep the only known good phone copy. */
@@ -1570,6 +1636,9 @@ let initialized = false;
 export function initSyncService(): void {
   if (initialized) return;
   initialized = true;
+  onUploadArchived(() => {
+    if (appActive && isOnline()) void pollJobs().finally(scheduleJobs);
+  });
   onNodeOnline(() => {
     void syncAll();
     void pollJobs();
@@ -1580,7 +1649,7 @@ export function initSyncService(): void {
     lastReconcile = 0;
     seenActive.clear();
     for (const id of activeDownloadCancels.keys()) cancelActiveDownloads(id);
-    syncStore.set({ remote: [], jobs: [], deferredSplatBytes: {}, lastError: null });
+    syncStore.set({ remote: [], jobs: [], deferredSplatBytes: {}, conflicts: {}, lastError: null });
   });
   AppState.addEventListener('change', (s: AppStateStatus) => {
     appActive = s === 'active';

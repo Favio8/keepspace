@@ -1,7 +1,7 @@
 /**
  * Floating frosted-glass capsule tab bar (PRD §4.1-A).
  * Sits above the Android gesture / 3-button navigation bar via safe-area insets.
- * Entries: 相册 (Spaces) · prominent amber 拍摄 (Capture) · 节点 (Node).
+ * Entries: 相册 (Spaces) · prominent amber 拍摄 (Capture) · 设置 (Settings).
  * Slides away while the soft keyboard is visible (with adjustResize it would otherwise ride on
  * top of the keyboard and cover the focused input).
  */
@@ -49,7 +49,7 @@ export interface FloatingTabBarProps {
   onCapture: () => void;
   /** Small amber dot on 相册 when uploads / jobs are in flight. */
   spacesBadge?: boolean;
-  /** Small dot on 节点 when unpaired / offline. */
+  /** A settings badge only for problems needing attention. */
   nodeBadge?: boolean;
 }
 
@@ -130,9 +130,9 @@ export function FloatingTabBar({ active, onChange, onCapture, spacesBadge, nodeB
           />
           <View style={styles.centerSlot} />
           <TabButton
-            label="节点"
-            icon="hardware-chip-outline"
-            iconActive="hardware-chip"
+            label="设置"
+            icon="settings-outline"
+            iconActive="settings"
             active={active === 'node'}
             badge={nodeBadge}
             onPress={() => onChange('node')}

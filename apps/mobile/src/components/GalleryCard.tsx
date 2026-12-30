@@ -101,7 +101,8 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
             />
             <Text style={styles.chipText} numberOfLines={1}>
               {item.rollback ? '备份有差异' : item.cached && item.updateAvailable ? '可更新' :
-                item.cached ? '离线' : deferred ? `下载 · ${formatBytesCompact(item.remoteSplatBytes ?? 0)}` : '未下载'}
+                item.cached ? item.id.startsWith('local~') ? '本机' : '离线' : item.id.startsWith('local~') ? '仅记忆' :
+                deferred ? `下载 · ${formatBytesCompact(item.remoteSplatBytes ?? 0)}` : '未下载'}
             </Text>
           </View>
           <View style={styles.topRight}>
@@ -128,7 +129,8 @@ function GalleryCardImpl({ item, width, tilt, downloading, progress, headers, on
 
         <View style={styles.bottom}>
           <Text style={styles.title} numberOfLines={2}>
-            {item.manifest?.publication === 'preview' ? '预览 · ' : item.manifest?.reconstruction.engine === 'mock' ? '演示 · ' : ''}{item.title}
+            {item.manifest?.publication === 'preview' ? '预览 · ' : item.manifest?.reconstruction.engine === 'mock' ? '示例 · ' :
+              item.manifest?.reconstruction.partial ? '局部还原 · ' : ''}{item.title}
           </Text>
           <View style={styles.metaRow}>
             <Text style={styles.date}>{formatDate(item.capturedAt)}</Text>

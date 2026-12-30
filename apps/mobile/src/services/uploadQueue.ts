@@ -2,6 +2,8 @@
  * Resumable 5 MiB chunked uploader (docs/CONTRACTS.md §2.3, PRD AC-04).
  *
  * Lifecycle of one task (persisted in SQLite `upload_tasks`, so it survives app kills):
+ *   local      -> saved on the phone, never auto-submitted
+ *   archived   -> authenticated final model + original on the computer, phone original retained
  *   pending    -> waiting for its turn / for the node
  *   uploading  -> POST /api/uploads/init once (`sha256: null`), then PUT /chunk/{i} for every
  *                 missing index. The file is read exactly once, in 512 KiB Base64 slices that feed
@@ -22,21 +24,14 @@ import * as FileSystem from 'expo-file-system';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 
 import { createStore } from '../state/store';
+import { deleteUploadTask, listUploadTasks, updateUploadTask, type UploadTaskPatch } from '../storage/database';
 import {
-  deleteUploadTask,
-  insertUploadTask,
-  listUploadTasks,
-  updateUploadTask,
-  setSetting,
-  deleteSetting,
-  temporaryTakes,
-  type UploadTaskPatch,
-} from '../storage/database';
-import { UPLOAD_LIMITS, type CapturePreset, type EngineName, type SpaceLocation } from '../types/contracts';
+  captureLimit, deleteStoredCapture, isStoredCapture, recoverCaptures, saveLocalCapture, storeTemporaryCapture,
+  type EnqueueParams,
+} from './captureStorage';
+import { MANIFEST_LIMITS, UPLOAD_LIMITS, type EngineName, type PairingInfo } from '../types/contracts';
 import type { UploadTask } from '../types/local';
 import { bytesToHex, decodeBase64Into } from '../utils/base64';
-import { isoWithOffset } from '../utils/format';
-import { uuid } from '../utils/ids';
 import { Sha256 } from '../utils/sha256';
 import { toApiError, type ApiClient } from './apiClient';
 import {
@@ -52,7 +47,6 @@ import {
   reportUnauthorized,
 } from './nodeService';
 
-const CAPTURE_DIR = `${FileSystem.documentDirectory ?? 'file:///'}captures/`;
 /** Read granularity: small enough that one slice (decode + hash) never blocks a frame for long. */
 const READ_SLICE_BYTES = 512 * 1024;
 const RETRIABLE_HTTP = new Set([502, 503, 504]);
@@ -85,7 +79,7 @@ export function uploadedBytes(task: UploadTask): number {
 
 export function uploadPercent(task: UploadTask): number {
   if (task.status === 'hashing') return task.totalSize > 0 ? (task.hashedBytes / task.totalSize) * 100 : 0;
-  if (task.status === 'completed') return 100;
+  if (task.status === 'completed' || task.status === 'archived') return 100;
   return task.totalSize > 0 ? (uploadedBytes(task) / task.totalSize) * 100 : 0;
 }
 
@@ -101,10 +95,6 @@ function current(id: string): UploadTask | undefined {
 }
 
 const yieldToUi = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
-async function deleteCapture(task: Pick<UploadTask, 'fileUri'>): Promise<void> {
-  await FileSystem.deleteAsync(task.fileUri, { idempotent: true }).catch(() => undefined);
-}
 
 /**
  * Reads `[position, position + length)` in READ_SLICE_BYTES slices, feeding every slice to
@@ -146,115 +136,215 @@ async function streamRange(
 }
 
 // ---------------------------------------------------------------------------
-// enqueue
+// Local originals and explicit reconstruction requests
 // ---------------------------------------------------------------------------
 
-export interface EnqueueParams {
-  sourceUri: string;
-  title: string;
-  capturedAt: string;
-  location: SpaceLocation | null;
-  extractAudio: boolean;
-  preset: CapturePreset;
-  /** null = follow the node's default engine. */
-  engine?: EngineName | null;
-  durationSec: number;
-  recovered?: boolean;
+const pendingSaves = new Map<string, Promise<UploadTask>>();
+
+/** Recording/import is entirely local, even when an eligible computer is already online. */
+export function enqueueCapture(params: EnqueueParams): Promise<UploadTask> {
+  const saved = uploadStore.get().tasks.find(task => task.fileUri === params.sourceUri);
+  if (saved) return Promise.resolve(saved);
+  const existing = pendingSaves.get(params.sourceUri);
+  if (existing) return existing;
+  const operation = saveLocalCapture(params)
+    .then((task) => {
+      uploadStore.set((prev) => ({ tasks: [...prev.tasks, task] }));
+      return task;
+    })
+    .finally(() => pendingSaves.delete(params.sourceUri));
+  pendingSaves.set(params.sourceUri, operation);
+  return operation;
 }
 
-export async function persistTake(uri: string): Promise<string> {
-  if (uri.startsWith(CAPTURE_DIR)) return uri;
-  // Persist the camera handoff before any fallible copy. Cache files may be
-  // reclaimed by Android, so a failed handoff must remain visible to the user.
-  await setSetting('temporary-take:' + uri, uri).catch(() => undefined);
-  await FileSystem.makeDirectoryAsync(CAPTURE_DIR, { intermediates: true });
-  const dest = `${CAPTURE_DIR}${uuid()}.mp4`;
+const archiveListeners = new Set<(task: UploadTask) => void>();
+
+export function onUploadArchived(listener: (task: UploadTask) => void): () => void {
+  archiveListeners.add(listener);
+  return () => archiveListeners.delete(listener);
+}
+
+function notifyArchived(id: string): void {
+  const task = current(id);
+  if (task) {
+    for (const fn of archiveListeners) {
+      // A status observer must never make a confirmed receipt look like a failed upload.
+      try { fn(task); } catch { /* The next periodic poll will reconcile the job. */ }
+    }
+  }
+}
+
+export type RealEngine = Exclude<EngineName, 'mock'>;
+
+export function availableEngines(info: PairingInfo | null, nodeId: string | null | undefined): RealEngine[] {
+  if (!nodeId || info?.node_id !== nodeId || !Array.isArray(info.available_engines)) return [];
+  const engines: RealEngine[] = [];
+  if (info.available_engines.includes('brush')) engines.push('brush');
+  if (info.available_engines.includes('gsplat') && !info.cloud_cleanup_pending) engines.push('gsplat');
+  return engines;
+}
+
+export function isTransferring(task: UploadTask): boolean {
+  return task.status === 'pending' || task.status === 'uploading' ||
+    task.status === 'hashing' || task.status === 'completing';
+}
+
+/** Exclusive user actions. The upload pump never touches an item while a user change is committing. */
+const editing = new Set<string>();
+
+async function withTask<T>(id: string, fn: (task: UploadTask) => Promise<T>): Promise<T> {
+  if (editing.has(id) || activeControllers.has(id)) throw new Error('操作正在进行，请稍后重试');
+  const task = current(id);
+  if (!task || task.status === 'cancelled') throw new Error('找不到这段原片');
+  editing.add(id);
   try {
-    await FileSystem.moveAsync({ from: uri, to: dest });
-  } catch {
-    const tmp = dest + '.part';
-    await FileSystem.copyAsync({ from: uri, to: tmp });
-    const [before, copy] = await Promise.all([FileSystem.getInfoAsync(uri), FileSystem.getInfoAsync(tmp)]);
-    if (!before.exists || before.isDirectory || !copy.exists || copy.isDirectory || before.size !== copy.size)
-      throw new Error('保存录像失败，原始文件已保留');
-    await FileSystem.moveAsync({ from: tmp, to: dest });
-    await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+    return await fn(task);
+  } finally {
+    editing.delete(id);
+    if (current(id)?.status === 'pending') void pump();
   }
-  await forgetTemporaryTake(uri);
-  return dest;
 }
 
-export async function forgetTemporaryTake(uri: string): Promise<void> {
-  await deleteSetting('temporary-take:' + uri).catch(() => undefined);
-}
+export type CaptureEdit = Pick<UploadTask, 'title' | 'location' | 'extractAudio' | 'preset'>;
 
-export async function enqueueCapture(params: EnqueueParams): Promise<UploadTask> {
-  let temporary = false;
-  const fileUri = await persistTake(params.sourceUri).catch(error => {
-    if (!params.recovered) throw error;
-    temporary = true;
-    return params.sourceUri;
+export async function editCapture(id: string, options: CaptureEdit): Promise<void> {
+  return withTask(id, async task => {
+    if (isTransferring(task)) throw new Error('请先暂停上传');
+    const title = options.title.trim();
+    if (!title || title.length > MANIFEST_LIMITS.titleMax) throw new Error('请填写有效的标题');
+    const name = options.location?.name?.trim().slice(0, MANIFEST_LIMITS.locationNameMax) || null;
+    const lat = options.location?.lat ?? null;
+    const lng = options.location?.lng ?? null;
+    const location = name || (lat !== null && lng !== null) ? { name, lat, lng } : null;
+    const changed = title !== task.title || options.preset !== task.preset ||
+      options.extractAudio !== task.extractAudio || JSON.stringify(task.location) !== JSON.stringify(location);
+    if (!changed) return;
+    // A partially uploaded session owns an immutable metadata snapshot. Editing an original
+    // must not mutate a different job/space or silently submit stale metadata on resume.
+    if (task.uploadId && !task.jobId) throw new Error('这次上传的设置已固定，取消上传后可编辑原片');
+    await patchTask(id, { title, location, preset: options.preset, extractAudio: options.extractAudio });
   });
-  const id = temporary ? uuid() : fileUri.slice(fileUri.lastIndexOf('/') + 1, -4);
-  const stat = await FileSystem.getInfoAsync(fileUri);
-  const totalSize = stat.exists && !stat.isDirectory ? stat.size : 0;
-  if (totalSize <= 0) {
-    await FileSystem.deleteAsync(fileUri, { idempotent: true });
-    throw new Error('录制文件为空，请重新拍摄');
+}
+
+export async function retryStoreCapture(id: string): Promise<void> {
+  return withTask(id, async task => {
+    if (task.jobId || task.uploadId || isTransferring(task)) throw new Error('上传任务正在使用这段录像');
+    const stored = await storeTemporaryCapture(task);
+    uploadStore.set(prev => ({ tasks: prev.tasks.map(t => t.id === id ? stored : t) }));
+  });
+}
+
+interface SubmitOptions {
+  /** Pin the UI's chosen computer. Never resolve a different one after an asynchronous confirmation. */
+  nodeId: string;
+  engine: RealEngine;
+  cloudConfirmed?: boolean;
+  /** Only after confirming that the original should be sent to a different computer as a new space. */
+  replaceNode?: boolean;
+  /** Explicitly send the local original again instead of retrying a retained server capture. */
+  newSpace?: boolean;
+  allowRemote?: boolean;
+}
+
+async function checkEngine(client: ApiClient, engine: EngineName | null, signal?: AbortSignal): Promise<void> {
+  if (engine !== 'brush' && engine !== 'gsplat') throw new Error('请选择可用的真实生成方式，手机原片已保留');
+  const info = await client.pairingInfo(undefined, signal);
+  if (!isOnline() || getClient()?.nodeId !== client.nodeId || info.node_id !== client.nodeId) {
+    throw new Error('生成设备已变化，请重新选择');
   }
-  const oversized = totalSize > UPLOAD_LIMITS.maxTotalSize;
-  const chunkSize = UPLOAD_LIMITS.defaultChunkSize;
-  const now = new Date().toISOString();
-  const task: UploadTask = {
-    id,
-    fileUri,
-    nodeId: params.recovered ? null : getClient()?.nodeId ?? null,
-    filename: 'capture.mp4',
-    totalSize,
-    chunkSize,
+  if (!availableEngines(info, client.nodeId).includes(engine)) {
+    throw new Error(engine === 'brush' ? '这台电脑暂时无法生成 3D，请检查重建组件' : '云端计算暂不可用，请先检查电脑的云端配置');
+  }
+}
+
+function resetTransfer(): UploadTaskPatch {
+  return {
     sha256: null,
-    title: params.title,
-    capturedAt: params.capturedAt || isoWithOffset(),
-    location: params.location,
-    extractAudio: params.extractAudio,
-    preset: params.preset,
-    engine: params.engine ?? null,
-    durationSec: Math.round(params.durationSec * 10) / 10,
     uploadId: null,
-    totalChunks: Math.ceil(totalSize / chunkSize),
     receivedChunks: [],
-    hashedBytes: 0,
-    sha256State: null,
     sha256Chunks: 0,
-    status: temporary ? 'retained' : oversized ? 'failed' : params.recovered ? 'paused' : 'pending',
+    sha256State: null,
+    hashedBytes: 0,
+    captureId: null,
     jobId: null,
     spaceId: null,
-    error: temporary ? '录像仍在临时目录，请立即导出原片' :
-      oversized ? '原片已保留，超过 2 GiB，请导出后裁剪' : params.recovered ? MANUAL_PAUSE : null,
-    createdAt: now,
-    updatedAt: now,
   };
-  await insertUploadTask(task).catch(async (e: unknown) => {
-    // Never move a durable recording back into an OS-managed cache after SQLite fails.
-    if (fileUri !== params.sourceUri) throw new Error('原片已保存在手机，重启后可在待恢复录像中继续');
-    throw e;
+}
+
+/**
+ * Only this explicit action can associate a fresh local original with an external computer.
+ * Retried reconstruction keeps the *original* capture ID, separate from the current job ID.
+ */
+export async function submitCapture(id: string, options: SubmitOptions): Promise<void> {
+  const { engine, nodeId, cloudConfirmed, replaceNode, newSpace, allowRemote } = options;
+  return withTask(id, async task => {
+    if (isTransferring(task)) throw new Error('已在上传队列中');
+    if (!isStoredCapture(task.fileUri)) throw new Error('请先把原片保存到手机');
+    const limit = captureLimit(task);
+    if (limit) throw new Error(limit);
+    if (engine !== 'brush' && engine !== 'gsplat') throw new Error('演示模式不接收个人录像');
+    if (engine === 'gsplat' && !cloudConfirmed) throw new Error('请确认云端处理与算力费用');
+    const client = getClient();
+    if (!client || !nodeId || nodeId !== client.nodeId || !isOnline()) throw new Error('请连接选中的生成设备');
+    // An old receipt with no recorded node must not be replayed against the
+    // currently paired computer. A fresh upload requires a separate choice.
+    const differentNode = !!(task.nodeId || task.jobId) && task.nodeId !== nodeId;
+    if (differentNode && !replaceNode) throw new Error('请选择是否将这段原片传到另一台电脑');
+    if (task.status === 'completed' && !differentNode && !newSpace) throw new Error('已提交生成，请稍候查看进度');
+    const file = await FileSystem.getInfoAsync(task.fileUri);
+    if (!file.exists || file.isDirectory || file.size !== task.totalSize) throw new Error('本机原片缺失或不完整，请先检查备份');
+    if (task.jobId && task.spaceId && !differentNode && !newSpace) {
+      await checkEngine(client, engine);
+      if (current(id) !== task) throw new Error('生成进度已变化，请刷新后重试');
+      const captureId = task.captureId ?? task.jobId;
+      const source = await client.getSpace(client.localId(task.spaceId)).catch(error => {
+        const e = toApiError(error);
+        if (e.status === 404 || e.code === 'ERR_NOT_FOUND') return null;
+        throw error;
+      });
+      if (source && (source.capture_id !== captureId || source.raw_sha256 !== task.sha256)) {
+        throw new Error('电脑上的原片已变化，请改为上传新空间');
+      }
+      if (getClient()?.nodeId !== nodeId || current(id) !== task) throw new Error('设备或任务已变化，请重新选择');
+      const request = { engine, preset: task.preset };
+      const result = source?.publication === 'final'
+        ? await client.reconstruct(client.localId(task.spaceId), request)
+        : await client.retryCapture(captureId, request);
+      if (!result.job_id || result.space_id !== task.spaceId) throw new Error('电脑尚未确认本次生成，请刷新进度');
+      await patchTask(id, { captureId, jobId: result.job_id, status: 'completed', engine, error: null });
+      notifyArchived(id);
+      return;
+    }
+    // A new upload is revalidated against the actual node immediately before any video is sent.
+    const fresh = differentNode || newSpace || task.engine !== engine || !task.uploadId;
+    if (allowRemote) allowRemoteOnce.add(id);
+    else allowRemoteOnce.delete(id);
+    if (engine === 'gsplat') approvedCloud.add(id);
+    else approvedCloud.delete(id);
+    pauseRequested.delete(id);
+    missingRetries.delete(id);
+    expiredRetries.delete(id);
+    try {
+      await patchTask(id, {
+        ...(fresh ? resetTransfer() : {}),
+        engine, nodeId, status: 'pending', error: null,
+      });
+    } catch (error) {
+      allowRemoteOnce.delete(id);
+      approvedCloud.delete(id);
+      throw error;
+    }
   });
-  if (temporary) await forgetTemporaryTake(fileUri);
-  uploadStore.set((prev) => ({ tasks: [...prev.tasks, task] }));
-  if (!params.recovered) void pump();
-  return task;
 }
 
 // ---------------------------------------------------------------------------
 // worker loop
 // ---------------------------------------------------------------------------
 
-const cancelled = new Set<string>();
+const approvedCloud = new Set<string>();
 const pauseRequested = new Set<string>();
 const allowRemoteOnce = new Set<string>();
 const activeControllers = new Map<string, AbortController>();
-/** Captures whose deletion was requested via `removeTask` while `runTask` was still reading the file. */
-const pendingDeletes = new Map<string, string>();
 let running = false;
 let pumpAgain = false;
 
@@ -291,7 +381,7 @@ function hasAutoRetryablePausedTask(): boolean {
   return uploadStore
     .get()
     .tasks.some(
-      (t) => t.status === 'paused' && t.error !== MANUAL_PAUSE && t.error !== REMOTE_HOLD && t.error !== AUTH_PAUSE,
+      (t) => t.nodeId === getClient()?.nodeId && t.status === 'paused' && t.error !== MANUAL_PAUSE && t.error !== REMOTE_HOLD && t.error !== AUTH_PAUSE,
     );
 }
 
@@ -322,7 +412,7 @@ function nextRunnable(): UploadTask | undefined {
   const online = isOnline();
   const node = getClient()?.nodeId;
   return uploadStore.get().tasks.find((t) => {
-    if (t.nodeId && t.nodeId !== node) return false;
+    if (!t.nodeId || t.nodeId !== node || editing.has(t.id)) return false;
     if (t.status === 'hashing' || t.status === 'pending' || t.status === 'uploading' || t.status === 'completing') {
       return true;
     }
@@ -374,20 +464,17 @@ async function runTask(id: string): Promise<boolean> {
   activeControllers.set(id, controller);
   const { signal } = controller;
   try {
-    let task = current(id);
+    const task = current(id);
     if (!task) return true;
     assertNotCancelled(id, signal);
-    if (!(await FileSystem.getInfoAsync(task.fileUri)).exists) {
-      await patchTask(id, { status: 'failed', error: '本地录像已不存在，请重新拍摄' });
+    const file = await FileSystem.getInfoAsync(task.fileUri);
+    if (!file.exists || file.isDirectory || (file.size != null && file.size !== task.totalSize)) {
+      await patchTask(id, { status: 'failed', error: '本机原片缺失或不完整，请检查备份' });
       return true;
     }
+    assertNotCancelled(id, signal);
     const client = getClient();
     if (!client?.nodeId || !isOnline()) throw new PausedError('等待节点连接');
-    if (!task.nodeId) {
-      await patchTask(id, { nodeId: client.nodeId });
-      task = current(id);
-      if (!task) return true;
-    }
     if (client.nodeId !== task.nodeId || signal.aborted) throw new PausedError('等待原电脑节点');
     if (!canUploadTaskNow(task)) {
       // Park this task on remote routes without blocking other tasks that opted into remote upload.
@@ -411,22 +498,14 @@ async function runTask(id: string): Promise<boolean> {
       if (current(id)) await patchTask(id, { status: 'paused', error: REMOTE_HOLD });
       return true;
     }
-    if (e instanceof CancelledError) {
-      await markCancelled(id);
-      return true;
-    }
+    if (e instanceof CancelledError) return true;
     if (e instanceof PausedError) {
       if (current(id)) await patchTask(id, { status: 'paused', error: e.message });
       return false;
     }
     const err = toApiError(e);
     if (err.isAborted || signal.aborted) {
-      if (cancelled.has(id) || !current(id)) {
-        cancelled.delete(id);
-        pauseRequested.delete(id);
-        await markCancelled(id);
-        return true;
-      }
+      if (!current(id)) return true;
       if (pauseRequested.has(id)) {
         pauseRequested.delete(id);
         await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
@@ -481,20 +560,12 @@ async function runTask(id: string): Promise<boolean> {
     return true;
   } finally {
     if (activeControllers.get(id) === controller) activeControllers.delete(id);
-    const deferredUri = pendingDeletes.get(id);
-    if (deferredUri !== undefined) {
-      pendingDeletes.delete(id);
-      await deleteCapture({ fileUri: deferredUri });
-    }
+    pauseRequested.delete(id);
   }
 }
 
 function assertNotCancelled(id: string, signal?: AbortSignal): void {
-  if (cancelled.has(id)) {
-    cancelled.delete(id);
-    pauseRequested.delete(id);
-    throw new CancelledError('cancelled');
-  }
+  if (!current(id)) throw new CancelledError('missing');
   if (pauseRequested.has(id)) {
     pauseRequested.delete(id);
     throw new HoldError(MANUAL_PAUSE);
@@ -510,76 +581,74 @@ async function ensureSession(id: string, client: ApiClient, signal: AbortSignal)
   if (task.uploadId) {
     try {
       const st = await client.uploadStatus(task.uploadId, signal);
-      if (st.status === 'completed') {
-        if (!task.sha256) throw new Error('缺少文件校验信息，录像已保留');
-        await patchTask(id, { receivedChunks: st.received_chunks, status: 'completing' });
-        return;
+      assertNotCancelled(id, signal);
+      if ((st.upload_id && st.upload_id !== task.uploadId) || (st.total_size && st.total_size !== task.totalSize)) {
+        throw new Error('电脑返回了另一段录像的会话，请取消上传后重新选择');
       }
-      if (st.status === 'uploading') {
+      if (st.status === 'completed') {
+        // A lost receipt can predate the final hash checkpoint. This branch must never
+        // upload bytes or allocate more compute: hash locally and replay only /complete.
         await patchTask(id, {
-          status: task.status === 'completing' ? 'completing' : 'uploading',
-          chunkSize: st.chunk_size,
-          totalChunks: st.total_chunks,
-          receivedChunks: st.received_chunks,
-          error: null,
+          receivedChunks: Array.from({ length: task.totalChunks }, (_, index) => index),
+          status: 'completing',
         });
         return;
       }
-      // 'expired': clear stale session state and fall through to start a fresh session.
-      await patchTask(id, {
-        uploadId: null,
-        receivedChunks: [],
-        sha256: null,
-        hashedBytes: 0,
-        sha256State: null,
-        sha256Chunks: 0,
-        error: null,
-      });
+      if (st.status === 'uploading') {
+        await requireTransferPermission(task, client, signal);
+        if (st.chunk_size !== task.chunkSize || st.total_chunks !== task.totalChunks)
+          throw new Error('续传分片设置已变化，请取消上传后重新选择');
+        await patchTask(id, { status: 'uploading', receivedChunks: st.received_chunks, error: null });
+        return;
+      }
+      if (st.status !== 'expired') throw new Error('电脑未确认原上传状态，稍后重试');
     } catch (e) {
-
-      const err = toApiError(e);
-      if (!isSessionExpiredError(err)) throw err;
-      // Session expired or gone on the Worker: clear stale state and start a fresh one below.
-      await patchTask(id, {
-        uploadId: null,
-        receivedChunks: [],
-        sha256: null,
-        hashedBytes: 0,
-        sha256State: null,
-        sha256Chunks: 0,
-        error: null,
-      });
+      if (!isSessionExpiredError(toApiError(e))) throw e;
     }
+    // Clear only an explicitly expired session. A network failure never erases progress.
+    await patchTask(id, { ...resetTransfer(), error: null });
   }
+  await requireTransferPermission(task, client, signal);
   const res = await client.initUpload(
     {
       filename: task.filename,
       total_size: task.totalSize,
       chunk_size: task.chunkSize,
-      // Single-pass upload: the full-file hash is computed while streaming and sent on /complete.
       sha256: null,
       title: task.title,
       captured_at: task.capturedAt,
       location: task.location,
+      include_embedded_location: false,
       extract_audio: task.extractAudio,
       preset: task.preset,
       engine: task.engine,
-      duration_sec: task.durationSec,
+      duration_sec: task.durationSec || null,
     },
     signal,
   );
+  if (!res.upload_id || !Number.isSafeInteger(res.chunk_size) || res.chunk_size < UPLOAD_LIMITS.minChunkSize ||
+    res.chunk_size > UPLOAD_LIMITS.maxChunkSize || Math.ceil(task.totalSize / res.chunk_size) !== res.total_chunks) {
+    throw new Error('电脑未返回有效的分片设置，请稍后重试');
+  }
   await patchTask(id, {
+    ...resetTransfer(),
     uploadId: res.upload_id,
     chunkSize: res.chunk_size,
     totalChunks: res.total_chunks,
     receivedChunks: res.received_chunks,
-    sha256: null,
-    hashedBytes: 0,
-    sha256State: null,
-    sha256Chunks: 0,
     status: 'uploading',
     error: res.warnings.includes('VIDEO_TOO_SHORT') ? '视频短于 10 秒，生成效果可能受影响' : null,
   });
+}
+
+async function requireTransferPermission(task: UploadTask, client: ApiClient, signal: AbortSignal): Promise<void> {
+  if (!isStoredCapture(task.fileUri)) throw new Error('请先将原片保存到手机');
+  const limit = captureLimit(task);
+  if (limit) throw new Error(limit);
+  if (task.engine === 'gsplat' && !approvedCloud.has(task.id)) throw new HoldError(MANUAL_PAUSE);
+  await checkEngine(client, task.engine, signal);
+  assertNotCancelled(task.id, signal);
+  if (!canUploadTaskNow(task)) throw new RemoteHoldError();
 }
 
 function canResumeHasher(task: UploadTask): Sha256 | null {
@@ -699,12 +768,24 @@ async function complete(id: string, signal: AbortSignal): Promise<void> {
   await patchTask(id, { status: 'completing' });
   try {
     const res = await liveClient.completeUpload(task.uploadId, task.sha256, signal);
-    if (!res?.archived || res.upload_id !== task.uploadId || res.sha256 !== task.sha256 || !res.job_id || !res.space_id)
+    if (res?.upload_id !== task.uploadId || res.sha256 !== task.sha256 || !res.job_id || !res.space_id)
+      throw new Error('电脑回执与本地录像不一致，原片已保留');
+    if (!res.archived && res.status !== 'UNAVAILABLE')
       throw new Error('未确认电脑原片归档，手机录像已保留。请更新或检查电脑节点');
-    await patchTask(id, { status: 'completed', jobId: res.job_id, spaceId: res.space_id, error: null });
+    const needsRecovery = res.status === 'RECOVERY_REQUIRED' || res.status === 'UNAVAILABLE' ||
+      res.status === 'FAILED' || res.status === 'CANCELLED';
+    await patchTask(id, {
+      status: needsRecovery ? 'retained' : 'completed',
+      jobId: res.active_job_id || res.job_id,
+      captureId: res.job_id,
+      spaceId: res.space_id,
+      error: res.status === 'UNAVAILABLE' ? '电脑上的原片不可用，可重新上传手机原片' :
+        needsRecovery ? '原片已保留，打开后可重新生成' : null,
+    });
     missingRetries.delete(id);
     expiredRetries.delete(id);
-    // Cleanup is deferred to releaseTasksForSpace after verifying the final model and original.
+    approvedCloud.delete(id);
+    notifyArchived(id);
   } catch (e) {
     const err = toApiError(e);
     const attempts = (missingRetries.get(id) ?? 0) + 1;
@@ -729,193 +810,201 @@ async function complete(id: string, signal: AbortSignal): Promise<void> {
   }
 }
 
-async function markCancelled(id: string): Promise<void> {
-  const task = current(id);
-  missingRetries.delete(id);
-  expiredRetries.delete(id);
-  if (!task) return;
-  await patchTask(id, { status: 'cancelled', error: null });
-  await deleteCapture(task);
-}
-
-// ---------------------------------------------------------------------------
-// user actions
-// ---------------------------------------------------------------------------
-
-/**
- * User-initiated pause. Aborts any in-flight HTTP chunk immediately, then parks the task as
- * `paused` with the MANUAL_PAUSE marker; received chunks and the upload session are kept, so
- * resume continues from the next missing chunk.
- */
+/** Pause a transfer without deleting the original or forgetting accepted chunks. */
 export async function pauseTask(id: string): Promise<void> {
   const task = current(id);
-  if (!task || task.status === 'completing' || task.status === 'completed') return;
+  if (!task || task.status === 'completing' || (!isTransferring(task) && task.status !== 'paused')) return;
   allowRemoteOnce.delete(id);
-  if (uploadStore.get().activeId === id || activeControllers.has(id)) {
+  approvedCloud.delete(id);
+  const active = activeControllers.get(id);
+  if (active) {
     pauseRequested.add(id);
-    activeControllers.get(id)?.abort();
-  } else if (task.status === 'hashing' || task.status === 'pending' || task.status === 'uploading' || task.status === 'paused') {
-    await patchTask(id, { status: 'paused', error: MANUAL_PAUSE });
-  }
-}
-
-export async function resumeTask(id: string): Promise<void> {
-  const task = current(id);
-  if (!task || task.totalSize > UPLOAD_LIMITS.maxTotalSize || task.status === 'cancelled') return; // cancelled = discarded, the video is gone
-  pauseRequested.delete(id);
-  missingRetries.delete(id);
-  expiredRetries.delete(id);
-  if (task.nodeId && getClient()?.nodeId !== task.nodeId) return;
-  if (task.status === 'failed' || task.status === 'paused') {
-    // Keep uploadId + receivedChunks: ensureSession() probes GET /api/uploads/{id} and continues
-    // from the node's received set (or clears session state & opens a fresh session if expired).
-    await patchTask(id, { status: 'pending', error: null });
-  }
-  await checkNode();
-  void pump();
-}
-
-/** One-time per-task override to upload immediately over a remote route (Tailscale / Tunnel). */
-export async function uploadNowRemote(id: string): Promise<void> {
-  const task = current(id);
-  if (!task || task.totalSize > UPLOAD_LIMITS.maxTotalSize || (task.nodeId && task.nodeId !== getClient()?.nodeId) ||
-      task.status === 'cancelled' || task.status === 'completed') return;
-  pauseRequested.delete(id);
-  missingRetries.delete(id);
-  expiredRetries.delete(id);
-  allowRemoteOnce.add(id);
-  if (task.status === 'paused' || task.status === 'failed') {
-    await patchTask(id, { status: 'pending', error: null });
-  }
-  if (!isOnline()) await checkNode();
-  void pump();
-}
-
-export async function cancelTask(id: string): Promise<void> {
-  const task = current(id);
-  if (!task) return;
-  allowRemoteOnce.delete(id);
-  if (uploadStore.get().activeId === id || activeControllers.has(id)) {
-    cancelled.add(id);
-    activeControllers.get(id)?.abort();
+    active.abort();
   } else {
-    await markCancelled(id);
+    await withTask(id, () => patchTask(id, { status: 'paused', error: MANUAL_PAUSE }));
   }
 }
 
-export async function removeTask(id: string): Promise<void> {
+/** A direct resume is allowed only for a previously approved local-computer transfer. */
+export async function resumeTask(id: string, allowRemote = false): Promise<void> {
   const task = current(id);
-  allowRemoteOnce.delete(id);
-  missingRetries.delete(id);
-  expiredRetries.delete(id);
-  const isActive = uploadStore.get().activeId === id || activeControllers.has(id);
-  if (isActive) {
-    cancelled.add(id);
-    if (task) pendingDeletes.set(id, task.fileUri);
-    activeControllers.get(id)?.abort();
+  if (!task || (task.status !== 'paused' && task.status !== 'failed')) return;
+  if (!task.nodeId || task.engine !== 'brush') throw new Error('请打开原片，确认生成方式');
+  await submitCapture(id, { engine: 'brush', nodeId: task.nodeId, allowRemote });
+}
+
+/** Only abandon this exact incomplete session, never an original or a submitted job.
+ * Offline and older Workers will sweep their own expired chunks. */
+async function abandonUpload(task: UploadTask): Promise<void> {
+  if (!task.uploadId || !task.nodeId || task.jobId || task.captureId || task.spaceId ||
+      (task.status !== 'paused' && task.status !== 'failed')) return;
+  const client = getClient();
+  if (!isOnline() || client?.nodeId !== task.nodeId) return;
+  try {
+    await client.cancelUpload(task.uploadId);
+  } catch (error) {
+    if (toApiError(error).status === 409)
+      throw new Error('原片已进入归档流程，请先核对电脑上的生成进度');
+    // The phone is authoritative for the local take. A failed cleanup request
+    // must not require keeping an old connection or queue entry indefinitely.
   }
-  await deleteUploadTask(id);
-  if (task && !isActive) await deleteCapture(task);
-  uploadStore.set((prev) => ({ tasks: prev.tasks.filter((t) => t.id !== id) }));
+}
+
+/** Drop the pending transfer, never the source recording. Previously confirmed jobs are independent. */
+export async function cancelTask(id: string): Promise<void> {
+  await withTask(id, async task => {
+    if (task.jobId || task.captureId || task.spaceId || task.status === 'completed' || task.status === 'archived')
+      throw new Error('已提交生成，不能作为未完成上传取消');
+    if (isTransferring(task)) throw new Error('请先暂停上传');
+    await abandonUpload(task);
+    allowRemoteOnce.delete(id);
+    approvedCloud.delete(id);
+    pauseRequested.delete(id);
+    missingRetries.delete(id);
+    expiredRetries.delete(id);
+    await patchTask(id, { ...resetTransfer(), status: 'local', nodeId: null, engine: null, error: null });
+  });
+}
+
+/** Only reached through a separate user-confirmed "删除手机原片" action. */
+export async function removeTask(id: string): Promise<void> {
+  await withTask(id, async task => {
+    if (isTransferring(task)) throw new Error('请先暂停上传');
+    await abandonUpload(task);
+    allowRemoteOnce.delete(id);
+    approvedCloud.delete(id);
+    missingRetries.delete(id);
+    expiredRetries.delete(id);
+    await deleteStoredCapture(task.fileUri);
+    await deleteUploadTask(id);
+    uploadStore.set((prev) => ({ tasks: prev.tasks.filter((t) => t.id !== id) }));
+  });
 }
 
 export async function retainTasksForJob(client: ApiClient, jobId: string): Promise<void> {
   for (const task of uploadStore.get().tasks) {
-    if (task.nodeId === client.nodeId && task.jobId === jobId && task.status === 'completed') {
-      await patchTask(task.id, { status: 'retained', error: '正式模型尚未确认，可导出原片或在电脑上恢复生成' });
+    if (task.nodeId === client.nodeId && task.jobId === jobId && task.status === 'completed' && !editing.has(task.id)) {
+      await patchTask(task.id, { status: 'retained', error: '原片仍在手机，打开后可重试或导出' });
     }
   }
 }
 
-/** A retry gets a new job ID, but the stable capture ID remains the original receipt ID. */
+/**
+ * A successful proof retires the transfer, not the local original. Even a real final publication
+ * can be too large, not downloaded yet, or inaccessible with the computer disconnected.
+ */
 export async function releaseTasksForSpace(client: ApiClient, spaceId: string): Promise<void> {
-  const tasks = uploadStore
-    .get()
-    .tasks.filter(
-      (t) =>
-        t.nodeId === client.nodeId &&
-        t.spaceId === spaceId &&
-        (t.status === 'completed' || t.status === 'retained') &&
-        t.uploadId &&
-        t.jobId &&
-        t.sha256,
-    );
+  const tasks = uploadStore.get().tasks.filter(t =>
+    t.nodeId === client.nodeId && t.spaceId === spaceId &&
+    (t.status === 'completed' || t.status === 'retained') && t.uploadId && t.jobId && t.sha256,
+  );
   if (!tasks.length) return;
-  const proof = await client.cacheProof(client.localId(spaceId), true);
-  if (
-    proof.publication !== 'final' ||
-    proof.space_id !== spaceId ||
-    !proof.model_sha256 ||
-    getClient()?.nodeId !== client.nodeId
-  )
-    throw new Error('尚未确认正式模型');
+  const localId = client.localId(spaceId);
+  const proof = await client.cacheProof(localId, true);
+  if (proof.publication !== 'final' || proof.space_id !== spaceId || !proof.model_sha256 ||
+    proof.engine === 'mock' || getClient()?.nodeId !== client.nodeId) throw new Error('尚未确认真实模型');
+  // Older nodes do not report the reconstruction engine in their cache proof. Cross-check the
+  // same generation rather than accepting a mock scene or treating an older model as a new result.
+  const legacy = !proof.engine ? await client.getSpace(localId) : null;
+  if (legacy && (legacy.model_sha256 !== proof.model_sha256 || legacy.capture_id !== proof.capture_id ||
+    legacy.raw_sha256 !== proof.raw_sha256 || legacy.publication !== 'final')) throw new Error('电脑上的空间已更新，请重新核实');
+  const engine = proof.engine ?? legacy?.reconstruction.engine;
+  if (engine !== 'brush' && engine !== 'gsplat') throw new Error('演示模型不能作为正式空间');
+  const finished = proof.completed_job_id ?? legacy?.completed_job_id;
   for (const t of tasks) {
-    if (proof.raw_sha256 !== t.sha256 || proof.capture_id !== t.jobId) throw new Error('电脑原片与本机记录不一致');
-    if (current(t.id)?.uploadId === t.uploadId) await removeTask(t.id);
-  }
-}
-
-/** A crash between moving the take and committing SQLite must never destroy an original. */
-async function recoverOrphanCaptures(tasks: UploadTask[]): Promise<void> {
-  for (const uri of await temporaryTakes()) {
-    try {
-      if (tasks.some((t) => t.fileUri === uri)) {
-        await forgetTemporaryTake(uri);
-        continue;
-      }
-      const file = await FileSystem.getInfoAsync(uri);
-      if (file.exists && !file.isDirectory && file.size) {
-        await enqueueCapture({
-          sourceUri: uri,
-          title: '待恢复录像',
-          capturedAt: isoWithOffset(),
-          extractAudio: false,
-          preset: 'balanced',
-          durationSec: 0,
-          location: null,
-          recovered: true,
-        });
-      } else await forgetTemporaryTake(uri);
-    } catch {
-      // Leave the handoff record in place for the next launch.
-    }
-  }
-  const info = await FileSystem.getInfoAsync(CAPTURE_DIR);
-  if (!info.exists || !info.isDirectory) return;
-  const known = new Set([...tasks, ...uploadStore.get().tasks].map((t) => t.fileUri));
-  for (const name of await FileSystem.readDirectoryAsync(CAPTURE_DIR)) {
-    const uri = CAPTURE_DIR + name;
-    if (known.has(uri) || !/^[a-zA-Z0-9_-]+\.mp4$/i.test(name)) continue;
-    const stat = await FileSystem.getInfoAsync(uri);
-    if (!stat.exists || stat.isDirectory || !stat.size) continue;
-    await enqueueCapture({
-      sourceUri: uri,
-      title: '待恢复录像 ' + name.slice(0, 8),
-      capturedAt: isoWithOffset(new Date(stat.modificationTime * 1000 || Date.now())),
-      extractAudio: false,
-      preset: 'balanced',
-      durationSec: 0,
-      location: null,
-      recovered: true,
+    if (proof.raw_sha256 !== t.sha256 || proof.capture_id !== (t.captureId ?? t.jobId))
+      throw new Error('电脑原片与本机记录不一致');
+    // A desktop can retry an original attempt while the phone is offline. A later phone
+    // re-computation, however, must be acknowledged by its own job, never the previous version.
+    const desktopRetry = t.status === 'retained' && (!t.captureId || t.captureId === t.jobId);
+    const requestedRetry = !!t.captureId && t.captureId !== t.jobId;
+    if ((requestedRetry && !finished) || (finished && finished !== t.jobId && !desktopRetry))
+      throw new Error('本次重建尚未确认');
+    const live = current(t.id);
+    if (!live || editing.has(t.id) || live.uploadId !== t.uploadId || live.jobId !== t.jobId ||
+        live.nodeId !== client.nodeId || client.nodeId !== getClient()?.nodeId) continue;
+    await patchTask(t.id, {
+      status: 'archived', captureId: t.captureId ?? t.jobId, jobId: finished ?? t.jobId, engine,
+      error: proof.partial || legacy?.reconstruction.partial ? '仅生成了部分空间，原片仍保留在手机' : null,
     });
   }
 }
 
-let initialized = false;
+let initializing: Promise<void> | null = null;
 
-export async function initUploadQueue(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
-  const stored = await listUploadTasks();
-  // Cancelled tasks are discarded uploads; their rows are only clutter.
-  for (const t of stored.filter((s) => s.status === 'cancelled')) await deleteUploadTask(t.id);
-  const tasks = stored
-    .filter((t) => t.status !== 'cancelled')
-    // A task that was mid-flight when the app died is resumed, never restarted. `completing`
-    // stays as is: ensureSession() detects a session the node already completed.
-    .map((t) => (t.status === 'uploading' || t.status === 'hashing' ? { ...t, status: 'pending' as const } : t));
-  uploadStore.set({ tasks });
-  await recoverOrphanCaptures(tasks);
+const checkingLegacy = new Set<string>();
+
+/** Older completed rows predate node_id. Check only the opaque upload ID via
+ * GET, then verify every receipt field locally. No completion POST or media
+ * bytes are sent and a missing/ambiguous receipt remains unbound. */
+export async function reconcileLegacyUploads(): Promise<void> {
+  const client = getClient();
+  const nodeId = client?.nodeId;
+  if (!client || !nodeId || !isOnline() || checkingLegacy.has(nodeId)) return;
+  checkingLegacy.add(nodeId);
+  let lastBound: string | undefined;
+  try {
+    for (const candidate of uploadStore.get().tasks) {
+      if (!isOnline() || getClient()?.nodeId !== nodeId) return;
+      if (candidate.nodeId || candidate.status !== 'completed' || !candidate.uploadId || !candidate.jobId ||
+          !candidate.spaceId || !candidate.sha256 || editing.has(candidate.id)) continue;
+      try {
+        const proof = await client.uploadReceipt(candidate.uploadId);
+        if (proof.archived !== true || proof.status === 'UNAVAILABLE' || proof.upload_id !== candidate.uploadId ||
+            proof.space_id !== candidate.spaceId || proof.job_id !== (candidate.captureId ?? candidate.jobId) ||
+            proof.sha256 !== candidate.sha256) continue;
+        const recover = proof.status === 'RECOVERY_REQUIRED' || proof.status === 'FAILED' || proof.status === 'CANCELLED';
+        await withTask(candidate.id, async live => {
+          if (live !== candidate || !isOnline() || getClient()?.nodeId !== nodeId) return;
+          await patchTask(live.id, {
+            nodeId, captureId: proof.job_id, jobId: proof.active_job_id ?? live.jobId,
+            status: recover ? 'retained' : 'completed',
+            error: recover ? '原片已保留，打开后可重新生成' : null,
+          });
+          lastBound = live.id;
+        });
+      } catch (e) {
+        if (toApiError(e).status !== 404) return;
+      }
+    }
+  } finally {
+    checkingLegacy.delete(nodeId);
+    // The job observer refreshes the entire queue. Coalesce a batch of old
+    // receipts to avoid starting one full polling cycle per original.
+    if (lastBound && isOnline() && getClient()?.nodeId === nodeId) notifyArchived(lastBound);
+  }
+}
+
+export function initUploadQueue(): Promise<void> {
+  if (!initializing) {
+    initializing = startQueue().catch(error => {
+      initializing = null;
+      throw error;
+    });
+  }
+  return initializing;
+}
+
+async function startQueue(): Promise<void> {
+  const tasks: UploadTask[] = [];
+  for (const task of await listUploadTasks()) {
+    if (task.status === 'cancelled') {
+      await deleteUploadTask(task.id);
+      continue;
+    }
+    if (isTransferring(task) || task.status === 'paused') {
+      // Preview 2 unbound tasks could silently bind to the next paired computer. Migration
+      // and orphan recovery never constitute permission to send video to a new destination.
+      if (!task.nodeId && !(task.status === 'paused' && task.error === MANUAL_PAUSE)) {
+        Object.assign(task, { status: 'local', engine: null, error: null });
+        await updateUploadTask(task.id, { status: 'local', engine: null, error: null });
+      } else if (task.status === 'uploading' || task.status === 'hashing') {
+        task.status = 'pending';
+      }
+    }
+    tasks.push(task);
+  }
+  uploadStore.set({ tasks: await recoverCaptures(tasks, MANUAL_PAUSE) });
   NetInfo.addEventListener(state => {
     const previous = unmeteredWifi;
     unmeteredWifi = state.type === 'wifi' && !!state.isConnected && state.details?.isConnectionExpensive === false;
@@ -924,11 +1013,13 @@ export async function initUploadQueue(): Promise<void> {
   onNodeOnline(() => {
     resetRetryBackoff();
     void pump();
+    void reconcileLegacyUploads();
   });
   onNodeUnpair(() => {
     resetRetryBackoff();
+    allowRemoteOnce.clear();
+    approvedCloud.clear();
     for (const ctrl of activeControllers.values()) ctrl.abort();
-    // Sessions belong to their original node and resume only when it reconnects.
   });
   onNodeHealthy(({ becameOnline, endpointChanged }) => {
     if (!hasAutoRetryablePausedTask()) return;

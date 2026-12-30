@@ -27,8 +27,10 @@ export type ReconstructionPreset = 'fast' | 'balanced' | 'high' | 'custom';
 export type CapturePreset = Exclude<ReconstructionPreset, 'custom'>;
 
 export interface ReconstructionInfo {
-  engine: EngineName;
+  engine: EngineName | 'device';
   preset: ReconstructionPreset;
+  partial?: boolean;
+  registration_ratio?: number | null;
   frames_used: number;
   splat_count: number;
   psnr: number | null;
@@ -53,6 +55,8 @@ export interface MemoryPin {
 }
 
 export interface Manifest {
+  /** References a phone take. Stripped from portable shares and never sent to a worker. */
+  local_capture_id?: string;
   revision?: number;
   snapshot_id?: string;
   /** Local-only, kept outside the format's 100 active pins. */
@@ -153,6 +157,7 @@ export interface RemoteAccessStatus {
 }
 
 export interface PairingInfo {
+  cloud_cleanup_pending?: boolean;
   node_id?: string;
   node_name: string;
   lan_ip: string;
@@ -194,6 +199,7 @@ export const UPLOAD_LIMITS = {
 } as const;
 
 export interface UploadInitRequest {
+  include_embedded_location?: boolean;
   filename: string;
   total_size: number;
   chunk_size?: number;
@@ -237,10 +243,11 @@ export interface UploadChunkResponse {
 
 export interface UploadCompleteResponse {
   archived?: boolean;
+  active_job_id?: string | null;
   upload_id: string;
   job_id: string;
   space_id: string;
-  status: 'QUEUED';
+  status: JobState | 'RECOVERY_REQUIRED' | 'UNAVAILABLE';
   sha256: string;
 }
 
@@ -285,6 +292,7 @@ export interface JobCancelResponse {
 }
 
 export interface SpaceSummary {
+  publication?: 'preview' | 'final';
   revision?: number;
   snapshot_id?: string;
   model_version?: string | null;
@@ -334,6 +342,7 @@ export interface PinReceipt {
 }
 
 export interface PinOperation {
+  reposition?: boolean;
   id: string;
   operation_id: string;
   source_frame: string;

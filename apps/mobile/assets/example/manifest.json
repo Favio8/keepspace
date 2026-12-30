@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "id": "sample_study",
+  "title": "午后的书房",
+  "captured_at": "2026-10-18T15:42:00+08:00",
+  "location": null,
+  "assets": {
+    "splat": "scene.spz",
+    "ambient_audio": null,
+    "cover": "cover.jpg",
+    "raw_video": null
+  },
+  "reconstruction": {
+    "engine": "mock",
+    "preset": "balanced",
+    "frames_used": 0,
+    "splat_count": 200103,
+    "psnr": null,
+    "duration_sec": 0,
+    "created_at": "2026-10-18T15:42:00+08:00"
+  },
+  "initial_camera": {
+    "position": [
+      1.37,
+      1.91,
+      2.56
+    ],
+    "target": [
+      -0.479,
+      0.985,
+      -0.36
+    ],
+    "up": [
+      0,
+      1,
+      0
+    ],
+    "fov": 54.5
+  },
+  "pins": [
+    {
+      "id": "study_print",
+      "position": [
+        -0.315,
+        1.886,
+        -1.035
+      ],
+      "title": "那天的落日",
+      "note": "下山前，我们坐在石阶上等最后一班车。你说太阳像一颗咸蛋黄，我回家就把它画成了这么大一颗。",
+      "photos": [],
+      "created_at": "2026-10-18T15:42:00+08:00"
+    },
+    {
+      "id": "study_sketchbook",
+      "position": [
+        -0.3,
+        0.822,
+        -0.535
+      ],
+      "title": "窗边的手帐",
+      "note": "本来想每天画一朵花。翻到这一页才发现，那年十月我只画了三朵，旁边还记着你教我的桂花糖做法。",
+      "photos": [],
+      "created_at": "2026-10-18T15:42:00+08:00"
+    }
+  ]
+}

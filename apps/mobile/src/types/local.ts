@@ -15,6 +15,8 @@ export interface NodeCredentials {
 export type NodeConnection = 'unpaired' | 'checking' | 'online' | 'offline';
 
 export type UploadTaskStatus =
+  | 'local'
+  | 'archived'
   | 'hashing'
   | 'pending'
   | 'uploading'
@@ -52,6 +54,8 @@ export interface UploadTask {
   sha256Chunks: number;
   status: UploadTaskStatus;
   jobId: string | null;
+  /** Stable original receipt. Worker retries may issue a different job ID. */
+  captureId?: string | null;
   spaceId: string | null;
   error: string | null;
   createdAt: string;

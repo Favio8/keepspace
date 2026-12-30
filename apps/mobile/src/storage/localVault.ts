@@ -113,6 +113,7 @@ export function toManifest(source: Manifest): Manifest {
   return {
     schema_version: '1.0',
     id: source.id,
+    ...(source.local_capture_id ? { local_capture_id: source.local_capture_id } : {}),
     revision: source.revision,
     snapshot_id: source.snapshot_id,
     pending_pins: source.pending_pins?.length ? source.pending_pins : undefined,

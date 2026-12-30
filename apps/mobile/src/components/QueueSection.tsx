@@ -1,25 +1,17 @@
-/**
- * "上传与生成队列": local resumable chunk uploads (pause / resume / retry / remove) and
- * remote Worker jobs (staged deterministic progress, ETA, cancel -> DELETE /api/jobs/{id}).
- * Card faces only use warm consumer wording; engine / preset / error code / live step & PSNR and
- * the Worker log tail sit behind a collapsed "查看详情" drawer. Failed jobs get a plain-language
- * headline, one concrete fixing tip and "重新拍摄 / 查看电脑 / 忽略" actions; dismissals persist
- * in SQLite. Unpaired phones get a direct "去配对" path instead of a misleading "waiting for network".
- */
-import { shareAsync } from 'expo-sharing';
+/** Transfer and reconstruction progress. The original remains accessible from every state. */
 import { Ionicons } from '@expo/vector-icons';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { checkNode, isOnline } from '../services/nodeService';
+import { nodeStore } from '../services/nodeService';
 import { cancelJob } from '../services/syncService';
 import {
   MANUAL_PAUSE,
   REMOTE_HOLD,
+  cancelTask,
+  isTransferring,
   pauseTask,
-  removeTask,
   resumeTask,
-  uploadNowRemote,
   uploadPercent,
   uploadStore,
   uploadedBytes,
@@ -35,12 +27,14 @@ import { ProgressBar, StagedProgressBar } from './ProgressBar';
 import { showToast } from './Toast';
 
 const UPLOAD_LABEL: Record<UploadTaskStatus, string> = {
+  local: '仅保存在手机',
+  archived: '已生成 · 保留手机原片',
   hashing: '准备上传',
   pending: '等待上传',
   uploading: '上传中',
   paused: '已暂停',
   completing: '正在保存',
-  completed: '已归档 · 正在等待正式模型',
+  completed: '已传到电脑 · 等待生成结果',
   retained: '手机原片已保留',
   failed: '上传失败',
   cancelled: '已取消',
@@ -101,130 +95,84 @@ function IconAction({
   );
 }
 
-function UploadCard({
-  task,
-  online,
-  paired,
-  speedBps,
-  onPair,
-}: {
+function UploadCard({ task, online, paired, speedBps, onPair, onOpenCapture }: {
   task: UploadTask;
   online: boolean;
   paired: boolean;
   speedBps: number | null;
   onPair?: () => void;
+  onOpenCapture?: (id: string) => void;
 }): JSX.Element {
-  const pct = uploadPercent(task);
+  const node = useStore(nodeStore, s => ({ id: s.creds?.nodeId, kind: s.activeKind }));
   const s = task.status;
+  const other = !!task.nodeId && task.nodeId !== node.id;
   const manual = s === 'paused' && task.error === MANUAL_PAUSE;
-  const remoteHold = s === 'paused' && task.error === REMOTE_HOLD;
-  /** Waiting on the network (not a user pause, not remote Wi-Fi hold, not a failure). */
-  const netPaused = s === 'paused' && !manual && !remoteHold;
-  const waitingForPair = !paired && s !== 'failed' && s !== 'completed' && s !== 'retained' && !manual;
-  const statusText = waitingForPair
-    ? '尚未配对电脑 · 录像已安全保存在手机'
-    : remoteHold
-      ? '已保存在手机 · 回到家中 Wi-Fi 自动上传'
-      : s === 'paused'
-        ? manual
-          ? '已暂停'
-          : online
-            ? '已暂停 · 即将续传'
-            : '已暂停 · 等待网络'
-        : UPLOAD_LABEL[s];
+  const held = s === 'paused' && task.error === REMOTE_HOLD;
+  const statusText = other
+    ? '保留在本机 · 等待原电脑'
+    : held
+      ? node.kind === 'lan' ? '等待非计费 Wi-Fi' : '等待家庭网络或 USB'
+      : manual && !task.nodeId
+        ? '已找回原片 · 仅保存在本机'
+        : manual && task.engine === 'gsplat'
+          ? '请确认是否继续使用云端'
+          : s === 'completed' && !online
+            ? '已传到电脑 · 待联网确认生成结果'
+            : UPLOAD_LABEL[s];
+  const active = isTransferring(task);
+  const showProgress = active || ((s === 'paused' || s === 'failed') && !!task.uploadId);
   const bytes = s === 'hashing' ? task.hashedBytes : uploadedBytes(task);
-  const canPause = paired && (s === 'hashing' || s === 'pending' || s === 'uploading');
-  const canResume = paired && (manual || (netPaused && online));
-  const canReconnect = paired && netPaused && !online;
-  const canRemoteUpload = paired && remoteHold;
-  const canRetry = paired && s === 'failed' && task.totalSize <= 2 ** 31;
-
-  const confirmRemove = (): void => {
-    Alert.alert('移除上传任务？', '手机上的这段录像将被删除，已传到电脑的部分不受影响。', [
-      { text: '保留', style: 'cancel' },
-      { text: '移除', style: 'destructive', onPress: () => void removeTask(task.id) },
-    ]);
+  const canResume = !other && online && !!task.nodeId && task.engine === 'brush' && s === 'paused';
+  const failed = (e: unknown): void => showToast('未能继续', { tone: 'warn', detail: e instanceof Error ? e.message : '请打开原片重试' });
+  const resume = (): void => {
+    const run = () => void resumeTask(task.id, held).catch(failed);
+    if (held) {
+      Alert.alert('使用当前网络上传？', '这次上传可能产生流量费用，不会改变其他录像的网络设置。', [
+        { text: '取消', style: 'cancel' }, { text: '本次上传', onPress: run },
+      ]);
+    } else run();
   };
-
-  const reconnect = (): void => {
-    void checkNode().then(() => {
-      if (isOnline()) {
-        void resumeTask(task.id);
-        showToast('已重新连上电脑', { tone: 'success', detail: '继续上传' });
-      } else {
-        showToast('仍未连上电脑', { detail: '请确认手机与电脑在同一 Wi-Fi，或 Tailscale 已连接' });
-      }
-    });
-  };
-
   return (
     <View style={styles.card}>
       <View style={styles.cardHead}>
         <View style={[styles.iconBubble, { backgroundColor: colors.amberSoft }]}>
-          <Ionicons name={waitingForPair ? 'phone-portrait-outline' : 'cloud-upload-outline'} size={16} color={colors.amber} />
+          <Ionicons name={active ? 'cloud-upload-outline' : 'film-outline'} size={16} color={colors.amber} />
         </View>
         <View style={styles.headText}>
-          <Text style={styles.cardTitle} numberOfLines={1}>
-            {task.title}
-          </Text>
-          <Text
-            style={[
-              styles.status,
-              { color: waitingForPair ? colors.stone : remoteHold ? colors.amber : uploadColor(s) },
-            ]}
-            numberOfLines={2}
-          >
+          <Text style={styles.cardTitle} numberOfLines={1}>{task.title}</Text>
+          <Text style={[styles.status, { color: other ? colors.stone : uploadColor(s) }]} numberOfLines={2}>
             {statusText}
           </Text>
         </View>
-        <Text style={styles.pct}>{formatPercent(pct)}</Text>
+        {showProgress && <Text style={styles.pct}>{formatPercent(uploadPercent(task))}</Text>}
       </View>
-      <ProgressBar value={pct} color={remoteHold ? colors.amber : uploadColor(s)} />
-      <View style={styles.metaRow}>
-        <Text style={styles.metaMono}>
-          {formatBytes(bytes)} / {formatBytes(task.totalSize)}
-        </Text>
-        {s === 'uploading' && speedBps !== null && speedBps > 0 ? (
-          <Text style={styles.metaMono}>
-            {(speedBps / (1024 * 1024)).toFixed(1)} MB/s · 剩余{' '}
-            {formatSeconds(Math.max(0, task.totalSize - bytes) / speedBps)}
-          </Text>
-        ) : null}
-      </View>
-      {task.error && !manual && !remoteHold && !waitingForPair ? (
-        <Text style={[styles.note, s === 'failed' && { color: colors.error }]} numberOfLines={2}>
-          {task.error}
-        </Text>
-      ) : null}
-      {s !== 'completed' ? (
-        <View style={styles.actions}>
-          {waitingForPair && onPair ? (
-            <IconAction icon="qr-code-outline" label="去配对" tone="primary" onPress={onPair} />
-          ) : null}
-          {canPause ? <IconAction icon="pause" label="暂停" onPress={() => void pauseTask(task.id)} /> : null}
-          {canRemoteUpload ? (
-            <IconAction
-              icon="cloud-upload-outline"
-              label="立即远程上传"
-              tone="primary"
-              onPress={() => void uploadNowRemote(task.id)}
-            />
-          ) : null}
-          {canReconnect ? <IconAction icon="refresh" label="重试连接" tone="primary" onPress={reconnect} /> : null}
-          {canResume ? (
-            <IconAction icon="play" label="继续" tone="primary" onPress={() => void resumeTask(task.id)} />
-          ) : null}
-          {(s === 'failed' || s === 'paused' || s === 'retained') && (
-            <IconAction icon="share-outline" label="导出原片" tone="primary" onPress={() =>
-              void shareAsync(task.fileUri, { mimeType: 'video/mp4' }).catch(() => showToast('导出失败', { tone: 'warn' }))} />
+      {showProgress && <>
+        <ProgressBar value={uploadPercent(task)} color={uploadColor(s)} />
+        <View style={styles.metaRow}>
+          <Text style={styles.metaMono}>{formatBytes(bytes)} / {formatBytes(task.totalSize)}</Text>
+          {s === 'uploading' && speedBps !== null && speedBps > 0 && (
+            <Text style={styles.metaMono}>
+              {(speedBps / (1024 * 1024)).toFixed(1)} MB/s · 剩余 {formatSeconds(Math.max(0, task.totalSize - bytes) / speedBps)}
+            </Text>
           )}
-          {canRetry ? (
-            <IconAction icon="refresh" label="重试" tone="primary" onPress={() => void resumeTask(task.id)} />
-          ) : null}
-          <View style={{ flex: 1 }} />
-          {s !== 'completing' ? <IconAction icon="trash-outline" label="移除" tone="danger" onPress={confirmRemove} /> : null}
         </View>
+      </>}
+      {task.error && !manual && !held && !other ? (
+        <Text style={[styles.note, s === 'failed' && { color: colors.error }]} numberOfLines={2}>{task.error}</Text>
       ) : null}
+      <View style={styles.actions}>
+        {onOpenCapture && <IconAction icon="play-circle-outline" label="查看原片" tone="primary" onPress={() => onOpenCapture(task.id)} />}
+        {!paired && onPair && task.nodeId && <IconAction icon="qr-code-outline" label="连接电脑" onPress={onPair} />}
+        {canResume && <IconAction icon="cloud-upload-outline" label={held ? '本次上传' : '继续上传'} onPress={resume} />}
+        {active && s !== 'completing' && <IconAction icon="pause" label="暂停" onPress={() => void pauseTask(task.id).catch(failed)} />}
+        {(s === 'paused' || s === 'failed') && task.nodeId && !task.jobId && (
+          <IconAction icon="close-circle-outline" label="取消上传" onPress={() => Alert.alert('取消本次上传？',
+            '手机原片会保留，已发送的分片不会立即从电脑移除。', [
+              { text: '返回', style: 'cancel' },
+              { text: '取消上传', onPress: () => void cancelTask(task.id).catch(failed) },
+            ])} />
+        )}
+      </View>
     </View>
   );
 }
@@ -235,12 +183,14 @@ function JobCard({
   onDismiss,
   onRecapture,
   onOpenNode,
+  onOriginal,
 }: {
   job: JobStatus;
   online: boolean;
   onDismiss?: () => void;
   onRecapture?: () => void;
   onOpenNode?: () => void;
+  onOriginal?: () => void;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -357,6 +307,7 @@ function JobCard({
 
       {failed ? (
         <View style={styles.actions}>
+          {onOriginal && <IconAction icon="film-outline" label="原片与重试" tone="primary" onPress={onOriginal} />}
           {diagnosis?.action === 'recapture' && onRecapture ? (
             <IconAction icon="videocam-outline" label="重新拍摄" tone="primary" onPress={onRecapture} />
           ) : null}
@@ -370,6 +321,7 @@ function JobCard({
 
       {active ? (
         <View style={styles.actions}>
+          {onOriginal && <IconAction icon="play-circle-outline" label="查看原片" tone="primary" onPress={onOriginal} />}
           {!online ? <Text style={styles.note}>电脑离线 · 进度暂停刷新</Text> : null}
           <View style={{ flex: 1 }} />
           <IconAction
@@ -387,6 +339,7 @@ function JobCard({
 
 export interface QueueSectionProps {
   tasks: UploadTask[];
+  onOpenCapture?: (id: string) => void;
   jobs: JobStatus[];
   online: boolean;
   /** A node is paired (credentials saved), regardless of whether it is reachable right now. */
@@ -427,7 +380,8 @@ function dismissJob(jobId: string): void {
   void setSetting(DISMISSED_KEY, JSON.stringify(ids)).catch(() => undefined);
 }
 
-function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, onOpenNode }: QueueSectionProps): JSX.Element | null {
+function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, onOpenNode, onOpenCapture }: QueueSectionProps): JSX.Element | null {
+  const nodeId = useStore(nodeStore, s => s.creds?.nodeId);
   const dismissedIds = useStore(dismissedStore, (s) => s.ids);
   const uploadLive = useStore(uploadStore, (s) => ({ activeId: s.activeId, speedBps: s.speedBps }));
   const dismissed = useMemo(() => new Set(dismissedIds), [dismissedIds]);
@@ -443,9 +397,14 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, on
       }),
     [jobs, dismissed],
   );
-  const jobIds = useMemo(() => new Set(jobs.map((j) => j.job_id)), [jobs]);
-  // A completed upload is represented by its job card once the Worker reports it.
-  const visibleTasks = tasks.filter((t) => !(t.status === 'completed' && t.jobId && jobIds.has(t.jobId)));
+  const originals = new Map<string, string>();
+  for (const t of tasks) {
+    if (t.jobId && t.nodeId === nodeId) originals.set(t.jobId, t.id);
+  }
+  // Only collapse into a job when that job is rendered and still links to the original.
+  const jobsWithOriginal = new Set(visibleJobs.filter(j => originals.has(j.job_id)).map(j => j.job_id));
+  const visibleTasks = tasks.filter(t => t.status !== 'local' && t.status !== 'archived' && t.status !== 'cancelled' &&
+    !(onOpenCapture && t.jobId && t.nodeId === nodeId && jobsWithOriginal.has(t.jobId)));
 
   if (visibleTasks.length === 0 && visibleJobs.length === 0) return null;
   return (
@@ -462,6 +421,7 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, on
           paired={paired}
           speedBps={uploadLive.activeId === t.id ? uploadLive.speedBps : null}
           onPair={onPair}
+          onOpenCapture={onOpenCapture}
         />
       ))}
       {visibleJobs.map((j) => (
@@ -472,6 +432,7 @@ function QueueSectionImpl({ tasks, jobs, online, paired, onPair, onRecapture, on
           onDismiss={j.status === 'FAILED' ? () => dismissJob(j.job_id) : undefined}
           onRecapture={onRecapture}
           onOpenNode={onOpenNode}
+          onOriginal={onOpenCapture && originals.has(j.job_id) ? () => onOpenCapture(originals.get(j.job_id)!) : undefined}
         />
       ))}
     </View>
@@ -516,7 +477,7 @@ const styles = StyleSheet.create({
   metaRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: -spacing.xs },
   metaMono: { ...mono, fontSize: 11, color: colors.stone },
   note: { fontSize: 12, lineHeight: 17, color: colors.stone },
-  actions: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, marginTop: -spacing.sm, marginBottom: -spacing.sm },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs, marginTop: -spacing.sm, marginBottom: -spacing.sm },
   action: {
     flexDirection: 'row',
     alignItems: 'center',

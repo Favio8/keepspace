@@ -5,12 +5,13 @@ import { shareAsync } from 'expo-sharing';
 import { Zip, ZipPassThrough, strToU8 } from 'fflate';
 import { readManifest, spaceFileUri, fileSize } from '../storage/localVault';
 import { withSpaceLock } from '../utils/spaceLock';
+import { Sha256 } from '../utils/sha256';
 import type { Manifest } from '../types/contracts';
 
 export function shareManifest(source: Manifest): Manifest {
   if (source.pending_pins?.length) throw new Error('仍有待处理的锚点草稿，请先处理后再分享');
   const {base_pins: _base, base_title: _title, base_camera: _camera, pending_pins: _pending,
-    snapshot_id: _snapshot, cached_assets: _cached, mobile_copy:mobile, ...m} = source;
+    snapshot_id: _snapshot, cached_assets: _cached, local_capture_id: _take, mobile_copy:mobile, ...m} = source;
   return {
     ...m, id: m.id.split('~').pop()!, revision: 0,
     ...(mobile ? {model_sha256:mobile.sha256,reconstruction:{...m.reconstruction,splat_count:mobile.count}} : {}),
@@ -63,14 +64,19 @@ export async function shareSpace(id: string): Promise<void> {
           const entry = new ZipPassThrough(m.id + '/' + rel);
           zip.add(entry);
           const input = new File(file).open();
+          const digest = rel === m.assets.splat && m.model_sha256 ? new Sha256() : null;
           try {
             let remaining = size;
             while (remaining > 0) {
               const buf = input.readBytes(Math.min(512 * 1024, remaining));
               if (!buf.length) throw new Error('读取空间文件失败');
               remaining -= buf.length;
+              digest?.update(buf);
               entry.push(buf, remaining === 0);
               await new Promise<void>(resolve => setTimeout(resolve, 0));
+            }
+            if (digest && digest.digestHex() !== m.model_sha256) {
+              throw new Error('模型校验未通过，已停止分享。请从原片或备份重新生成。');
             }
           } finally { input.close(); }
         }

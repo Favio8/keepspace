@@ -6,7 +6,7 @@
  * Both immersive overlays fade in / out over ~200 ms.
  *
  * Deep links: `keepspace://pair?url=...&token=...` (cold start via getInitialURL, warm via the
- * 'url' event) switches to the Node tab and runs the same 3 s pairing test as a QR scan.
+ * 'url' event) wait for recording, import and detail screens to finish before changing tabs.
  */
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -14,6 +14,8 @@ import { Animated, BackHandler, Easing, Linking, StyleSheet, View } from 'react-
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { CaptureDetail } from './src/components/CaptureDetail';
+import { LocalGeneration } from './src/components/LocalGeneration';
 import { FloatingTabBar, type TabKey } from './src/components/FloatingTabBar';
 import { LaunchSplash } from './src/components/LaunchSplash';
 import { showToast, ToastHost } from './src/components/Toast';
@@ -23,15 +25,22 @@ import { SpaceViewerScreen } from './src/screens/SpaceViewerScreen';
 import { SpacesScreen } from './src/screens/SpacesScreen';
 import { toApiError } from './src/services/apiClient';
 import { bootstrap } from './src/services/bootstrap';
+import { canGenerateHere, deviceStore, generateDeviceSpace } from './src/services/deviceReconstruction';
+import { importVideo, recoverPendingVideoImport } from './src/services/importVideo';
 import { nodeStore, testAndSaveConnection } from './src/services/nodeService';
 import { syncAll, syncStore } from './src/services/syncService';
-import { uploadStore } from './src/services/uploadQueue';
+import { isTransferring, uploadStore } from './src/services/uploadQueue';
 import { useStore } from './src/state/store';
 import { colors } from './src/theme/tokens';
 import { ACTIVE_JOB_STATES } from './src/types/contracts';
 import { parsePairingCode } from './src/utils/pairing';
 
 const FADE_MS = 200;
+
+function startLocalIfEligible(id: string): void {
+  if (!canGenerateHere) return;
+  void generateDeviceSpace(id, true).catch(() => showToast('原片已保存，可稍后在手机上生成空间'));
+}
 
 /** Fades its content in on mount and out before unmounting (keeps the last children meanwhile). */
 function FadeOverlay({ visible, children }: { visible: boolean; children: ReactNode }): JSX.Element | null {
@@ -71,21 +80,50 @@ function Shell(): JSX.Element {
   const [capturing, setCapturing] = useState(false);
   const [viewerSpaceId, setViewerSpaceId] = useState<string | null>(null);
   const [scanRequest, setScanRequest] = useState(0);
-  const pendingLink = useRef<string | null>(null);
-  const node = useStore(nodeStore, (s) => ({ ready: s.ready, connection: s.connection }));
-  const uploadsBusy = useStore(uploadStore, (s) =>
-    s.tasks.some((t) => !['completed','retained','cancelled','failed'].includes(t.status)),
-  );
-  const jobsBusy = useStore(syncStore, (s) => s.jobs.some((j) => ACTIVE_JOB_STATES.includes(j.status)));
+
+  const [captureId, setCaptureId] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
+  const [pendingLink, setPendingLink] = useState<string | null>(null);
+  const node = useStore(nodeStore, s => ({ id: s.creds?.nodeId, connection: s.connection }));
+  const uploadsBusy = useStore(uploadStore, s => s.tasks.some(t => !!node.id && t.nodeId === node.id && isTransferring(t)));
+  const originalExists = useStore(uploadStore, s => !captureId || s.tasks.some(t => t.id === captureId));
+  const jobsBusy = useStore(syncStore, s => s.jobs.some(j => ACTIVE_JOB_STATES.includes(j.status)));
+  const deviceActiveId = useStore(deviceStore, s => s.activeId);
+  const immersive = capturing || viewerSpaceId !== null;
+  const busyScreen = immersive || !!captureId;
 
   useEffect(() => {
+    let mounted = true;
     bootstrap()
-      .catch((e: unknown) => {
-        // Local Vault browsing still works without SQLite; surface it once, softly.
-        showToast('部分本地服务启动失败', { tone: 'warn', detail: e instanceof Error ? e.message : String(e) });
+      .then(async () => {
+        if (!mounted) return;
+        setBooted(true);
+        importingRef.current = true;
+        setImporting(true);
+        try {
+          const recovered = await recoverPendingVideoImport();
+          if (mounted && recovered) setCaptureId(recovered.id);
+        } catch (e) {
+          if (mounted) showToast('请重新选择要导入的视频', { tone: 'warn', detail: e instanceof Error ? e.message : null });
+        }
       })
-      .finally(() => setBooted(true));
+      .catch((e: unknown) => {
+        if (mounted) showToast('部分本地服务启动失败', { tone: 'warn', detail: e instanceof Error ? e.message : String(e) });
+      })
+      .finally(() => {
+        if (mounted) {
+          importingRef.current = false;
+          setImporting(false);
+          setBooted(true);
+        }
+      });
+    return () => { mounted = false; };
   }, []);
+
+  useEffect(() => {
+    if (!originalExists) setCaptureId(null);
+  }, [originalExists]);
 
   // ---- keepspace://pair deep links -------------------------------------------------------
   const handlePairLink = useCallback((url: string) => {
@@ -94,15 +132,14 @@ function Shell(): JSX.Element {
       if (/^keepspace:\/\/pair/i.test(url)) showToast('配对链接无效', { tone: 'warn', detail: '请在节点上重新生成配对二维码' });
       return;
     }
-    setViewerSpaceId(null);
-    setCapturing(false);
     setTab('node');
     showToast(`正在连接 ${parsed.nodeName ?? '电脑节点'}…`, { detail: parsed.url, durationMs: 3200 });
     testAndSaveConnection(parsed.url, parsed.token, parsed.endpoints)
       .then((info) => {
         showToast(`已连接 ${info.node_name}`, {
           tone: 'success',
-          detail: info.mock_mode ? '当前为演示模式 · 可体验完整流程' : '可以开始同步与生成 3D 空间了',
+          detail: info.available_engines.some(e => e === 'brush' || e === 'gsplat')
+            ? '在原片中选择这台电脑即可生成空间' : '此设备暂时只能体验演示，个人录像仍在手机上',
           durationMs: 3600,
         });
         void syncAll();
@@ -121,38 +158,32 @@ function Shell(): JSX.Element {
       });
   }, []);
 
-  // Credentials load during bootstrap; a pairing before that would be overwritten by the old ones,
-  // so links that arrive early are parked in `pendingLink` until boot finishes.
-  const bootedRef = useRef(false);
-  const handleRef = useRef(handlePairLink);
-  handleRef.current = handlePairLink;
-
+  // Park pairing links until the user is back in the gallery. In particular, never unmount
+  // the camera or switch computers while a recording is being saved.
   useEffect(() => {
-    const deliver = (url: string): void => {
-      if (bootedRef.current) handleRef.current(url);
-      else pendingLink.current = url;
-    };
-    Linking.getInitialURL()
-      .then((url) => {
-        if (url) deliver(url);
-      })
-      .catch(() => undefined);
-    const sub = Linking.addEventListener('url', ({ url }) => deliver(url));
-    return () => sub.remove();
+    let alive = true;
+    let warmLinkReceived = false;
+    const sub = Linking.addEventListener('url', ({ url }) => {
+      warmLinkReceived = true;
+      setPendingLink(url);
+    });
+    void Linking.getInitialURL().then(url => {
+      if (alive && url && !warmLinkReceived) setPendingLink(url);
+    }).catch(() => undefined);
+    return () => { alive = false; sub.remove(); };
   }, []);
 
   useEffect(() => {
-    if (!booted) return;
-    bootedRef.current = true;
-    const url = pendingLink.current;
-    pendingLink.current = null;
-    if (url) handleRef.current(url);
-  }, [booted]);
+    if (!booted || busyScreen || importing || !pendingLink) return;
+    setPendingLink(null);
+    handlePairLink(pendingLink);
+  }, [booted, busyScreen, importing, pendingLink, handlePairLink]);
 
   // Android back: overlays (viewer / capture) register their own handlers; here only Node -> Spaces.
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (viewerSpaceId || capturing) return false;
+      if (busyScreen) return false;
+      if (importing) return true;
       if (tab === 'node') {
         setTab('spaces');
         return true;
@@ -160,25 +191,57 @@ function Shell(): JSX.Element {
       return false;
     });
     return () => sub.remove();
-  }, [capturing, tab, viewerSpaceId]);
+  }, [busyScreen, importing, tab]);
 
-  const openSpace = useCallback((id: string) => setViewerSpaceId(id), []);
+  const openSpace = useCallback((id: string) => {
+    setCaptureId(null);
+    setViewerSpaceId(id);
+  }, []);
   const closeViewer = useCallback(() => setViewerSpaceId(null), []);
   const openNode = useCallback(() => setTab('node'), []);
   const openPairing = useCallback(() => {
+    setCaptureId(null);
     setTab('node');
-    setScanRequest((n) => n + 1);
+    if (!pendingLink) setScanRequest(n => n + 1);
+  }, [pendingLink]);
+  const startCapture = useCallback(() => {
+    if (!importingRef.current) setCapturing(true);
   }, []);
-  const startCapture = useCallback(() => setCapturing(true), []);
   const closeCapture = useCallback(() => setCapturing(false), []);
-  const queued = useCallback(() => {
+  const closeOriginal = useCallback(() => setCaptureId(null), []);
+  const openOriginal = useCallback((id: string) => {
+    if (!importingRef.current) setCaptureId(id);
+  }, []);
+  const queued = useCallback((id?: string) => {
     setCapturing(false);
     setTab('spaces');
+    if (id) {
+      setCaptureId(id);
+      startLocalIfEligible(id);
+    }
+  }, []);
+  const importOriginal = useCallback(() => {
+    if (importingRef.current) return;
+    importingRef.current = true;
+    setImporting(true);
+    void importVideo()
+      .then(task => {
+        if (task) {
+          setTab('spaces');
+          setCaptureId(task.id);
+          startLocalIfEligible(task.id);
+        }
+      })
+      .catch((e: unknown) => showToast('导入未完成', {
+        tone: 'warn', detail: e instanceof Error ? e.message : '请检查视频格式和可用空间',
+      }))
+      .finally(() => {
+        importingRef.current = false;
+        setImporting(false);
+      });
   }, []);
   const finishSplash = useCallback(() => setSplashDone(true), []);
-
-  const busy = uploadsBusy || jobsBusy;
-  const immersive = capturing || viewerSpaceId !== null;
+  const busy = uploadsBusy || jobsBusy || !!deviceActiveId;
 
   return (
     <View style={styles.root}>
@@ -188,30 +251,41 @@ function Shell(): JSX.Element {
         <>
           <View style={[styles.fill, tab !== 'spaces' && styles.hidden]}>
             <SpacesScreen
-              active={tab === 'spaces' && !immersive}
+              active={tab === 'spaces' && !busyScreen}
               onOpenSpace={openSpace}
               onOpenNode={openNode}
               onPair={openPairing}
+              onOpenCapture={openOriginal}
+              onImport={importOriginal}
+              importing={importing}
               onCapture={startCapture}
             />
           </View>
           <View style={[styles.fill, tab !== 'node' && styles.hidden]}>
-            <NodeSettingsScreen active={tab === 'node' && !immersive} scanRequest={scanRequest} />
+            <NodeSettingsScreen active={tab === 'node' && !busyScreen} scanRequest={scanRequest} />
           </View>
 
-          {!immersive ? (
+          {!busyScreen ? (
             <FloatingTabBar
               active={tab}
               onChange={setTab}
               onCapture={startCapture}
               spacesBadge={busy && tab !== 'spaces'}
-              nodeBadge={node.ready && (node.connection === 'unpaired' || node.connection === 'offline')}
+              nodeBadge={node.connection === 'offline' && uploadsBusy}
             />
           ) : null}
 
           <FadeOverlay visible={capturing}>
             <CaptureScreen onClose={closeCapture} onQueued={queued} />
           </FadeOverlay>
+
+          <CaptureDetail
+            taskId={captureId}
+            onClose={closeOriginal}
+            onPair={openPairing}
+            canRemove={captureId !== deviceActiveId}
+            renderLocalAction={task => <LocalGeneration task={task} onOpenSpace={openSpace} />}
+          />
 
           <FadeOverlay visible={viewerSpaceId !== null}>
             {viewerSpaceId ? <SpaceViewerScreen key={viewerSpaceId} spaceId={viewerSpaceId} onClose={closeViewer} /> : null}

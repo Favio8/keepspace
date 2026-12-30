@@ -24,7 +24,7 @@ import type {
 } from '../types/local';
 
 const DB_NAME = 'keepspace.db';
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const SYNC_REV_KEY = '_sync_rev';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -137,6 +137,19 @@ async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
           snapshot TEXT, checked INTEGER NOT NULL DEFAULT 0);
         INSERT OR IGNORE INTO pending_sync(space_id,kind,updated_at,rev)
           SELECT space_id,'pins',MAX(updated_at),MAX(rev) FROM pin_changes GROUP BY space_id;
+      `);
+    }
+    if (ver < 6) {
+      await txn.execAsync(`
+        ALTER TABLE upload_tasks ADD COLUMN capture_id TEXT;
+        ALTER TABLE pin_changes ADD COLUMN reposition INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE device_jobs (
+          take_id TEXT PRIMARY KEY,
+          space_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          detail TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL
+        );
       `);
     }
     await txn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
@@ -323,6 +336,7 @@ export async function clearCredentials(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 interface UploadTaskRow {
+  capture_id: string | null;
   node_id: string | null;
   id: string;
   file_uri: string;
@@ -379,6 +393,7 @@ function toEngine(value: string | null): EngineName | null {
 
 function rowToTask(row: UploadTaskRow): UploadTask {
   return {
+    captureId: row.capture_id ?? null,
     id: row.id,
     nodeId: row.node_id,
     fileUri: row.file_uri,
@@ -413,8 +428,8 @@ export async function insertUploadTask(task: UploadTask): Promise<void> {
   await db.runAsync(
     `INSERT INTO upload_tasks (id, node_id, file_uri, filename, total_size, chunk_size, sha256, title, captured_at,
       location_json, extract_audio, preset, engine, duration_sec, upload_id, total_chunks, received_chunks_json,
-      hashed_bytes, sha256_state, sha256_chunks, status, job_id, space_id, error, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      hashed_bytes, sha256_state, sha256_chunks, status, job_id, space_id, error, created_at, updated_at, capture_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     task.id,
     task.nodeId,
     task.fileUri,
@@ -441,6 +456,7 @@ export async function insertUploadTask(task: UploadTask): Promise<void> {
     task.error,
     task.createdAt,
     task.updatedAt,
+    task.captureId ?? null,
   );
 }
 
@@ -448,6 +464,16 @@ export type UploadTaskPatch = Partial<
   Pick<
     UploadTask,
     | 'nodeId'
+    | 'captureId'
+    | 'fileUri'
+    | 'filename'
+    | 'totalSize'
+    | 'title'
+    | 'location'
+    | 'extractAudio'
+    | 'preset'
+    | 'engine'
+    | 'durationSec'
     | 'sha256'
     | 'uploadId'
     | 'chunkSize'
@@ -464,6 +490,16 @@ export type UploadTaskPatch = Partial<
 >;
 
 const PATCH_COLUMNS: Record<keyof UploadTaskPatch, string> = {
+  captureId: 'capture_id',
+  fileUri: 'file_uri',
+  filename: 'filename',
+  totalSize: 'total_size',
+  title: 'title',
+  location: 'location_json',
+  extractAudio: 'extract_audio',
+  preset: 'preset',
+  engine: 'engine',
+  durationSec: 'duration_sec',
   nodeId: 'node_id',
   sha256: 'sha256',
   uploadId: 'upload_id',
@@ -486,7 +522,8 @@ export async function updateUploadTask(id: string, patch: UploadTaskPatch): Prom
     const value = patch[key];
     if (value === undefined) continue;
     sets.push(`${PATCH_COLUMNS[key]} = ?`);
-    values.push(Array.isArray(value) ? JSON.stringify(value) : value);
+    values.push(typeof value === 'boolean' ? Number(value)
+      : value !== null && typeof value === 'object' ? JSON.stringify(value) : value);
   }
   if (sets.length === 0) return;
   sets.push('updated_at = ?');
@@ -569,6 +606,7 @@ export async function clearAllForSpace(spaceId: string): Promise<void> {
     await txn.runAsync('DELETE FROM pin_batches WHERE space_id = ?', spaceId);
     await txn.runAsync('DELETE FROM manifest_journal WHERE space_id = ?', spaceId);
     await txn.runAsync('DELETE FROM cache_policy WHERE space_id = ?', spaceId);
+    await txn.runAsync('DELETE FROM device_jobs WHERE space_id = ?', spaceId);
   });
   staged.delete(spaceId);
 }
@@ -623,6 +661,7 @@ export interface PinChangeRow {
   operationId?: string;
   before?: MemoryPin | null;
   frame?: string;
+  reposition?: boolean;
 }
 
 export async function recordPinChange(spaceId: string, pinId: string, op: PinChangeOp): Promise<void> {
@@ -651,12 +690,14 @@ export async function listPinChanges(spaceId: string): Promise<PinChangeRow[]> {
     operation_id: string | null;
     baseline: string | null;
     frame: string | null;
+    reposition: number;
   }>('SELECT * FROM pin_changes WHERE space_id = ? ORDER BY rev ASC, updated_at ASC', spaceId);
   return rows.map((r) => ({
     pinId: r.pin_id,
     operationId: r.operation_id ?? undefined,
     before: r.baseline === null ? undefined : JSON.parse(r.baseline),
     frame: r.frame ?? undefined,
+    ...(r.reposition ? { reposition: true } : {}),
     op: r.op === 'delete' ? 'delete' : 'upsert',
     updatedAt: r.updated_at,
     rev: r.rev,
@@ -681,7 +722,7 @@ export async function storePinBatch(id: string, batch: PinBatch): Promise<void> 
 
 type LocalEdit = {
   kind: PendingSyncKind;
-  pin?: { id: string; before: MemoryPin | null; frame: string; op: PinChangeOp };
+  pin?: { id: string; before: MemoryPin | null; frame: string; op: PinChangeOp; reposition?: boolean };
   attachments?: string[];
 };
 type PinCommit = { batchDone: true; remaining: PinChangeRow[] };
@@ -699,13 +740,19 @@ export async function stageDocument(doc: Manifest, change: LocalEdit | PinCommit
   const now = new Date().toISOString();
   const rev = await withWriteTx(db, async (tx) => {
     const seq = await nextSyncRev(tx);
+    // Phone-owned albums have no remote recipient. Still journal the complete
+    // document so a crash before the atomic rename cannot lose an offline edit.
+    if (key.startsWith('local~')) {
+      await tx.runAsync('INSERT OR REPLACE INTO manifest_journal VALUES (?,?,?)', key, document, seq);
+      return seq;
+    }
     if ('batchDone' in change) {
       await tx.runAsync('DELETE FROM pin_batches WHERE space_id=?', key);
       await tx.runAsync('DELETE FROM pin_changes WHERE space_id=?', key);
       await tx.runAsync("DELETE FROM pending_sync WHERE space_id=? AND kind='pins'", key);
       for (const row of change.remaining) {
         await tx.runAsync(
-          'INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame) VALUES (?,?,?,?,?,?,?,?)',
+          'INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame,reposition) VALUES (?,?,?,?,?,?,?,?,?)',
           key,
           row.pinId,
           row.op,
@@ -714,6 +761,7 @@ export async function stageDocument(doc: Manifest, change: LocalEdit | PinCommit
           row.operationId ?? randomId('op', 32),
           row.before === undefined ? null : JSON.stringify(row.before),
           row.frame ?? null,
+          row.reposition ? 1 : 0,
         );
       }
       if (change.remaining.length) {
@@ -730,9 +778,10 @@ export async function stageDocument(doc: Manifest, change: LocalEdit | PinCommit
         // The opening baseline survives multiple offline edits. An in-flight batch
         // retains the previous operation independently until its receipt arrives.
         await tx.runAsync(
-          `INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame)
-           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(space_id,pin_id) DO UPDATE SET
+          `INSERT INTO pin_changes(space_id,pin_id,op,updated_at,rev,operation_id,baseline,frame,reposition)
+           VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(space_id,pin_id) DO UPDATE SET
            op=excluded.op,updated_at=excluded.updated_at,rev=excluded.rev,operation_id=excluded.operation_id,
+           reposition=CASE WHEN excluded.op='delete' THEN 0 ELSE MAX(pin_changes.reposition, excluded.reposition) END,
            frame=excluded.frame,baseline=COALESCE(pin_changes.baseline,excluded.baseline)`,
           key,
           pin.id,
@@ -742,6 +791,7 @@ export async function stageDocument(doc: Manifest, change: LocalEdit | PinCommit
           randomId('op', 32),
           JSON.stringify(pin.before),
           pin.frame,
+          pin.reposition ? 1 : 0,
         );
       }
       for (const rel of change.attachments ?? []) {

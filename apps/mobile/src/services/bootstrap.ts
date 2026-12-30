@@ -15,6 +15,8 @@ import { ensureOfflineViewer } from '../viewer/offlineViewerHtml';
 import { initNodeService } from './nodeService';
 import { initSyncService } from './syncService';
 import { initUploadQueue, pump } from './uploadQueue';
+import { recoverPhoneBackup } from './phoneBackup';
+import { initDeviceJobs } from './deviceReconstruction';
 
 let booting: Promise<void> | null = null;
 
@@ -24,7 +26,9 @@ export function bootstrap(): Promise<void> {
       await getDb();
       await ensureDir(vaultRoot());
       await recoverEdits();
+      await recoverPhoneBackup();
       await initUploadQueue();
+      await initDeviceJobs();
       initSyncService();
       await initNodeService();
       void pump();

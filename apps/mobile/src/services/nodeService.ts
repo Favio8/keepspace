@@ -6,7 +6,8 @@
  * While on a remote route, home LAN/USB is re-probed every 30 s (and on app resume / Settings view)
  * so returning home snaps back to fast LAN automatically.
  */
-import { AppState, type AppStateStatus } from 'react-native';
+import { Alert, AppState, type AppStateStatus } from 'react-native';
+import { listLocalSpaceIds } from '../storage/localVault';
 
 import { createStore } from '../state/store';
 import { clearCredentials, getSetting, loadCredentials, saveCredentials, setSetting } from '../storage/database';
@@ -563,10 +564,24 @@ export async function testAndSaveConnection(
 
   if (!info.node_id || !/^[0-9a-f]{32}$/.test(info.node_id)) throw new Error('请先更新电脑节点');
   const owner = await getSetting('legacy_owner');
+  let legacy = owner === info.node_id;
+  if (!owner) {
+    // A legacy album has no node prefix. Never send its edits to whichever
+    // computer happens to be scanned first after an upgrade.
+    const local = await listLocalSpaceIds();
+    const old = local.filter(id => !id.includes('~'));
+    if (old.length && !local.some(id => id.startsWith(info!.node_id + '~'))) {
+      legacy = await new Promise<boolean>(resolve => Alert.alert('确认旧相册的来源',
+        `本机有 ${old.length} 个旧版空间。它们来自「${info!.node_name}」吗？确认后才会把离线修改同步到这台电脑。`, [
+          { text: '保留在手机', style: 'cancel', onPress: () => resolve(false) },
+          { text: '来自这台电脑', onPress: () => resolve(true) },
+        ], { cancelable: false }));
+    }
+  }
   if (startingEpoch !== credsEpoch) throw new Error('配对请求已失效');
   const creds: NodeCredentials = {
     nodeId: info.node_id,
-    legacy: owner === info.node_id,
+    legacy,
     baseUrl: winnerEp.url,
     token: cleanToken,
     nodeName: info.node_name,

@@ -117,6 +117,31 @@ export async function promoteDraft(spaceId: string, pinId: string): Promise<Mani
   return next;
 }
 
+/** A placement is meaningful even if the two coordinate systems use the same numbers. */
+export async function repositionPin(
+  spaceId: string, pinId: string, position: Vec3, frame: string, opened: MemoryPin,
+): Promise<Manifest> {
+  if (position.length !== 3 || !position.every(Number.isFinite)) throw new Error('请选择有效的表面位置');
+  const next = await withSpaceLock(spaceId, async () => {
+    const m = await required(spaceId);
+    const current = m.pins.find(p => p.id === pinId);
+    if ((m.coordinate_frame_id ?? 'legacy') !== frame) throw new Error('空间已经更新，请在新模型上重新定位');
+    if (!current || opened.id !== pinId || !same(opened.position, current.position) ||
+        current.created_at !== opened.created_at) throw new Error('这条记忆的位置已经变化，请重新打开');
+    const pending = { ...m.unplaced_pins };
+    delete pending[pinId];
+    return commitDocument({
+      ...m, unplaced_pins: pending, base_pins: m.base_pins ?? m.pins,
+      pins: m.pins.map(p => p.id === pinId ? { ...p, position: [...position] as Vec3 } : p),
+    }, {
+      kind: 'pins',
+      pin: { id: pinId, op: 'upsert', before: current, frame, reposition: true },
+    });
+  });
+  scheduleSync();
+  return next;
+}
+
 export async function deletePin(spaceId: string, pinId: string): Promise<Manifest> {
   const next = await withSpaceLock(spaceId, async () => {
     const m = await required(spaceId);
