@@ -303,9 +303,11 @@ async function openPage(url, preload, { block = [], offlinePhone = false } = {})
     }
   };
   const click = async (x, y) => {
-    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
-      await s("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" ? "none" : "left", clickCount: 1 });
-    }
+    await s("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", clickCount: 1 });
+    await Promise.all([
+      s("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 }),
+      s("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 }),
+    ]);
   };
   const screenshot = async (name) => {
     const { data } = await s("Page.captureScreenshot", { format: "png" });
