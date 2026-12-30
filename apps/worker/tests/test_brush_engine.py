@@ -35,9 +35,12 @@ def _write_blurry_frame(path: Path, intensity: int = 128) -> None:
     Image.fromarray(arr, mode="L").save(path, format="PNG")
 
 
-def _write_sharp_frame(path: Path, block: int = 4) -> None:
+def _write_sharp_frame(path: Path, block: int = 4, offset: int = 0) -> None:
     y, x = np.indices((64, 64))
     checker = (((x // block) + (y // block)) % 2) * 255
+    # A moving, non-repeating landmark distinguishes the views. Repeating
+    # two static checkerboards must no longer pass as twenty camera poses.
+    checker[:, offset:offset + 8] = 100
     Image.fromarray(checker.astype(np.uint8), mode="L").save(path, format="PNG")
 
 
@@ -65,7 +68,7 @@ def test_laplacian_filter_selects_sharp_frames_across_windows(tmp_path: Path) ->
         if idx % 3 == 0:
             _write_blurry_frame(p)
         else:
-            _write_sharp_frame(p, block=2 if idx % 2 == 0 else 4)
+            _write_sharp_frame(p, block=2 if idx % 2 == 0 else 4, offset=idx)
         frames.append(p)
 
     selected, scored = select_sharp_frames(
@@ -150,8 +153,8 @@ def test_brush_engine_missing_binaries_raise_err_engine_binary_missing(tmp_path:
     assert e_brush.value.code == "ERR_ENGINE_BINARY_MISSING"
 
 
-def test_brush_job_reports_structured_error_instead_of_500(tmp_path: Path) -> None:
-    """Running BrushEngine without ffmpeg/colmap records FAILED + ERR_ENGINE_BINARY_MISSING."""
+def test_brush_job_reports_structured_error_instead_of_500(tmp_path: Path, monkeypatch) -> None:
+    """Reject missing tools up front, and retain a structured job error if they disappear later."""
     cfg = make_settings(
         tmp_path,
         reconstruction_engine="brush",
@@ -160,7 +163,17 @@ def test_brush_job_reports_structured_error_instead_of_500(tmp_path: Path) -> No
         brush_path="missing_brush_xyz",
     )
     headers = auth_headers()
-    with worker_client(create_app(cfg)) as client:
+    app = create_app(cfg)
+    with worker_client(app) as client:
+        rejected = client.post("/api/uploads/init", headers=headers, json={
+            "filename": "capture.mp4", "total_size": 100, "engine": "brush",
+        })
+        assert rejected.status_code == 409
+        assert rejected.json()["error"]["code"] == "ERR_ENGINE_BINARY_MISSING"
+        assert rejected.json()["error"]["details"]["missing"] == ["ffmpeg", "colmap", "brush"]
+        assert app.state.db.list_uploads() == [] and app.state.db.list_jobs() == []
+        # Only the request-time probe sees the tools. The engine still checks its actual binaries.
+        monkeypatch.setattr("app.media.resolve_binary", lambda name: name)
         comp = upload_payload(
             client,
             headers,

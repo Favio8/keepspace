@@ -11,11 +11,12 @@ import re
 import secrets
 import shutil
 import threading
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.config import Settings
 from app.db import WorkerDB, utc_iso_now
@@ -30,10 +31,12 @@ from app.schemas import (
     UploadInitResponse,
     UploadStatusResponse,
 )
-from app.services.job_runner import JobRunner
 from app.services.captures import archive, purge_retained, read_capture, verify
 from app.storage import clean_scratch, create_scratch, replace_file, storage_lock, validate_layout
-from app.vault import atomic_write_bytes, generate_space_id, safe_asset_path
+from app.vault import VaultService, atomic_write_bytes, generate_space_id, safe_asset_path
+
+if TYPE_CHECKING:
+    from app.services.job_runner import JobRunner
 
 MAX_VIDEO_DURATION_SEC = 180.0
 MIN_RECOMMENDED_DURATION_SEC = 10.0
@@ -51,6 +54,76 @@ def _same_filesystem(vault: Path, data: Path) -> bool:
     return vault.stat().st_dev == data.stat().st_dev
 
 
+@contextmanager
+def capture_locks(space: Path, session: Path | None) -> Iterator[None]:
+    """Completion, explicit recovery and deletion share the same ordered stripes."""
+    locks = {storage_lock(space)}
+    if session is not None:
+        locks.add(storage_lock(session))
+    with ExitStack() as stack:
+        for lock in sorted(locks, key=id):
+            stack.enter_context(lock)
+        yield
+
+
+class UploadFiles:
+    """Storage shared by normal completion and recovery from a retained original."""
+
+    def __init__(self, settings: Settings, vault: VaultService) -> None:
+        self.settings = settings
+        self.vault = vault
+
+    def directory(self, upload_id: str) -> Path:
+        if not isinstance(upload_id, str) or not re.fullmatch(r"upl_[a-zA-Z0-9_-]+", upload_id):
+            raise KeepSpaceError("ERR_NOT_FOUND", "Invalid upload session", 404)
+        path = self.settings.resolved_data_dir / "uploads" / upload_id
+        if path.resolve() != path:
+            raise KeepSpaceError("ERR_NOT_FOUND", "Invalid upload session", 404)
+        return path
+
+    def receipt_path(self, upload_id: str) -> Path:
+        self.directory(upload_id)
+        return safe_asset_path(self.vault.vault_dir, f"_receipts/{upload_id}.json")
+
+    def receipt(self, upload_id: str) -> dict | None:
+        path = self.receipt_path(upload_id)
+        try:
+            record = json.loads(path.read_bytes())
+            if (record["upload_id"] != upload_id
+                    or record["status"] != "completed"
+                    or not re.fullmatch(r"job_[a-f0-9]{12}", record["job_id"])
+                    or not re.fullmatch(r"job_[a-f0-9]{12}", record.get("last_job_id", record["job_id"]))
+                    or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+                raise ValueError
+            self.vault.validate_space_id(record["space_id"])
+            status = UploadStatusResponse.model_validate(record, strict=True)
+            if not 0 < status.total_chunks <= MAX_TOTAL_CHUNKS or status.total_size != status.received_bytes:
+                raise ValueError
+            return record
+        except FileNotFoundError:
+            return None
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise KeepSpaceError("ERR_STORAGE", "Upload receipt needs recovery", 409) from exc
+
+    def submitted(self, record: dict, job_id: str) -> None:
+        # A receipt is an allocation of stable IDs until the queue transaction succeeds.
+        # Losing this last write cannot roll back a committed job. The DB, capture and
+        # manifest still provide independent evidence when the client retries.
+        try:
+            atomic_write_bytes(
+                self.receipt_path(record["upload_id"]),
+                json.dumps(dict(record, submitted=True, last_job_id=job_id)).encode(),
+            )
+        except (OSError, KeepSpaceError):
+            logger.exception("Could not persist the submission marker for %s", record["upload_id"])
+
+    def clean(self, path: Path, *, known: bool = False) -> bool:
+        if clean_scratch(path, "upload", legacy_upload=known):
+            return True
+        self.vault.retain_for_review(path)
+        return False
+
+
 class UploadService:
     """Manages resumable multi-chunk uploads and triggers reconstruction jobs."""
 
@@ -58,41 +131,18 @@ class UploadService:
         self.settings = settings
         self.db = db
         self.job_runner = job_runner
+        self.files = UploadFiles(settings, job_runner.vault)
         self._cleanup_lock = threading.Lock()
         self._next_cleanup = 0.0
 
+    def _upload_dir(self, upload_id: str) -> Path:
+        return self.files.directory(upload_id)
+
     def _receipt_path(self, upload_id: str) -> Path:
-        self._upload_dir(upload_id)
-        return safe_asset_path(self.settings.resolved_vault_dir, f"_receipts/{upload_id}.json")
+        return self.files.receipt_path(upload_id)
 
     def _receipt(self, upload_id: str) -> dict | None:
-        path = self._receipt_path(upload_id)
-        try:
-            record = json.loads(path.read_bytes())
-            if (record["upload_id"] != upload_id
-                    or not re.fullmatch(r"job_[a-f0-9]{12}", record["job_id"])
-                    or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
-                raise ValueError
-            self.job_runner.vault.validate_space_id(record["space_id"])
-            UploadStatusResponse.model_validate(record)
-            return record
-        except FileNotFoundError:
-            return None
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            raise KeepSpaceError("ERR_STORAGE", "Upload receipt needs recovery", 409) from exc
-
-    def _clean(self, path: Path, *, known: bool = False) -> bool:
-        if clean_scratch(path, "upload", legacy_upload=known):
-            return True
-        self.job_runner.vault.retain_for_review(path)
-        return False
-
-    def _upload_dir(self, upload_id: str) -> Path:
-        root = self.settings.resolved_data_dir.resolve() / "uploads"
-        path = root / upload_id
-        if not re.fullmatch(r"upl_[a-zA-Z0-9_-]+", upload_id) or path.resolve() != path:
-            raise KeepSpaceError("ERR_NOT_FOUND", "Invalid upload session", 404)
-        return path
+        return self.files.receipt(upload_id)
 
     def _chunks_dir(self, upload_id: str) -> Path:
         return self._upload_dir(upload_id) / "chunks"
@@ -118,6 +168,8 @@ class UploadService:
         return indices, total_bytes
 
     def init_upload(self, req: UploadInitRequest) -> UploadInitResponse:
+        # WSL detection can take seconds. Never hold the disk reservation lock while probing.
+        self.settings.preflight_engine(req.engine)
         # Serialize the disk check with publication of the new reservation.
         with self._cleanup_lock:
             if monotonic() >= self._next_cleanup:
@@ -198,7 +250,6 @@ class UploadService:
             datetime.now().astimezone() + timedelta(hours=self.settings.upload_ttl_hours)
         ).isoformat(timespec="seconds")
 
-        self.settings.check_engine_choice(req.engine)
         engine_name = req.engine or self.settings.reconstruction_engine
         create_scratch(self._upload_dir(upload_id), "upload")
         self.db.create_upload(
@@ -213,6 +264,7 @@ class UploadService:
                 "title": title,
                 "captured_at": captured_at,
                 "location": req.location.model_dump() if req.location else None,
+                "include_embedded_location": req.include_embedded_location,
                 "extract_audio": req.extract_audio,
                 "preset": req.preset,
                 "engine": engine_name,
@@ -244,10 +296,13 @@ class UploadService:
             # The Vault survives queue DB loss. Never synthesize an affirmative
             # acknowledgement here; completion rechecks the actual recording.
             receipt = self._receipt(upload_id)
-            if receipt and (self.settings.resolved_vault_dir / "_captures" / receipt["job_id"] / "capture.json").is_file():
-                return receipt
-            if receipt and receipt.get("submitted"):
-                return receipt
+            if receipt:
+                vault = self.job_runner.vault
+                space = vault.resolve_space_dir(receipt["space_id"], must_exist=False)
+                if (receipt.get("submitted") or receipt.get("closed")
+                        or (vault.vault_dir / "_captures" / receipt["job_id"] / "capture.json").is_file()
+                        or (space / "manifest.json").is_file()):
+                    return receipt
         if rec is None:
             raise KeepSpaceError(
                 code="ERR_NOT_FOUND",
@@ -262,9 +317,45 @@ class UploadService:
         with storage_lock(self._upload_dir(upload_id)):
             return self._get_upload(upload_id)
 
+    def cancel_upload(self, upload_id: str) -> bool:
+        session = self._upload_dir(upload_id)
+        with storage_lock(session):
+            # Even a not-yet-submitted receipt can own the only recoverable
+            # original. Leave it and its staging files to explicit recovery.
+            record = self.db.get_upload(upload_id)
+            if (self._receipt(upload_id) or self.db.get_upload_result(upload_id)
+                    or (record and record["status"] == "completed")):
+                raise KeepSpaceError("ERR_SPACE_BUSY", "原片已进入归档流程，不能作为未完成上传取消", 409)
+            if not record:
+                raise KeepSpaceError("ERR_NOT_FOUND", "找不到上传会话", 404)
+            if record["status"] != "expired":
+                self.db.update_upload_status(upload_id, "expired")
+            # A Windows handle held by an in-flight PUT can delay physical
+            # cleanup. Its commit will be rejected and the sweeper will retry.
+            return self.files.clean(session, known=True)
+
+    def get_receipt(self, upload_id: str) -> UploadCompleteResponse:
+        session = self._upload_dir(upload_id)
+        with storage_lock(session):
+            known = self._receipt(upload_id) or self.db.get_upload_result(upload_id)
+            if not known:
+                raise KeepSpaceError("ERR_NOT_FOUND", "该上传还没有归档回执", 404)
+            space = self.job_runner.vault.resolve_space_dir(known["space_id"], must_exist=False)
+        with capture_locks(space, session):
+            result, _ = self._completion_record(upload_id)
+            if not result or result["space_id"] != known["space_id"]:
+                raise KeepSpaceError("ERR_STORAGE", "上传回执已变化，请重试", 409)
+            return self._replay(result, UploadCompleteRequest())
+
     def _get_upload(self, upload_id: str) -> UploadStatusResponse:
         rec = self._require_upload(upload_id)
 
+        if rec["status"] == "uploading":
+            previous = self._receipt(upload_id)
+            if previous and (previous.get("submitted") or previous.get("closed")):
+                # A pre-upgrade receipt may disagree with the SQLite row. In
+                # that case replay completion, never prompt a full re-upload.
+                rec = previous
         if rec["status"] == "uploading":
             received, received_bytes = self._scan_received_chunks(upload_id)
         else:
@@ -439,7 +530,15 @@ class UploadService:
     def complete_upload(
         self, upload_id: str, req: UploadCompleteRequest
     ) -> UploadCompleteResponse:
-        with storage_lock(self._upload_dir(upload_id)):
+        session = self._upload_dir(upload_id)
+        with storage_lock(session):
+            previous = self._receipt(upload_id) or self.db.get_upload_result(upload_id)
+            if not previous:
+                # No space yet. Recovery cannot race the first archive because it
+                # must acquire this same session lock before accepting a capture.
+                return self._complete_upload(upload_id, req)
+            space = self.job_runner.vault.resolve_space_dir(previous["space_id"], must_exist=False)
+        with capture_locks(space, session):
             return self._complete_upload(upload_id, req)
 
     def delete_retained_capture(self, capture_id: str) -> None:
@@ -450,15 +549,7 @@ class UploadService:
         uid = item.get("upload_id")
         space = vault.resolve_space_dir(sid, must_exist=False)
         session = self._upload_dir(uid) if uid else None
-        # Both paths use the shared striped lock pool. Always take distinct
-        # locks in the same order, even for two simultaneous deletions.
-        locks = {storage_lock(space)}
-        if session:
-            locks.add(storage_lock(session))
-        with ExitStack() as stack:
-            for lock in sorted(locks, key=id):
-                stack.enter_context(lock)
-            stack.enter_context(self.job_runner.idle_space(sid))
+        with capture_locks(space, session), self.job_runner.idle_space(sid):
             if (space / "manifest.json").exists():
                 raise KeepSpaceError("ERR_SPACE_BUSY", "请在空间中选择是否删除原片", 409)
             current, source = read_capture(vault.vault_dir, capture_id)
@@ -475,36 +566,96 @@ class UploadService:
                     verify(source, item["sha256"])
                     if record and record["status"] == "uploading":
                         self.db.update_upload_status(uid, "expired")
-                    if not self._clean(session, known=record is not None):
+                    if not self.files.clean(session, known=record is not None):
                         raise KeepSpaceError("ERR_STORAGE", "上传目录仍需检查，已保留原片", 409)
+                receipt = self._receipt(uid)
+                if receipt and not receipt.get("submitted"):
+                    # Closing a failed submission prevents resurrection, without
+                    # claiming a job ever existed or an original still exists.
+                    if (receipt["job_id"], receipt["space_id"], receipt["sha256"]) != (capture_id, sid, item["sha256"]):
+                        raise KeepSpaceError("ERR_STORAGE", "原片与上传回执不匹配", 409)
+                    atomic_write_bytes(self._receipt_path(uid), json.dumps(dict(receipt, closed=True)).encode())
             purge_retained(vault.vault_dir, capture_id, sid, self.settings.resolved_data_dir, item["sha256"])
+
+    def _replay(self, result: dict, req: UploadCompleteRequest) -> UploadCompleteResponse:
+        uid, cid, sid, digest = (result[k] for k in ("upload_id", "job_id", "space_id", "sha256"))
+        if req.sha256 and req.sha256.strip().lower() != digest:
+            raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
+
+        # Neither the queue DB nor an old submitted marker proves that the
+        # recording survived. A user can delete a space and retain its original.
+        vault = self.job_runner.vault
+        archived = published = False
+        try:
+            item, source = read_capture(vault.vault_dir, cid)
+            if (item["space_id"] == sid and item["sha256"] == digest
+                    and item.get("upload_id") in (None, uid)):
+                verify(source, digest)
+                archived = True
+        except (KeepSpaceError, OSError):
+            pass
+        try:
+            manifest = vault.read_manifest(sid)
+        except (KeepSpaceError, OSError):
+            manifest = None
+        if manifest and manifest.capture_id in (None, cid) and manifest.raw_sha256 in (None, digest):
+            # A legacy album without a capture ID must own a matching raw
+            # file. A separate retained original alone cannot prove its model.
+            linked = manifest.capture_id == cid
+            if manifest.assets.raw_video and (not archived or not linked):
+                try:
+                    verify(vault.resolve_vault_file(sid, manifest.assets.raw_video), digest)
+                    archived = linked = True
+                except (KeepSpaceError, OSError):
+                    pass
+            if manifest.publication == "final" and linked:
+                try:
+                    model = vault.resolve_vault_file(sid, manifest.assets.splat)
+                    if manifest.model_sha256:
+                        verify(model, manifest.model_sha256)
+                    published = model.stat().st_size > 0
+                except (KeepSpaceError, OSError):
+                    pass
+
+        status = "COMPLETED" if published else "RECOVERY_REQUIRED" if archived else "UNAVAILABLE"
+        active_job_id = None
+        if not published and archived:
+            job = self.job_runner.capture_job(sid, cid, result.get("last_job_id", cid))
+            if job:
+                status = job["status"]
+                if status not in ("FAILED", "CANCELLED"):
+                    active_job_id = job["job_id"]
+        return UploadCompleteResponse(
+            upload_id=uid, job_id=cid, space_id=sid, sha256=digest,
+            archived=archived, status=status, active_job_id=active_job_id,
+        )
+
+    def _completion_record(self, upload_id: str) -> tuple[dict | None, bool]:
+        """Return the stable capture receipt and whether a DB submission committed."""
+        previous = self._receipt(upload_id)
+        committed = self.db.get_upload_result(upload_id)
+        if previous and committed and any(previous[k] != committed[k] for k in ("space_id", "sha256")):
+            raise KeepSpaceError("ERR_STORAGE", "Conflicting upload receipts", 409)
+        return previous or committed, committed is not None
 
     def _complete_upload(
         self, upload_id: str, req: UploadCompleteRequest
     ) -> UploadCompleteResponse:
         rec = self._require_upload(upload_id)
-        if rec["status"] == "completed":
-            receipt = self._receipt(upload_id)
-            result = self.db.get_upload_result(upload_id) or receipt
-            if result:
-                if req.sha256 and req.sha256.strip().lower() != result["sha256"]:
-                    raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "Upload checksum mismatch")
-                try:
-                    _, source = read_capture(self.settings.resolved_vault_dir, (receipt or result)["job_id"])
-                    with source.open("rb") as handle:
-                        archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
-                except (KeepSpaceError, OSError):
-                    try:
-                        manifest = self.job_runner.vault.read_manifest(result["space_id"])
-                        source = self.job_runner.vault.resolve_vault_file(result["space_id"], manifest.assets.raw_video or "")
-                        with source.open("rb") as handle:
-                            archived = hashlib.file_digest(handle, "sha256").hexdigest() == result["sha256"]
-                    except (KeepSpaceError, OSError):
-                        archived = False
-                return UploadCompleteResponse(
-                    **{k: result[k] for k in ("upload_id", "job_id", "space_id", "sha256")},
-                    status="QUEUED", archived=archived,
-                )
+        previous, committed = self._completion_record(upload_id)
+        if committed or rec["status"] == "completed" or (previous and (previous.get("submitted") or previous.get("closed"))):
+            if not previous:
+                raise KeepSpaceError("ERR_STORAGE", "Upload receipt needs recovery", 409)
+            response = self._replay(previous, req)
+            if response.archived:
+                if rec["status"] == "uploading":
+                    # Preview 2 could persist submitted=True before its queue
+                    # transaction. Once the original is verified, retire that
+                    # stale reservation so a lost response cannot resend bytes.
+                    self.db.update_upload_status(upload_id, "completed")
+                # A crash between the queue commit and cleanup can leave all chunks behind.
+                self.files.clean(self._upload_dir(upload_id), known=committed)
+            return response
         if rec["status"] != "uploading":
             raise KeepSpaceError(
                 code="ERR_INVALID_PAYLOAD",
@@ -527,7 +678,6 @@ class UploadService:
                 details=details,
             )
 
-        previous = self._receipt(upload_id)
         job_id = previous["job_id"] if previous else f"job_{secrets.token_hex(6)}"
         raw_ext = Path(rec["filename"]).suffix.lower() or ".mp4"
         if not re.fullmatch(r"\.[a-z0-9]{1,9}", raw_ext):
@@ -591,7 +741,7 @@ class UploadService:
                 "ERR_VIDEO_TOO_LONG", "Video exceeds the 180 second limit", 400,
                 {"duration_sec": meta.duration, "max_duration_sec": MAX_VIDEO_DURATION_SEC},
             )
-        if needs_gps and meta.location is not None:
+        if rec["include_embedded_location"] and needs_gps and meta.location is not None:
             location = dict(meta.location) | ({"name": location.get("name")} if location else {})
 
         receipt = self._receipt(upload_id)
@@ -635,8 +785,7 @@ class UploadService:
             else:
                 replace_file(merged_tmp, merged_final)
             self.settings.check_engine_choice(rec["engine"])
-            atomic_write_bytes(self._receipt_path(upload_id), json.dumps(dict(receipt, submitted=True)).encode())
-            self.job_runner.submit_upload_job(
+            job = self.job_runner.submit_upload_job(
                 job_id=job_id,
                 space_id=space_id,
                 title=rec["title"],
@@ -662,13 +811,15 @@ class UploadService:
             except (KeepSpaceError, OSError):
                 pass
             raise
-        self._clean(upload_dir, known=True)
+        self.files.submitted(receipt, job_id)
+        self.files.clean(upload_dir, known=True)
         return UploadCompleteResponse(
             archived=True,
             upload_id=upload_id,
             job_id=job_id,
+            active_job_id=job_id,
             space_id=space_id,
-            status="QUEUED",
+            status=job["status"],
             sha256=actual_sha256,
         )
 
@@ -690,7 +841,7 @@ class UploadService:
                     current = self.db.get_upload(upload_id)
                     if current and current["status"] == "uploading":
                         self.db.update_upload_status(upload_id, "expired")
-                        cleaned += int(self._clean(folder, known=True))
+                        cleaned += int(self.files.clean(folder, known=True))
             else:
                 active_ids.add(upload_id)
 
@@ -701,7 +852,7 @@ class UploadService:
                     with storage_lock(child):
                         current = self.db.get_upload(child.name)
                         if not current or current["status"] != "uploading":
-                            cleaned += int(self._clean(child, known=current is not None))
+                            cleaned += int(self.files.clean(child, known=current is not None))
 
         if cleaned:
             logger.info("Cleaned up %d expired/orphaned upload directories", cleaned)

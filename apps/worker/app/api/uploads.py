@@ -40,6 +40,21 @@ def get_upload_status(upload_id: str, request: Request) -> UploadStatusResponse:
     return service.get_upload(upload_id)
 
 
+@router.get("/{upload_id}/receipt", response_model=UploadCompleteResponse)
+def get_upload_receipt(upload_id: str, request: Request) -> UploadCompleteResponse:
+    """Check an older phone's receipt without merging chunks or scheduling work."""
+    service: UploadService = request.app.state.upload_service
+    return service.get_receipt(upload_id)
+
+
+@router.delete("/{upload_id}")
+def cancel_upload(upload_id: str, request: Request) -> dict[str, str | bool]:
+    """Release only an unfinished transfer. Published originals and jobs are separate."""
+    service: UploadService = request.app.state.upload_service
+    cleaned = service.cancel_upload(upload_id)
+    return {"upload_id": upload_id, "cancelled": True, "cleaned": cleaned}
+
+
 @router.put("/{upload_id}/chunk/{index}", response_model=ChunkUploadResponse)
 async def upload_chunk(
     upload_id: str,

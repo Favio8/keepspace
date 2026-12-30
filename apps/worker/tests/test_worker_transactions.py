@@ -51,13 +51,21 @@ def test_concurrent_put_complete_and_durable_replay(tmp_path):
             return client.post(url + "/complete", json={})
 
         results = list(pool.map(complete, range(5)))
-        receipt = results[0].json()
-        assert all(r.status_code == 200 and r.json() == receipt for r in results)
+        assert all(r.status_code == 200 for r in results)
+        receipt = next(r.json() for r in results if r.json()["status"] == "QUEUED")
+        assert receipt["active_job_id"] == receipt["job_id"] and receipt["archived"] is True
+        for r in results:
+            snapshot = r.json()
+            assert snapshot["status"] in {"QUEUED", "EXTRACTING", "SFM", "TRAINING", "EXPORTING", "COMPLETED"}
+            assert snapshot == receipt | {
+                "status": snapshot["status"],
+                "active_job_id": None if snapshot["status"] == "COMPLETED" else receipt["job_id"],
+            }
         assert len(app.state.db.list_jobs()) == 1
         assert receipt["sha256"] == hashlib.sha256(data).hexdigest()
         assert poll_job(client, auth_headers(), receipt["job_id"])["status"] == "COMPLETED"
     with worker_client(create_app(cfg), headers=auth_headers()) as client:
-        assert client.post(url + "/complete", json={}).json() == receipt
+        assert client.post(url + "/complete", json={}).json() == receipt | {"status": "COMPLETED", "active_job_id": None}
         assert client.post(url + "/complete", json={"sha256": "bad"}).status_code == 400
     assert not cfg.db_path.with_name("keepspace.db-wal").exists()
     assert not (cfg.resolved_data_dir / "recordings" / receipt["job_id"]).exists()

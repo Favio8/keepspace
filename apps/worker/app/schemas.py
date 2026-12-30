@@ -76,7 +76,9 @@ class SpaceAssets(BaseModel):
 class ReconstructionMeta(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    engine: EngineName
+    # A phone-exported album is readable by the desktop. "device" describes
+    # its origin only and is deliberately not a selectable Worker engine.
+    engine: EngineName | Literal["device"]
     preset: Literal["fast", "balanced", "high", "custom"]
     partial: bool = False
     registration_ratio: float | None = None
@@ -238,6 +240,7 @@ class UploadInitRequest(BaseModel):
     title: SpaceTitle | None = None
     captured_at: IsoTimestamp | None = None
     location: SpaceLocation | None = None
+    include_embedded_location: bool = True
     extract_audio: bool = True
     preset: Literal["fast", "balanced", "high", "custom"] = "balanced"
     engine: EngineName | None = None
@@ -289,7 +292,9 @@ class UploadCompleteRequest(BaseModel):
 class UploadCompleteResponse(BaseModel):
     archived: bool = False
     upload_id: str
+    # The stable job_id is also the capture ID used by older phones to verify the original.
     job_id: str
+    active_job_id: str | None = None
     space_id: str
     status: str
     sha256: str

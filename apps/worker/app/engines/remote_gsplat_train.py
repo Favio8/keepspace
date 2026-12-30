@@ -20,6 +20,8 @@ from PIL import Image
 
 def write_status(root, status):
     tmp = root / "status.json.tmp"
+    if os.environ.get("KS_JOB_ID"):
+        status = dict(status, job_id=os.environ["KS_JOB_ID"])
     tmp.write_text(json.dumps(status, allow_nan=False), encoding="utf-8")
     tmp.replace(root / "status.json")
 
@@ -58,7 +60,8 @@ def supervise(root):
         write_status(root, status)
         try:
             # A separate child lets us report OOM/SIGKILL as a terminal state.
-            result = subprocess.run([sys.executable, "-u", __file__], cwd=root)
+            budget = max(1, int(os.environ.get("KS_TIMEOUT_SEC", "1800")))
+            result = subprocess.run([sys.executable, "-u", __file__], cwd=root, timeout=budget)
             status = json.loads(path.read_text(encoding="utf-8"))
             if result.returncode:
                 with (root / "train.log").open("rb") as log:
@@ -73,13 +76,36 @@ def supervise(root):
         write_status(root, status)
 
 
-def unpack_dataset(root):
-    archive = root / "dataset.zip"
-    if not archive.exists():
-        with archive.open("wb") as output:
-            for part in sorted(root.glob("dataset.zip.*")):
+def assemble_parts(archive):
+    """Reject gaps and remove transferred fragments only after closing their file handles."""
+    if archive.exists():
+        return
+    parts = sorted(archive.parent.glob(archive.name + ".[0-9][0-9][0-9][0-9]"))
+    if not parts:
+        return
+    try:
+        with archive.open("xb") as output:
+            for i, part in enumerate(parts):
+                if part.name != f"{archive.name}.{i:04d}" or not part.stat().st_size:
+                    raise ValueError("Missing or empty transfer chunk")
                 with part.open("rb") as src:
                     shutil.copyfileobj(src, output)
+    except BaseException:
+        archive.unlink(missing_ok=True)
+        raise
+    finally:
+        for part in parts:
+            part.unlink(missing_ok=True)
+
+
+def unpack_dataset(root):
+    archive = root / "dataset.zip"
+    assemble_parts(archive)
+    expected = os.environ.get("KS_DATASET_SHA256")
+    if expected:
+        with archive.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != expected:
+                raise ValueError("Dataset checksum mismatch")
     with zipfile.ZipFile(archive) as dataset:
         dataset.extractall(root)
 
@@ -214,6 +240,34 @@ def learning_rates(rates, step, steps):
             for key, factor in (("means", 100), ("scales", 3), ("shN", 2))}
 
 
+def active_sh_degree(step, steps, degree):
+    """Keep the usual 1k-step ramp, but give every requested band training time on short jobs."""
+    interval = max(1, min(1000, steps // (degree + 1)))
+    return min(degree, step // interval)
+
+
+def transfer_mask(values):
+    """Drop invalid or invisible rows before narrowing them for the phone/desktop transfer."""
+    opac = values["opacities"]
+    alpha = 1.0 / (1.0 + np.exp(-np.clip(opac.astype(np.float64), -40.0, 40.0)))
+    # A finite float32 value can overflow to infinity when saved as float16.
+    # Test against the final wire representation, without a lossy trial cast.
+    limit = float(np.finfo(np.float16).max)
+    keep = (
+        (alpha >= 0.008)
+        & np.all(np.isfinite(values["means"]), axis=1)
+        & np.all(np.abs(values["sh0"]) <= limit, axis=(1, 2))
+        & (np.abs(opac) <= limit)
+        & np.all(np.abs(values["scales"]) <= limit, axis=1)
+        & np.all(np.abs(values["quats"]) <= limit, axis=1)
+    )
+    if values["shN"].size:
+        keep &= np.all(np.isfinite(values["shN"]), axis=(1, 2))
+    if not np.any(keep):
+        raise ValueError("No visible, representable trained Gaussians")
+    return keep
+
+
 def train(root, steps, cap, degree, device="cuda"):
     import torch
     from gsplat import rasterization
@@ -286,7 +340,7 @@ def train(root, steps, cap, degree, device="cuda"):
         current = learning_rates(rates, step, steps)
         for key, lr in current.items():
             optimizers[key].param_groups[0]["lr"] = lr
-        pred, gt, info = render(i, min(degree, step // 1000))
+        pred, gt, info = render(i, active_sh_degree(step, steps, degree))
         delta = affine[i]
         corrected = pred + nn.functional.linear(pred, delta[:, :3], delta[:, 3])
         scales = params["scales"].exp()
@@ -328,23 +382,7 @@ def train(root, steps, cap, degree, device="cuda"):
         values["means"] = values["means"] * radius + center
         values["scales"] = values["scales"] + math.log(radius)
         values["quats"] = nn.functional.normalize(params["quats"], dim=-1).cpu().numpy()
-    # Prune ultra-faint splats (<0.008) and any non-finite tensors across all 6 arrays before transfer.
-    opac = values["opacities"]
-    alpha = 1.0 / (1.0 + np.exp(-np.clip(opac.astype(np.float64), -40.0, 40.0)))
-    finite = (
-        np.all(np.isfinite(values["means"]), axis=1)
-        & np.all(np.isfinite(values["sh0"]), axis=(1, 2))
-        & np.isfinite(opac)
-        & np.all(np.isfinite(values["scales"]), axis=1)
-        & np.all(np.isfinite(values["quats"]), axis=1)
-    )
-    if values["shN"].size:
-        finite &= np.all(np.isfinite(values["shN"]), axis=(1, 2))
-    keep = (alpha >= 0.008) & finite
-    if not np.any(keep):
-        keep = finite
-    if not np.any(keep):
-        raise ValueError("No finite trained Gaussians")
+    keep = transfer_mask(values)
     shn = values["shN"][keep]
     # Scale shN dynamically so SO(3) rotation runs cleanly before SPZ [-1, 1] quantization.
     if shn.size:
@@ -359,15 +397,17 @@ def train(root, steps, cap, degree, device="cuda"):
         npz_path,
         means=values["means"][keep].astype(np.float32),
         sh0=values["sh0"][keep, 0].astype(np.float16),
-        opacities=opac[keep].astype(np.float16),
+        opacities=values["opacities"][keep].astype(np.float16),
         scales=values["scales"][keep].astype(np.float16),
         quats=values["quats"][keep].astype(np.float16),
         shN_q=shn_q,
         shN_scale=np.array(shn_scale, dtype=np.float32),
     )
+    with npz_path.open("rb") as output:
+        digest = hashlib.file_digest(output, "sha256").hexdigest()
     metrics = dict(psnr=score, splats=int(np.count_nonzero(keep)), train_sec=elapsed,
                    gpu_name=torch.cuda.get_device_name() if device == "cuda" else device,
-                   format="npz", parts=split_file(npz_path))
+                   format="npz", model_sha256=digest, parts=split_file(npz_path))
     return metrics
 
 
@@ -404,12 +444,7 @@ def restore_cuda_cache(root, major, minor):
         print(f"Skipping mismatched CUDA cache {cache_name} (need {expected})", flush=True)
         return False
     archive = root / "gsplat_cache.so.gz"
-    parts = sorted(root.glob("gsplat_cache.so.gz.*"))
-    if not archive.exists() and parts:
-        with archive.open("wb") as out:
-            for part in parts:
-                with part.open("rb") as src:
-                    shutil.copyfileobj(src, out)
+    assemble_parts(archive)
     if not archive.is_file():
         return False
     # Keep a rejected binary outside torch's JIT directory.
@@ -444,6 +479,8 @@ def main():
     os.environ.setdefault("MAX_JOBS", str(max(2, min(os.cpu_count() or 4, 4))))
     os.environ.setdefault("FAST_COMPILE", "1")
     root = Path("/content")
+    update_status_phase(root, "checking_dataset")
+    unpack_dataset(root)
     update_status_phase(root, "installing_deps")
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                     "gsplat==1.5.3", "ninja", "scipy"], check=True)
@@ -453,8 +490,9 @@ def main():
         restored = restore_cuda_cache(root, major, minor)
     except Exception as exc:
         print(f"Skipping unreadable CUDA cache: {exc}", flush=True)
-    unpack_dataset(root)
     metrics = train(root, int(os.environ["KS_STEPS"]), int(os.environ["KS_CAP"]), int(os.environ["KS_SH"]))
+    if os.environ.get("KS_JOB_ID"):
+        metrics["job_id"] = os.environ["KS_JOB_ID"]
     if not restored:
         try:
             from torch.utils.cpp_extension import _get_build_directory

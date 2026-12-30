@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     colab_gpu: Literal["T4", "L4", "G4", "A100", "H100"] = "A100"
     colab_wsl_distro: str = ""
     colab_timeout_sec: int = Field(default=1800, gt=0)
+    colab_stall_timeout_sec: int = Field(default=300, gt=0)
 
     # Intel iGPU-friendly balanced defaults (PRD Section 3.3 & 5.4)
     default_preset: PresetName = Field(default="balanced")
@@ -163,6 +164,38 @@ class Settings(BaseSettings):
         from app.errors import KeepSpaceError
         if (engine or self.reconstruction_engine) == "gsplat" and (not self.colab_enabled or engine != "gsplat"):
             raise KeepSpaceError("ERR_ENGINE_CHOICE", "请先启用 Colab 并明确选择云端训练，或改用本地引擎", 409)
+
+    def preflight_engine(self, engine: str | None) -> None:
+        """Reject unavailable tools before accepting an upload or a new reconstruction request."""
+        from app.errors import KeepSpaceError
+        from app.media import resolve_binary
+
+        self.check_engine_choice(engine)
+        selected = engine or self.reconstruction_engine
+        if selected == "mock":
+            return
+        if selected not in ("brush", "gsplat"):
+            raise KeepSpaceError("ERR_ENGINE_CHOICE", "请选择可用的重建引擎", 409)
+        tools = {"ffmpeg": self.ffmpeg_path, "colmap": self.colmap_path}
+        if selected == "brush":
+            tools["brush"] = self.brush_path
+        missing = [name for name, binary in tools.items() if not resolve_binary(binary)]
+        if not missing and selected == "gsplat":
+            from app.engines.base import EngineError
+            from app.engines.colab_engine import check_colab_leases, colab_available
+
+            if not colab_available(self.colab_wsl_distro):
+                missing.append("Colab CLI (WSL)")
+            else:
+                try:
+                    check_colab_leases(self)
+                except EngineError as exc:
+                    raise KeepSpaceError("ERR_ENGINE_CHOICE", exc.message, 409) from exc
+        if missing:
+            raise KeepSpaceError(
+                "ERR_ENGINE_BINARY_MISSING", f"请先在电脑上安装或配置 {'、'.join(missing)}，再提交重建",
+                409, {"engine": selected, "missing": missing},
+            )
 
     def resolve_preset_params(
         self,

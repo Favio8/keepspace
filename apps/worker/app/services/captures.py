@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from app.errors import KeepSpaceError
 from app.schemas import SpaceManifest
-from app.storage import replace_file, sync_directory
+from app.storage import replace_file, retry_locked, sync_directory
 from app.vault import atomic_write_bytes, atomic_write_manifest, safe_asset_path
 
 
@@ -43,7 +43,7 @@ def archive(vault: Path, recording: Path, metadata: dict) -> Path:
             json.dumps(dict(metadata, filename=name_on_disk), ensure_ascii=False).encode(),
         )
         sync_directory(stage)
-        stage.rename(dest)
+        retry_locked(lambda: stage.rename(dest))
         sync_directory(parent)
         sync_directory(vault)
     return dest

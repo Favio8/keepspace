@@ -19,7 +19,6 @@ from pathlib import Path
 from PIL import Image, UnidentifiedImageError
 
 from app.engines.base import (
-    DEFAULT_CAMERA,
     BaseReconstructionEngine,
     EngineError,
     ExportResult,
@@ -32,13 +31,16 @@ from app.engines.base import (
 from app.engines import sfm_cache
 from app.engines.exporter import finalize_space_export
 from app.engines.filters import (
+    SHARED_VIEWS,
     compute_laplacian_variance,
     count_ply_vertices,
+    model_quality,
     parse_brush_progress_line,
     parse_colmap_points3d_count,
     parse_colmap_registered_images,
     select_and_promote_best_colmap_model,
     select_sharp_frames,
+    usable_colmap_counts,
     validate_colmap_registration,
 )
 from app.engines.geometry import compute_colmap_canonical_alignment
@@ -153,7 +155,11 @@ class BrushEngine(BaseReconstructionEngine):
 
         target_frames = int(ctx.params.get("target_frames", ctx.settings.target_frames))
         max_edge = int(ctx.params.get("max_image_edge", ctx.settings.max_image_edge))
-        candidate_target = max(ctx.settings.min_sharp_frames, int(target_frames * 2.5))
+        # Every quality level samples the first source frame after each of
+        # SHARED_VIEWS boundaries. A higher preset only adds finer subdivisions.
+        candidate_target = SHARED_VIEWS * math.ceil(
+            max(ctx.settings.min_sharp_frames, target_frames * 2.5) / SHARED_VIEWS
+        )
 
         candidates_dir = ctx.work_dir / "candidates"
         images_dir = ctx.work_dir / "images"
@@ -164,28 +170,16 @@ class BrushEngine(BaseReconstructionEngine):
         duration = video_meta.duration or probe_video_duration(ffmpeg_bin, ctx.raw_video_path)
         if duration is not None and duration > 180.0:
             raise EngineError("ERR_VIDEO_TOO_LONG", "Video exceeds the 180 second limit")
-        if video_meta.location is not None:
-            if ctx.location is None:
-                ctx.location = dict(video_meta.location)
-                ctx.log(
-                    f"Extracted embedded GPS from video: "
-                    f"({ctx.location['lat']}, {ctx.location['lng']})"
-                )
-            elif ctx.location.get("lat") is None and ctx.location.get("lng") is None:
-                ctx.location = {
-                    "name": ctx.location.get("name"),
-                    "lat": video_meta.location["lat"],
-                    "lng": video_meta.location["lng"],
-                }
-                ctx.log(
-                    f"Augmented space location with embedded video GPS: "
-                    f"({ctx.location['lat']}, {ctx.location['lng']})"
-                )
+        # The upload handler already applied the user's location preference.
+        # Preserve it on both first reconstruction and subsequent retries.
         fps = max(0.5, candidate_target / duration) if duration else 4.0
-        if video_meta.fps:
-            fps = min(fps, video_meta.fps)
+        # Do not resample or duplicate frames. Variable-rate clips need their
+        # actual PTS, including after pauses and dropped camera frames.
+        rate = f"{fps:.12g}"
         scale_filter = (
-            f"fps={fps:.4f},"
+            "setpts=PTS-STARTPTS,"
+            f"select='isnan(prev_selected_t)+gt(floor(t*{rate}+0.000001),"
+            f"floor(prev_selected_t*{rate}+0.000001))',"
             f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
         )
         rc = ctx.run_subprocess(
@@ -197,11 +191,16 @@ class BrushEngine(BaseReconstructionEngine):
                 "warning",
                 "-i",
                 str(ctx.raw_video_path),
+                "-map", "0:v:0",
                 "-vf",
                 scale_filter,
+                "-fps_mode", "vfr",
+                "-enc_time_base", "1:1000000",
+                "-frame_pts", "1",
+                "-frames:v", "722",
                 "-q:v",
                 "1",
-                str(candidates_dir / "cand_%05d.jpg"),
+                str(candidates_dir / "cand_%012d.jpg"),
             ],
             timeout=ctx.settings.ffmpeg_timeout_sec,
         )
@@ -214,15 +213,21 @@ class BrushEngine(BaseReconstructionEngine):
 
         ctx.report_stage("EXTRACTING", 55.0)
         candidates = sorted(candidates_dir.glob("cand_*.jpg"))
+        source_time = {p: int(p.stem[5:]) / 1_000_000 for p in candidates}
+        if len(candidates) >= 722 or (candidates and source_time[candidates[-1]] > 180.0):
+            raise EngineError("ERR_VIDEO_TOO_LONG", "Video exceeds the frame extraction budget")
         selected, scored_selected = select_sharp_frames(
             candidates,
             target_frames=target_frames,
             min_sharp_frames=ctx.settings.min_sharp_frames,
             blur_threshold=ctx.settings.blur_variance_threshold,
+            timestamps=list(source_time.values()),
+            duration=duration,
+            check_cancelled=ctx.check_cancelled,
         )
         backfilled = sum(score < ctx.settings.blur_variance_threshold for _, score in scored_selected)
         ctx.log(
-            f"Laplacian filter selected {len(selected)}/{len(candidates)} frames "
+            f"Selected {len(selected)}/{len(candidates)} distinct frames "
             f"(threshold={ctx.settings.blur_variance_threshold:.1f}, backfilled={backfilled})"
         )
 
@@ -255,8 +260,7 @@ class BrushEngine(BaseReconstructionEngine):
             selected_frames=final_frames,
             cover_path=cover_path,
             ambient_audio_path=ambient_path,
-            timestamps={dst.name: (int(src.stem[5:]) - 1) / fps
-                        for src, dst in zip(selected, final_frames) if src.stem[5:].isdigit()},
+            timestamps={dst.name: source_time[src] for src, dst in zip(selected, final_frames, strict=True)},
         )
 
     @staticmethod
@@ -433,16 +437,17 @@ class BrushEngine(BaseReconstructionEngine):
             ctx.report_stage("SFM", stage_pct)
 
         min_ratio = ctx.settings.sfm_min_registration_ratio
+        rescue_ratio = max(min_ratio, 0.70) if total <= 200 else min_ratio
 
         def usable(reg: int, pts: int) -> bool:
-            ratio = reg / total if total else 0.
-            return reg > 0 and (ratio >= min_ratio or (
-                ctx.settings.sfm_allow_partial and reg >= 24 and ratio >= 0.42 and pts >= 2500
-            ))
+            return usable_colmap_counts(reg, pts, total, min_ratio, allow_partial=ctx.settings.sfm_allow_partial)
 
         # Reserve each attempt separately until we know which model won. Brush
         # scans recursively, so remove all alternates before undistortion.
-        models: list[tuple[int, int, Path]] = []
+        models: list[tuple[float, int, int, Path]] = []
+
+        def strong(score: float, reg: int, pts: int) -> bool:
+            return math.isfinite(score) and usable(reg, pts) and reg >= rescue_ratio * total
 
         def solve(output: Path) -> None:
             global_mapper = self._supports_global_mapper(colmap_bin)
@@ -474,9 +479,12 @@ class BrushEngine(BaseReconstructionEngine):
                 model, reg, pts = select_and_promote_best_colmap_model(sparse_root, log=ctx.log, usable=usable, total=total)
                 retry_locked(lambda: sparse_root.rename(dest))
                 if reg:
-                    models.append((reg, pts, dest / model.relative_to(sparse_root)))
-                if reg and reg >= min_ratio * total:
-                    break
+                    folder = dest / model.relative_to(sparse_root)
+                    score = model_quality(folder, reg, pts, total)
+                    models.append((score, reg, pts, folder))
+                    ctx.log(f"COLMAP {mapper}: {reg}/{total} registered, {pts} points, score={score:.3f}")
+                    if strong(score, reg, pts):
+                        break
                 if mapper == "global_mapper":
                     ctx.log(f"WARNING: global_mapper registered {reg}/{total}, trying incremental mapper")
 
@@ -484,8 +492,8 @@ class BrushEngine(BaseReconstructionEngine):
             first = Path(temp) / "sequential"
             first.mkdir()
             solve(first)
-            registered = max((reg for reg, _, _ in models), default=0)
-            if 0 < total <= 200 and registered / total < 0.70:
+            registered = max((reg for _, reg, _, _ in models), default=0)
+            if 0 < total <= 200 and not any(strong(score, reg, pts) for score, reg, pts, _ in models):
                 ctx.log(f"Sequential matching registered {registered}/{total}, retrying with exhaustive_matcher")
                 matcher = [
                     colmap_bin, "exhaustive_matcher", "--database_path", str(db_path),
@@ -506,13 +514,17 @@ class BrushEngine(BaseReconstructionEngine):
                     ctx.log("WARNING: Exhaustive matching failed, retaining sequential model")
 
             ctx.report_stage("SFM", 95.0)
-            registered, points3d_count, best = max(
-                models, key=lambda m: (usable(m[0], m[1]), m[0], m[1]),
-                default=(0, 0, None),
+            score, registered, points3d_count, best = max(
+                models, key=lambda m: (math.isfinite(m[0]) and usable(m[1], m[2]), *m[:3]),
+                default=(-math.inf, 0, 0, None),
             )
-            if best is None or not usable(registered, points3d_count):
+            if best is None or not math.isfinite(score) or not usable(registered, points3d_count):
                 validate_colmap_registration(registered, total, min_ratio=min_ratio)
-                raise EngineError("ERR_SFM_LOW_REGISTRATION", "No registered COLMAP model")
+                raise EngineError(
+                    "ERR_SFM_LOW_REGISTRATION",
+                    "Insufficient scene geometry. Move sideways around the subject and keep nearby details in view.",
+                    {"registered_images": registered, "total_images": total, "points_3d": points3d_count},
+                )
             ratio = registered / total
             if ratio < min_ratio:
                 ctx.log(
@@ -528,27 +540,28 @@ class BrushEngine(BaseReconstructionEngine):
             f"({ratio * 100:.1f}%, {points3d_count} 3D points)"
         )
 
+        result = self._finish_poses(ctx, frames, colmap_bin, sparse_model_dir, registered, total)
         if cache_key and ratio >= min_ratio:
             try:
                 sfm_cache.save_sparse(ctx, cache_key, sparse_model_dir)
             except OSError as exc:
                 ctx.log(f"Could not cache SfM solution: {exc}")
-        return self._finish_poses(ctx, frames, colmap_bin, sparse_model_dir, registered, total)
+        return result
 
     def _finish_poses(self, ctx, frames, colmap_bin, sparse_model_dir, registered, total) -> PoseEstimationResult:
         dataset_dir, sparse_model_dir = self._undistort(
             ctx, colmap_bin, frames.frames_dir, sparse_model_dir
         )
         alignment = compute_colmap_canonical_alignment(sparse_model_dir)
-        if alignment is not None:
-            initial_camera = alignment.initial_camera
-            ctx.log(
-                f"Canonical Y-up alignment computed from {len(alignment.cameras)} cameras "
-                f"(scale={alignment.scale:.4f}, r_core={alignment.r_core:.3f}, "
-                f"cam_pos={initial_camera.position}, cam_target={initial_camera.target})"
-            )
-        else:
-            initial_camera = DEFAULT_CAMERA.model_copy(deep=True)
+        if (alignment is None or not alignment.has_points or len(alignment.cameras) != registered
+                or not usable_colmap_counts(registered, parse_colmap_points3d_count(sparse_model_dir), total, 0)):
+            raise EngineError("ERR_SFM_LOW_REGISTRATION", "Incomplete camera poses or sparse points after undistortion")
+        initial_camera = alignment.initial_camera
+        ctx.log(
+            f"Canonical Y-up alignment computed from {len(alignment.cameras)} cameras "
+            f"(scale={alignment.scale:.4f}, r_core={alignment.r_core:.3f}, "
+            f"cam_pos={initial_camera.position}, cam_target={initial_camera.target})"
+        )
 
         ctx.report_stage("SFM", 100.0)
         return PoseEstimationResult(
@@ -841,6 +854,11 @@ class BrushEngine(BaseReconstructionEngine):
                 poses.alignment = updated_alignment
                 poses.initial_camera = updated_alignment.initial_camera
             ratio = (stats.input_bytes / stats.output_bytes) if stats.output_bytes > 0 else 0.0
+            if stats.suspected_floaters > stats.pruned_floaters:
+                ctx.log(
+                    f"WARNING: Kept {stats.suspected_floaters - stats.pruned_floaters} ambiguous "
+                    "large splats to avoid cutting out scene surfaces. Check the result for artifacts."
+                )
             ctx.log(
                 f"Canonicalized & compressed SPZ v3: {stats.input_splats} -> {stats.kept_splats} splats "
                 f"(pruned nonfinite={stats.pruned_nonfinite}, faint={stats.pruned_faint}, "

@@ -112,7 +112,10 @@ def test_capture_replay_across_pre_and_post_commit_failures(tmp_path, monkeypatc
     with worker_client(create_app(cfg), headers=auth_headers()) as c:
         path = "/api/uploads/" + uid
         assert c.get(path).json()["status"] == "completed"
-        assert c.post(path + "/complete", json={"sha256": result.sha256}).json() == result.model_dump()
+        assert result.status == "QUEUED" and result.active_job_id == result.job_id
+        assert c.post(path + "/complete", json={"sha256": result.sha256}).json() == result.model_dump() | {
+            "status": "COMPLETED", "active_job_id": None,
+        }
         assert len(c.get("/api/spaces").json()["spaces"]) == 1
         assert c.get("/api/jobs").json()["jobs"] == []
 
@@ -268,11 +271,11 @@ def test_operation_lineage_field_merge_and_reposition(tmp_path):
 
 
 def test_corrupt_cache_replaced_and_budget_enforced(tmp_path):
+    from tests.test_spz_and_geometry import write_sparse_fixture
+
     ctx = SimpleNamespace(settings=make_settings(tmp_path), space_id="room")
     src = tmp_path / "sparse"
-    src.mkdir()
-    for name in ("images.bin", "cameras.bin", "points3D.bin"):
-        (src / name).write_bytes((10).to_bytes(8, "little"))
+    write_sparse_fixture(src, 10, 10)
     key = "a" * 64
     sfm_cache.save_sparse(ctx, key, src)
     folder = sfm_cache.cache_path(ctx, key)
@@ -367,6 +370,52 @@ def test_mobile_copy_proof_and_stale_snapshot(tmp_path):
         assert client.get(url).status_code == 409
 
 
+def test_phone_generated_archive_is_readable_but_not_a_worker_engine(tmp_path):
+    cfg = make_settings(tmp_path, _env_file=None)
+    folder = cfg.resolved_vault_dir / "device_112233445566778899aabbcc"
+    folder.mkdir(parents=True)
+    # A shared copy has the local prefix and take ID removed. The camera,
+    # model and reconstruction provenance must survive extraction as-is.
+    pixels = struct.pack("<6f8B", 0, 0, 0, .01, .02, .03, 180, 90, 60, 255, 255, 128, 128, 128)
+    (folder / "scene.splat").write_bytes(pixels)
+    stamp = "2026-12-30T10:21:02+08:00"
+    meta = {
+        "engine": "device", "preset": "balanced", "partial": True,
+        "registration_ratio": .75, "frames_used": 15, "splat_count": 1,
+        "psnr": 19.5, "duration_sec": 18, "created_at": stamp,
+    }
+    doc = {
+        "schema_version": "1.0", "id": folder.name, "title": "手机生成", "captured_at": stamp,
+        "revision": 0, "publication": "final", "location": None, "assets": {"splat": "scene.splat"},
+        "model_version": "v1122334455667788", "coordinate_frame_id": "v1122334455667788",
+        "model_sha256": hashlib.sha256(pixels).hexdigest(), "reconstruction": meta,
+        "initial_camera": {"position": [0, 0, 1], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 54},
+        "pins": [], "unplaced_pins": {},
+    }
+    (folder / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    base = f"/api/spaces/{folder.name}"
+    with worker_client(create_app(cfg), headers=auth_headers()) as client:
+        spaces = client.get("/api/spaces").json()["spaces"]
+        assert len(spaces) == 1 and spaces[0]["reconstruction"] == meta
+        detail = client.get(base).json()
+        assert detail["reconstruction"] == meta and not detail["has_raw_video"]
+        proof = client.get(base + "/cache-proof?include_original=true").json()
+        assert proof["engine"] == "device" and proof["partial"] is True
+        assert proof["model_sha256"] == doc["model_sha256"] and proof["raw_sha256"] is None
+        assert proof["capture_id"] is None and proof["completed_job_id"] is None
+        url = base + "/mobile-model?snapshot=" + detail["snapshot_id"]
+        for limit in (250_000, 500_000):
+            transfer = client.get(url + f"&max_points={limit}")
+            assert transfer.status_code == 200 and transfer.content == pixels
+        assert client.get(url + "&max_points=300000").status_code == 422
+        assert client.post(base + "/reconstruct", json={"engine": "device"}).status_code == 422
+        assert client.post("/api/uploads/init", json={
+            "engine": "device", "filename": "take.mp4", "total_size": 3,
+        }).status_code == 422
+        assert client.patch(base, json={"title": "可离线查看", "base_revision": 0}).status_code == 200
+        assert client.get(base).json()["reconstruction"] == meta
+
+
 @pytest.mark.parametrize("version", [2, 3])
 def test_mobile_copy_streams_the_same_rows_in_every_plane(tmp_path, version):
     from app.engines import mobile_model
@@ -378,14 +427,24 @@ def test_mobile_copy_streams_the_same_rows_in_every_plane(tmp_path, version):
     pattern = np.arange(n, dtype=np.uint32).astype(np.uint8)
     with gzip.open(source, "wb", compresslevel=1) as handle:
         handle.write(payload)
-        for width in widths:
+        # Encode the full row index into the first coordinate. Other planes
+        # carry a repeated byte so row order can be checked without assuming
+        # the sampling strategy or relying on a modulo-256 row identity.
+        xyz = np.repeat(pattern, 9).reshape(-1, 9)
+        xyz[:, :3] = np.arange(n, dtype="<u4").view(np.uint8).reshape(-1, 4)[:, :3]
+        handle.write(xyz.tobytes())
+        for width in widths[1:]:
             handle.write(np.repeat(pattern, width).tobytes())
     assert mobile_model.derive_mobile_copy(source, output) == 500_000
     with gzip.open(output, "rb") as handle:
         assert struct.unpack("<4sIIBBBB", handle.read(16)) == (b"NGSP", version, 500_000, 2, 12, 1, 0)
-        for width in widths[:-1] + [24]:
+        positions = np.frombuffer(handle.read(500_000 * 9), dtype=np.uint8).reshape(-1, 9)
+        indices = positions[:, :3].astype(np.int64) @ np.array([1, 256, 65536])
+        assert np.all(np.diff(indices) > 0) and indices[-1] < n
+        expected = pattern[indices]
+        np.testing.assert_array_equal(positions[:, -1], expected)
+        for width in widths[1:-1] + [24]:
             actual = np.frombuffer(handle.read(500_000 * width), dtype=np.uint8).reshape(-1, width)
-            expected = pattern[np.arange(500_000) * n // 500_000]
             np.testing.assert_array_equal(actual[:, 0], expected)
             np.testing.assert_array_equal(actual[:, -1], expected)
         assert not handle.read(1)

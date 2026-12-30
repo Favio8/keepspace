@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 import secrets
@@ -9,8 +11,16 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from app.engines.filters import parse_colmap_registered_images
+from app.engines.filters import (
+    model_quality,
+    parse_colmap_points3d_count,
+    parse_colmap_registered_images,
+    usable_colmap_counts,
+)
+from app.storage import retry_locked
 from app.versions import digest
+
+logger = logging.getLogger(__name__)
 
 
 def key_for(ctx, frames, colmap_bin: str) -> str | None:
@@ -18,7 +28,7 @@ def key_for(ctx, frames, colmap_bin: str) -> str | None:
     if not binary.is_file() or not frames.selected_frames:
         return None
     signature = hashlib.sha256(
-        f"sfm-v2/{digest(binary)}/{ctx.settings.sfm_min_registration_ratio}/"
+        f"sfm-v3/{digest(binary)}/{ctx.settings.sfm_min_registration_ratio}/"
         f"{ctx.settings.sfm_allow_partial}".encode()
     )
     for path in frames.selected_frames:
@@ -78,18 +88,24 @@ def restore_sparse(ctx, key: str, dest: Path, total: int) -> int:
             if digest(folder / name) != expected:
                 return 0
         registered = parse_colmap_registered_images(folder)
-        if not 0 < registered <= total or registered / total < ctx.settings.sfm_min_registration_ratio:
+        points = parse_colmap_points3d_count(folder)
+        if (not usable_colmap_counts(registered, points, total, ctx.settings.sfm_min_registration_ratio)
+                or not math.isfinite(model_quality(folder, registered, points, total))):
             return 0
         with TemporaryDirectory(dir=dest.parent, prefix=".reuse-") as tmp:
+            stage = Path(tmp)
             for name in metadata:
-                shutil.copyfile(folder / name, Path(tmp) / name)
-            Path(tmp).rename(dest)
+                retry_locked(lambda: shutil.copyfile(folder / name, stage / name))
+            # Antivirus/indexers on Windows may still be looking at a just-written
+            # COLMAP file. A transient sharing violation should not cost a full solve.
+            retry_locked(lambda: stage.rename(dest))
         try:
             os.utime(folder, None)
         except OSError:
             pass
         return registered
-    except (ValueError, TypeError, AttributeError, OSError):
+    except (ValueError, TypeError, AttributeError, OSError) as error:
+        logger.warning("Could not restore SfM cache for %s: %s", ctx.space_id, error)
         return 0
 
 
@@ -112,12 +128,12 @@ def save_sparse(ctx, key: str, source: Path) -> None:
         (stage / "index.json").write_text(json.dumps(index), encoding="utf-8")
         old = folder.parent / (".replaced-" + secrets.token_hex(8))
         if folder.exists():
-            folder.rename(old)
+            retry_locked(lambda: folder.rename(old))
         try:
-            stage.rename(folder)
+            retry_locked(lambda: stage.rename(folder))
         except OSError:
             if old.exists() and not folder.exists():
-                old.rename(folder)
+                retry_locked(lambda: old.rename(folder))
             raise
         if old.exists():
             shutil.rmtree(old)

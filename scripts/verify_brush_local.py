@@ -1,4 +1,4 @@
-"""Optional real local Brush integration test using synthetic multiview footage only."""
+"""Real local Brush integration with synthetic views. --cross-preset also verifies a new solve."""
 
 import math
 import subprocess
@@ -19,12 +19,12 @@ from app.vault import load_manifest
 
 def main():
     (ROOT / "tmp").mkdir(exist_ok=True)
-    run()
+    run(cross_preset="--cross-preset" in sys.argv)
 
 
-def run():
+def run(*, scratch: Path | None = None, cross_preset: bool = False):
     with tempfile.TemporaryDirectory(
-        prefix="ks-brush-", dir=ROOT / "tmp", ignore_cleanup_errors=True
+        prefix="ks-brush-", dir=scratch or ROOT / "tmp", ignore_cleanup_errors=True
     ) as workspace:
         root = Path(workspace)
         cfg = Settings(
@@ -165,6 +165,40 @@ def run():
                 and not next_model.unplaced_pins
                 and m.model_version != next_model.model_version
             )
+            if cross_preset:
+                # The same original, but a different frame grid AND pixel scale.
+                # Use a low training budget so this exercises the actual SfM path
+                # without turning a local regression check into a production job.
+                third = JobContext(
+                    job_id="new_solve",
+                    space_id=ctx.space_id,
+                    title=ctx.title,
+                    captured_at=ctx.captured_at,
+                    location=None,
+                    preset="fast",
+                    engine_name="brush",
+                    extract_audio=False,
+                    is_reconstruct=True,
+                    raw_video_path=second.raw_video_path,
+                    work_dir=root / "data" / "jobs" / "third",
+                    vault_dir=cfg.resolved_vault_dir,
+                    samples_dir=cfg.resolved_samples_dir,
+                    params=cfg.resolve_preset_params("fast", iterations=1000, max_splats=100000)
+                    | {"max_image_edge": 576},
+                    settings=cfg,
+                )
+                BrushEngine().run(third)
+                updated = load_manifest(cfg.resolved_vault_dir / "test_space")
+                print(
+                    "cross-preset reconstruction", updated.reconstruction,
+                    "kept frame", updated.coordinate_frame_id == m.coordinate_frame_id,
+                    "unplaced", updated.unplaced_pins,
+                )
+                assert "Reused verified SfM" not in third.log_path.read_text(encoding="utf8")
+                assert updated.coordinate_frame_id == m.coordinate_frame_id and not updated.unplaced_pins
+                assert updated.pins == m.pins and updated.completed_job_id == third.job_id
+                assert updated.model_version not in (m.model_version, next_model.model_version)
+                assert updated.model_sha256 and updated.reconstruction.splat_count > 0
         finally:
             print("\n".join(ctx.log_tail()[-9:]))
 

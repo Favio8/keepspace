@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from app.errors import KeepSpaceError
 from app.schemas import SpaceManifest
-from app.storage import replace_file, sync_directory
+from app.storage import replace_file, retry_locked, sync_directory
 from app.vault import (
     atomic_write_bytes,
     atomic_write_manifest,
@@ -81,7 +81,7 @@ def publish(
             with item.open("r+b") as stream:
                 os.fsync(stream.fileno())
         sync_directory(stage)
-        stage.rename(target)
+        retry_locked(lambda: stage.rename(target))
         sync_directory(target.parent)
     return target
 
@@ -163,6 +163,9 @@ def restore(space: Path, version: str, *, restore_camera: bool = False):
     m.reconstruction = selected.reconstruction
     m.assets.splat, m.assets.cover = selected.assets.splat, selected.assets.cover
     m.publication, m.model_version, m.model_sha256 = selected.publication, version, selected.model_sha256
+    # The published proof must identify the job that produced this model.
+    # The original capture and subsequent user edits remain with the album.
+    m.completed_job_id = selected.completed_job_id
     m.revision += 1
     atomic_write_manifest(space, m)
     sync_directory(space)

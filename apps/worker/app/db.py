@@ -135,6 +135,7 @@ class WorkerDB:
                         title TEXT NOT NULL,
                         captured_at TEXT NOT NULL,
                         location_json TEXT,
+                        include_embedded_location INTEGER NOT NULL DEFAULT 1,
                         extract_audio INTEGER NOT NULL DEFAULT 1,
                         preset TEXT NOT NULL,
                         engine TEXT NOT NULL,
@@ -178,6 +179,10 @@ class WorkerDB:
                     CREATE INDEX IF NOT EXISTS idx_jobs_space ON jobs(space_id, status);
                     """
                 )
+                # Preserve the previous location policy for sessions already in flight.
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(uploads)")}
+                if "include_embedded_location" not in columns:
+                    conn.execute("ALTER TABLE uploads ADD COLUMN include_embedded_location INTEGER NOT NULL DEFAULT 1")
                 conn.commit()
             st = self.db_path.stat()
             self._schema_id = (st.st_dev, st.st_ino)
@@ -196,10 +201,10 @@ class WorkerDB:
                     """
                     INSERT INTO uploads (
                         upload_id, status, filename, total_size, chunk_size, total_chunks,
-                        expected_sha256, title, captured_at, location_json, extract_audio,
+                        expected_sha256, title, captured_at, location_json, include_embedded_location, extract_audio,
                         preset, engine, duration_sec, received_chunks_json, warnings_json,
                         expires_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["upload_id"],
@@ -214,6 +219,7 @@ class WorkerDB:
                         json.dumps(record["location"], ensure_ascii=False)
                         if record.get("location") is not None
                         else None,
+                        int(record.get("include_embedded_location", True)),
                         1 if record.get("extract_audio", True) else 0,
                         record["preset"],
                         record["engine"],
@@ -303,6 +309,7 @@ class WorkerDB:
             "title": row["title"],
             "captured_at": row["captured_at"],
             "location": json.loads(row["location_json"]) if row["location_json"] else None,
+            "include_embedded_location": bool(row["include_embedded_location"]),
             "extract_audio": bool(row["extract_audio"]),
             "preset": row["preset"],
             "engine": row["engine"],

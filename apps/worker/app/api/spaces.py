@@ -59,10 +59,12 @@ def get_space(space_id: str, request: Request) -> SpaceDetail:
 
 
 @router.get("/{space_id}/mobile-model")
-def mobile_model(space_id: str, snapshot: str, request: Request):
+def mobile_model(space_id: str, snapshot: str, request: Request, max_points: int = 500_000):
     """On-demand transfer for models too large to load through an offline WebView."""
     from app.engines.mobile_model import derive_mobile_copy
 
+    if max_points not in (250_000, 500_000):
+        raise KeepSpaceError("ERR_INVALID_PAYLOAD", "手机模型支持 25 万或 50 万点", 422)
     vault = request.app.state.vault
     temporary = TemporaryDirectory(dir=request.app.state.settings.resolved_data_dir, prefix=".mobile-")
     try:
@@ -75,7 +77,10 @@ def mobile_model(space_id: str, snapshot: str, request: Request):
                 raise KeepSpaceError("ERR_CHECKSUM_MISMATCH", "模型需要修复", 409)
             target = Path(temporary.name) / ("model" + source.suffix)
             try:
-                count = derive_mobile_copy(source, target)
+                count = derive_mobile_copy(
+                    source, target, max_points=max_points,
+                    anchors=[pin.position for pin in m.pins if pin.id not in m.unplaced_pins],
+                )
             except (ValueError, EOFError, IndexError, struct.error) as exc:
                 raise KeepSpaceError("ERR_INVALID_PAYLOAD", "模型格式不支持生成手机副本", 422) from exc
         return FileResponse(
@@ -114,7 +119,10 @@ def cache_proof(space_id: str, request: Request, include_original: bool = False)
             "model_sha256": actual,
             "raw_sha256": raw,
             "publication": m.publication,
+            "engine": m.reconstruction.engine,
+            "partial": m.reconstruction.partial,
             "capture_id": m.capture_id,
+            "completed_job_id": m.completed_job_id,
             "space_id": space_id,
             "audio": digest(vault.resolve_vault_file(space_id, audio)) if audio else None,
         }

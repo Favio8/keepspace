@@ -37,7 +37,10 @@ def app(tmp_path, monkeypatch):
         (folder / "attachments" / "照片.jpg").write_bytes(b"image")
     application = create_app(cfg)
     monkeypatch.setattr(application.state.remote_access.tailscale, "detect", lambda: None)
+    monkeypatch.setattr(application.state.remote_access.tailscale, "trigger_refresh", lambda: None)
+    monkeypatch.setattr(application.state.remote_access.sleep_guard, "_apply", lambda flags: None)
     monkeypatch.setattr(application.state.pairing, "available_engines", lambda: ["mock"])
+    monkeypatch.setattr(pairing, "detect_lan_ip", lambda: "192.168.0.3")
     monkeypatch.setattr(pairing, "detect_gpu_info", lambda: "CPU")
     return application
 
@@ -214,9 +217,11 @@ def test_local_controls_persistence_and_startup(app, monkeypatch):
     assert not manager.settings.keep_awake and not manager.settings.auto_start_tunnel
 
 
-def test_pairing_v2_order_labels_and_dedup(app, monkeypatch):
+@pytest.mark.parametrize("advertised_port", [None, 19876])
+def test_pairing_v2_order_labels_and_dedup(app, monkeypatch, advertised_port):
     manager = app.state.remote_access
-    monkeypatch.setattr(pairing, "detect_lan_ip", lambda: "192.168.0.3")
+    manager.settings.port = 8787
+    manager.settings.advertised_port = advertised_port
     monkeypatch.setattr(manager.tailscale, "detect", lambda: "100.70.0.2")
     manager.tunnel.custom_url = "https://example.com"
     manager.tunnel._state("running", "https://one.trycloudflare.com")
@@ -226,7 +231,9 @@ def test_pairing_v2_order_labels_and_dedup(app, monkeypatch):
         "家庭局域网", "Tailscale 远程", "Cloudflare 远程隧道", "自定义远程地址",
     ]
     assert info.remote == manager.status()
-    assert info.remote.tailscale_url == f"http://100.70.0.2:{info.port}"
+    port = advertised_port or 8787
+    assert info.port == port and info.base_url == f"http://192.168.0.3:{port}"
+    assert info.remote.tailscale_url == info.endpoints[1].url == f"http://100.70.0.2:{port}"
     assert json.loads(info.qr_payload) == {
         "type": "keepspace_pair", "version": 2, "url": info.base_url, "token": TEST_TOKEN,
         "node_name": info.node_name, "endpoints": [{"kind": e.kind, "url": e.url} for e in info.endpoints],
@@ -329,15 +336,19 @@ def test_missing_and_serialized_atomic_install(tunnel, monkeypatch, system, head
 
 
 @pytest.mark.parametrize("standalone", [True, False])
-def test_cloudflared_install_and_rediscovery(tmp_path, monkeypatch, standalone):
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_cloudflared_install_and_rediscovery(tmp_path, monkeypatch, standalone, system):
     repo = tmp_path / "bundle"
     monkeypatch.setattr(remote, "REPO_ROOT", repo)
     monkeypatch.setattr(remote.shutil, "which", lambda _: None)
-    monkeypatch.setattr(remote.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(remote.platform, "system", lambda: system)
     monkeypatch.setenv("KEEPSPACE_STANDALONE", "1" if standalone else "0")
     monkeypatch.setenv("KEEPSPACE_USER_DATA_DIR", str(tmp_path / "user"))
     settings = make_settings(tmp_path, data_dir=tmp_path / "store", cloudflared_path="cloudflared")
-    expected = (settings.resolved_data_dir if standalone else repo) / "tools/cloudflared/cloudflared.exe"
+    use_data = standalone or system == "Linux"
+    root = settings.resolved_data_dir if use_data else repo
+    binary = "cloudflared.exe" if system == "Windows" else "cloudflared"
+    expected = root / "tools" / "cloudflared" / binary
 
     def install(target):
         assert target == expected
@@ -348,7 +359,31 @@ def test_cloudflared_install_and_rediscovery(tmp_path, monkeypatch, standalone):
     monkeypatch.setattr(remote, "_download_cloudflared", install)
     assert remote.CloudflareTunnelManager(settings).install_cloudflared()["cloudflared_available"]
     assert remote.CloudflareTunnelManager(settings).resolve_binary() == str(expected)
-    assert repo.exists() != standalone
+    assert repo.exists() != use_data
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_legacy_cloudflared_stays_in_place_outside_standalone(tmp_path, monkeypatch, standalone):
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(remote, "REPO_ROOT", repo)
+    monkeypatch.setattr(remote.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(remote.shutil, "which", lambda _: None)
+    monkeypatch.setattr(remote, "_download_cloudflared", Mock())
+    monkeypatch.setenv("KEEPSPACE_STANDALONE", "1" if standalone else "0")
+    monkeypatch.setenv("KEEPSPACE_USER_DATA_DIR", str(tmp_path / "user"))
+    manager = remote.CloudflareTunnelManager(make_settings(tmp_path))
+    legacy = repo / "tools" / "cloudflared" / manager._bundled.name
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"existing")
+    legacy.chmod(0o755)
+    if standalone:
+        assert manager.resolve_binary() is None
+    else:
+        assert manager.install_cloudflared()["cloudflared_available"]
+        assert manager.resolve_binary() == str(legacy)
+    remote._download_cloudflared.assert_not_called()
+    assert legacy.read_bytes() == b"existing"
+    assert not manager._bundled.exists()
 
 
 @pytest.mark.parametrize("payload,length", [(b"", "0"), (b"<html>" * 20, "120"), (b"MZ" + bytes(98), "200")])
@@ -384,6 +419,7 @@ def processes(monkeypatch):
 
 
 def test_quick_start_idempotent_and_stop(tunnel, processes):
+    tunnel.settings.advertised_port = 19876
     result = tunnel.start()
     assert result["tunnel_state"] == "running" and result["tunnel_mode"] == "quick"
     assert result["tunnel_url"] == "https://sample-42.trycloudflare.com"

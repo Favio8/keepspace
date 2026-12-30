@@ -280,8 +280,12 @@ class CloudflareTunnelManager:
 
     @property
     def _bundled(self) -> Path:
-        filename = "cloudflared.exe" if platform.system() == "Windows" else "cloudflared"
-        root = self.settings.resolved_data_dir if self.settings.standalone else REPO_ROOT
+        system = platform.system()
+        filename = "cloudflared.exe" if system == "Windows" else "cloudflared"
+        # The Linux container only persists a writable data mount for tools.
+        # Keep the source desktop path used by the Windows environment check.
+        use_data = self.settings.standalone or system == "Linux"
+        root = self.settings.resolved_data_dir if use_data else REPO_ROOT
         return root / "tools" / "cloudflared" / filename
 
     def resolve_binary(self) -> str | None:
@@ -301,7 +305,15 @@ class CloudflareTunnelManager:
             if name and (found := shutil.which(name)):
                 return found
         bundled = self._bundled
-        return str(bundled) if bundled.is_file() and os.access(bundled, os.X_OK) else None
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
+        if not self.settings.standalone and platform.system() == "Linux":
+            # Existing source installs stay in place. In an installed app,
+            # REPO_ROOT can point outside the bundle and is not a tools root.
+            legacy = REPO_ROOT / "tools" / "cloudflared" / bundled.name
+            if legacy.is_file() and os.access(legacy, os.X_OK):
+                return str(legacy)
+        return None
 
     def status(self) -> dict:
         with self._lock:
@@ -504,9 +516,10 @@ class RemoteAccessManager:
 
     def status(self) -> RemoteAccessStatus:
         ip = self.tailscale.detect()
+        port = self.settings.advertised_port or self.settings.port
         return RemoteAccessStatus(
             tailscale_ip=ip,
-            tailscale_url=f"http://{ip}:{self.settings.port}" if ip else None,
+            tailscale_url=f"http://{ip}:{port}" if ip else None,
             keep_awake=self.settings.keep_awake,
             vault_auth_enforced=self.settings.require_auth and self.settings.require_vault_auth,
             **self.tunnel.status(),

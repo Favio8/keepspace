@@ -157,6 +157,17 @@ def _write_colmap_binary_model(
     (model_dir / "points3D.bin").write_bytes(b"".join(pts_parts))
 
 
+def write_sparse_fixture(folder: Path, registered: int, points: int, *, baseline: float = 1.) -> None:
+    """Valid binary SfM records for mapper, cache and recovery checks."""
+    cameras = [
+        (i + 1, f"frame_{i:04d}.jpg", (1, 0, 0, 0), (-baseline * i / registered, 0, 0))
+        for i in range(registered)
+    ]
+    xyz = np.random.default_rng(26).normal(size=(points, 3)) + [0, 0, 4]
+    _write_colmap_binary_model(folder, cameras, xyz)
+    (folder / "cameras.bin").write_bytes(struct.pack("<QIiQQ4d", 1, 1, 1, 640, 480, 520, 520, 320, 240))
+
+
 def test_spz_v3_roundtrip_matches_js_decoder_bit_for_bit() -> None:
     """SPZ v3 encode -> exact spzLoader.ts decode roundtrip across all 4 quaternion largest indices."""
     rng = np.random.default_rng(42)

@@ -139,7 +139,13 @@ def test_native_fps_and_candidate_cleanup(tmp_path, monkeypatch):
 
     def extract(cmd, *, timeout):
         assert timeout == ctx.settings.ffmpeg_timeout_sec
-        assert "fps=23.9760," in cmd[cmd.index("-vf") + 1]
+        # Temporal selection cannot duplicate source frames when the requested
+        # rate exceeds the video's native rate. Keep the original VFR timestamps.
+        vf = cmd[cmd.index("-vf") + 1]
+        assert "select=" in vf and "fps=" not in vf
+        assert cmd[cmd.index("-fps_mode") + 1] == "vfr"
+        assert cmd[cmd.index("-frame_pts") + 1] == "1"
+        assert cmd[cmd.index("-enc_time_base") + 1] == "1:1000000"
         Image.new("L", (4, 4)).save(ctx.work_dir / "candidates/cand_00001.jpg")
         return 0
 

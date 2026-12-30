@@ -20,6 +20,7 @@ from app.media import VideoMetadata
 from app.vault import load_manifest
 from tests.conftest import auth_headers, worker_client
 from tests.test_pipeline_resilience import context
+from tests.test_spz_and_geometry import write_sparse_fixture
 
 
 def test_preset_defaults_and_thread_bounds(monkeypatch):
@@ -42,16 +43,19 @@ def test_preset_defaults_and_thread_bounds(monkeypatch):
     assert cfg.resolved_colmap_threads == 20
 
 
-def test_static_frames_skipped_only_with_enough_distinct_sharp_views(tmp_path):
+def test_static_frames_cannot_fill_missing_views(tmp_path):
     paths = []
     x, y = np.indices((96, 96))
-    for i, level in enumerate([0, 1, 0, 1, 40, 80]):
-        image = ((x // 6 + y // 6) % 2) * 120 + level
+    for i, (level, offset) in enumerate([(0, 0), (1, 0), (0, 0), (1, 0), (40, 2), (80, 4)]):
+        image = ((x // 6 + (y + offset) // 6) % 2) * 120 + level
         paths.append(tmp_path / f"{i}.png")
         Image.fromarray(image.astype(np.uint8)).save(paths[-1])
     selected, _ = select_sharp_frames(paths, target_frames=3, min_sharp_frames=6)
     assert selected == [paths[0], paths[4], paths[5]]
-    assert len(select_sharp_frames(paths, target_frames=5, min_sharp_frames=6)[0]) == 5
+    with pytest.raises(EngineError) as exc:
+        select_sharp_frames(paths, target_frames=5, min_sharp_frames=6)
+    assert exc.value.code == "ERR_SFM_LOW_REGISTRATION"
+    assert exc.value.details["distinct_sharp_frames"] == 3
     all_views, _ = select_sharp_frames(
         paths, target_frames=3, min_sharp_frames=6, dedup_mad_threshold=0
     )
@@ -90,13 +94,34 @@ def test_high_quality_jpeg_extraction(job, monkeypatch):
     assert engine.extract_frames(ctx).selected_frames[0].is_file()
 
 
+def test_real_timestamps_and_location_choice_survive_reconstruction(job, monkeypatch):
+    engine, ctx, _ = job
+    ctx.settings.min_sharp_frames = 1
+    ctx.settings.blur_variance_threshold = 0
+    ctx.location = {"name": "home", "lat": None, "lng": None}
+    monkeypatch.setattr(brush_engine, "probe_video_metadata", lambda *_: VideoMetadata(
+        duration=4, location={"lat": 34.1257, "lng": 108.8238}
+    ))
+
+    def run(cmd, *, timeout):
+        for i, pts in enumerate([0, 123456, 2890100]):
+            Image.new("L", (32, 32), i * 20).save(ctx.work_dir / f"candidates/cand_{pts:012d}.jpg")
+        return 0
+
+    monkeypatch.setattr(ctx, "run_subprocess", run)
+    frames = engine.extract_frames(ctx)
+    assert list(frames.timestamps.values()) == [0, 0.123456, 2.8901]
+    assert ctx.location == {"name": "home", "lat": None, "lng": None}
+    assert not any("34.1257" in message or "108.8238" in message for message in ctx.log_tail())
+
+
 @pytest.mark.parametrize("layout", ["flat", "nested", "failed", "partial", "missing_binary"])
 def test_undistortion_and_graceful_fallback(job, monkeypatch, layout):
     engine, ctx, frames = job
     ctx.settings.colmap_max_threads = 0
     monkeypatch.setattr("os.cpu_count", lambda: 12)
     monkeypatch.setattr(engine, "_detect_colmap_flag_prefixes", lambda _: ("Ext", "Match", "Ext"))
-    alignment = Mock(return_value=None)
+    alignment = Mock(wraps=brush_engine.compute_colmap_canonical_alignment)
     monkeypatch.setattr(brush_engine, "compute_colmap_canonical_alignment", alignment)
     original = ctx.work_dir / "sparse" / "0"
     output = ctx.work_dir / "undistorted"
@@ -106,8 +131,7 @@ def test_undistortion_and_graceful_fallback(job, monkeypatch, layout):
         if cmd[1] != "image_undistorter":
             assert cmd[next(i for i, v in enumerate(cmd) if v.endswith(".num_threads")) + 1] == "10"
             if cmd[1] == "mapper":
-                original.mkdir()
-                (original / "images.bin").write_bytes(struct.pack("<Q", 85))
+                write_sparse_fixture(original, 85, 425)
             return 0
         assert cmd[2:] == [
             "--image_path", str(frames.frames_dir), "--input_path", str(original),
@@ -120,10 +144,10 @@ def test_undistortion_and_graceful_fallback(job, monkeypatch, layout):
         (output / "images").mkdir()
         model = output / "sparse" / ("0" if layout == "nested" else "")
         model.mkdir(parents=True)
-        (model / "cameras.bin").write_bytes(b"model")
         if layout != "partial":
-            (model / "images.bin").write_bytes(struct.pack("<Q", 85))
-            (model / "points3D.bin").write_bytes(struct.pack("<Q", 4))
+            write_sparse_fixture(model, 85, 425)
+        else:
+            (model / "cameras.bin").write_bytes(b"model")
         return 0
 
     monkeypatch.setattr(ctx, "run_subprocess", run)
@@ -131,7 +155,7 @@ def test_undistortion_and_graceful_fallback(job, monkeypatch, layout):
     if layout in ("nested", "flat"):
         assert poses.dataset_dir == output
         assert poses.sparse_dir == output / "sparse" / "0"
-        assert (poses.sparse_dir / "cameras.bin").read_bytes() == b"model"
+        assert (poses.sparse_dir / "cameras.bin").read_bytes() == (original / "cameras.bin").read_bytes()
     else:
         assert poses.dataset_dir == ctx.work_dir and poses.sparse_dir == original
         assert any("WARNING" in message for message in ctx.log_tail())
@@ -303,7 +327,6 @@ def test_global_mapper_preferred_with_incremental_fallback(job, monkeypatch, glo
     monkeypatch.setattr(engine, "_detect_colmap_flag_prefixes", lambda _: ("Ext", "Match", "Ext"))
     monkeypatch.setattr(engine, "_supports_global_mapper", lambda _: True)
     monkeypatch.setattr(engine, "_supports_view_graph_calibrator", lambda _: True)
-    monkeypatch.setattr(brush_engine, "compute_colmap_canonical_alignment", lambda _: None)
     seen: list[str] = []
 
     def run(cmd, *, timeout):
@@ -319,15 +342,11 @@ def test_global_mapper_preferred_with_incremental_fallback(job, monkeypatch, glo
             if not global_ok:
                 return 1
             model = ctx.work_dir / "sparse" / "0"
-            model.mkdir(parents=True, exist_ok=True)
-            (model / "images.bin").write_bytes(struct.pack("<Q", 90))
-            (model / "points3D.bin").write_bytes(struct.pack("<Q", 4))
+            write_sparse_fixture(model, 90, 450)
             return 0
         if cmd[1] == "mapper":
             model = ctx.work_dir / "sparse" / "0"
-            model.mkdir(parents=True, exist_ok=True)
-            (model / "images.bin").write_bytes(struct.pack("<Q", 85))
-            (model / "points3D.bin").write_bytes(struct.pack("<Q", 4))
+            write_sparse_fixture(model, 85, 425)
             return 0
         if cmd[1] == "image_undistorter":
             return 1

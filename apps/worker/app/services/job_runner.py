@@ -25,6 +25,7 @@ from app.errors import KeepSpaceError
 from app.schemas import JobCancelResponse, JobStatus, ReconstructRequest, ReconstructResponse
 from app.storage import clean_scratch, create_scratch, storage_lock, validate_layout
 from app.services import captures
+from app.services.upload_service import UploadFiles, capture_locks
 from app.vault import VaultService
 
 logger = logging.getLogger("keepspace.jobs")
@@ -139,6 +140,7 @@ class JobRunner:
         self.capacity_lock = threading.Lock()
         self.workspace_reservation = (0, 0)  # peak data and vault bytes for the one active solve
         self._active_contexts: dict[str, JobContext] = {}
+        self._pending: dict[str, _QueuedTask] = {}  # one accepted task per space, including queued work
         self._cancelled_queued: set[str] = set()
         self._stop_event = threading.Event()
         self.colab_recovery_done = threading.Event()
@@ -189,6 +191,7 @@ class JobRunner:
                 logger.warning("Marked %d interrupted jobs as failed", interrupted)
             # A stopped runner may still have queued tasks and a shutdown sentinel.
             self._queue = queue.Queue()
+            self._pending.clear()
             self._cancelled_queued.clear()
             # Sweep verified-archived recordings only on explicit startup (not lazy start).
             if not lazy:
@@ -333,12 +336,41 @@ class JobRunner:
                 sha256=sha256,
                 capture_id=capture_id or job_id,
             )
-            self._queue.put(task)
+            self._enqueue(task)
         return job
+
+    def _enqueue(self, task: _QueuedTask) -> None:
+        """Register under _lock so a DB rebuild cannot make a live task appear idle."""
+        self._pending[task.space_id] = task
+        try:
+            self._queue.put(task)
+        except BaseException:
+            self._pending.pop(task.space_id, None)
+            self.db.update_job(
+                task.job_id, status="FAILED", stage_label=STAGE_LABELS["FAILED"],
+                error_code="ERR_RECONSTRUCTION_FAILED", error_message="未能加入重建队列，原片已保留",
+            )
+            raise
+
+    def capture_job(self, space_id: str, capture_id: str, last_job_id: str) -> dict[str, Any] | None:
+        """Only report active work when both the live queue and its pollable row agree."""
+        with self._lock:
+            task = self._pending.get(space_id)
+            live = task is not None and task.capture_id == capture_id and not self._stop_event.is_set()
+            row = self.db.get_job(task.job_id if live else last_job_id)
+            if not row or row["space_id"] != space_id:
+                return None
+            if row["status"] in ("FAILED", "CANCELLED"):
+                return row
+            if live and row["status"] in ("QUEUED", "EXTRACTING", "SFM", "TRAINING", "EXPORTING"):
+                return row
+            return None
 
     def _ensure_space_idle(self, space_id: str) -> None:
         with self._lock:
-            active_in_mem = any(ctx.space_id == space_id for ctx in self._active_contexts.values())
+            active_in_mem = space_id in self._pending or any(
+                ctx.space_id == space_id for ctx in self._active_contexts.values()
+            )
         if active_in_mem or self.db.has_active_job(space_id):
             raise KeepSpaceError("ERR_SPACE_BUSY", f"Space '{space_id}' has an active job", 409)
 
@@ -354,6 +386,7 @@ class JobRunner:
     def submit_reconstruct_job(
         self, space_id: str, req: ReconstructRequest
     ) -> ReconstructResponse:
+        self.settings.preflight_engine(req.engine)
         self.start(lazy=True)
         with self.idle_space(space_id) as space_dir:
             return self._enqueue_reconstruction(space_dir, req)
@@ -365,7 +398,8 @@ class JobRunner:
         manifest = self.vault.read_manifest(space_id)
 
         engine_name = req.engine or self.settings.reconstruction_engine
-        self.settings.check_engine_choice(req.engine)
+        if engine_name == "mock" and manifest.reconstruction.engine != "mock":
+            raise KeepSpaceError("ERR_ENGINE_CHOICE", "演示模型不能替换真实空间，请选择真实重建引擎", 409)
         raw_path = captures.resolve_original(space_dir, manifest)
         preset = req.preset or manifest.reconstruction.preset or self.settings.default_preset
         params = self.settings.resolve_preset_params(
@@ -410,8 +444,9 @@ class JobRunner:
                 raw_video_path=raw_path,
                 work_dir=work_dir,
                 params=params,
+                capture_id=manifest.capture_id,
             )
-            self._queue.put(task)
+            self._enqueue(task)
         return ReconstructResponse(job_id=job_id, space_id=space_id, status="QUEUED")
 
     def retry_capture(self, capture_id: str, request: ReconstructRequest) -> ReconstructResponse:
@@ -420,30 +455,46 @@ class JobRunner:
         engine = request.engine or data["engine"]
         if engine == "gsplat" and request.engine is None:
             raise KeepSpaceError("ERR_ENGINE_CHOICE", "恢复原片时请明确选择本地或云端引擎", 409)
-        self.settings.check_engine_choice(engine)
-        with self.idle_space(sid) as space:
+        self.settings.preflight_engine(engine)
+        uid = data.get("upload_id")
+        files = UploadFiles(self.settings, self.vault)
+        session = files.directory(uid) if uid else None
+        space = self.vault.resolve_space_dir(sid, must_exist=False)
+        with capture_locks(space, session), self.idle_space(sid):
+            current, path = captures.read_capture(self.vault.vault_dir, capture_id)
+            if current != data:
+                raise KeepSpaceError("ERR_STORAGE", "原片已变化，请刷新后重试", 409)
+            receipt = files.receipt(uid) if uid else None
+            record = self.db.get_upload(uid) if uid else None
+            if receipt and (receipt["job_id"], receipt["space_id"], receipt["sha256"]) != (
+                capture_id, sid, data["sha256"],
+            ):
+                raise KeepSpaceError("ERR_STORAGE", "原片与上传回执不匹配", 409)
+            if record and record["status"] == "uploading" and not receipt:
+                raise KeepSpaceError("ERR_STORAGE", "无法核实上传会话，已保留原片", 409)
             if (space / "manifest.json").is_file():
                 published = self.vault.read_manifest(sid)
                 if published.capture_id != capture_id:
                     raise KeepSpaceError("ERR_SPACE_BUSY", "A different capture already owns this space", 409)
                 if published.publication != "preview":
                     raise KeepSpaceError("ERR_SPACE_BUSY", "Capture already published", 409)
-                return self._enqueue_reconstruction(space, request.model_copy(update={"engine": engine}))
-            captures.verify(path, data["sha256"])
-            job = f"job_{secrets.token_hex(6)}"
-            upload_id = data.get("upload_id")
-            if not upload_id or (self.db.get_upload(upload_id) or {}).get("status") != "uploading":
-                upload_id = None
-            elif self.db.get_job(capture_id) is None:
-                job = capture_id
-            self.submit_upload_job(
-                job_id=job, space_id=sid, title=data["title"], captured_at=data["captured_at"],
-                location=data.get("location"), engine_name=engine, preset=request.preset or data["preset"],
-                extract_audio=data.get("extract_audio", True), raw_video_path=path,
-                sha256=data["sha256"], capture_id=capture_id,
-                upload_id=upload_id, overrides=request,
-            )
-            return ReconstructResponse(job_id=job, space_id=sid, status="QUEUED")
+                response = self._enqueue_reconstruction(space, request.model_copy(update={"engine": engine}))
+            else:
+                captures.verify(path, data["sha256"])
+                upload_id = uid if record and record["status"] == "uploading" else None
+                job = capture_id if upload_id and not self.db.get_job(capture_id) else f"job_{secrets.token_hex(6)}"
+                self.submit_upload_job(
+                    job_id=job, space_id=sid, title=data["title"], captured_at=data["captured_at"],
+                    location=data.get("location"), engine_name=engine, preset=request.preset or data["preset"],
+                    extract_audio=data.get("extract_audio", True), raw_video_path=path,
+                    sha256=data["sha256"], capture_id=capture_id,
+                    upload_id=upload_id, overrides=request,
+                )
+                response = ReconstructResponse(job_id=job, space_id=sid, status="QUEUED")
+            if receipt and session:
+                files.submitted(receipt, response.job_id)
+                files.clean(session, known=record is not None)
+            return response
 
     def list_jobs(self, status: str | None = None, limit: int = 50) -> list[JobStatus]:
         rows = self.db.list_jobs(status=status, limit=limit)
@@ -477,6 +528,9 @@ class JobRunner:
                 if not updated or updated["status"] != "CANCELLED":
                     raise KeepSpaceError("ERR_INVALID_PAYLOAD", "Cannot cancel a terminal job", 422)
                 self._cancelled_queued.add(job_id)
+                pending = self._pending.get(row["space_id"])
+                if pending and pending.job_id == job_id:
+                    self._pending.pop(row["space_id"])
 
         if ctx is not None:
             # Never hold JobRunner._lock while waiting on atomic publish or terminating subprocesses.
@@ -516,6 +570,9 @@ class JobRunner:
                 except Exception:
                     logger.exception("Could not persist terminal state for %s", task.job_id)
             finally:
+                with self._lock:
+                    if self._pending.get(task.space_id) is task:
+                        self._pending.pop(task.space_id)
                 with self.capacity_lock:
                     self.workspace_reservation = (0, 0)
                 self._queue.task_done()
@@ -714,8 +771,9 @@ class JobRunner:
                 raw = result.manifest.assets.raw_video
                 capture_id = task.capture_id or result.manifest.capture_id
                 if capture_id and raw:
-                    captures.retire(ctx.vault_dir, capture_id, ctx.vault_dir / task.space_id / raw,
-                                    ctx.settings.resolved_data_dir)
+                    space = ctx.vault_dir / task.space_id
+                    with storage_lock(space):
+                        captures.retire(ctx.vault_dir, capture_id, space / raw, ctx.settings.resolved_data_dir)
         finally:
             try:
                 if completed or ctx.final_published:
@@ -723,6 +781,8 @@ class JobRunner:
             finally:
                 with self._lock:
                     self._active_contexts.pop(task.job_id, None)
+                    if self._pending.get(task.space_id) is task:
+                        self._pending.pop(task.space_id)
                 if not clean_scratch(task.work_dir, "job"):
                     self.vault.retain_for_review(task.work_dir)
 

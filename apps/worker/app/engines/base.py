@@ -338,9 +338,12 @@ class JobContext:
         env: dict[str, str] | None = None,
         timeout: float | None = None,
         log_output: bool = True,
+        abort_event: threading.Event | None = None,
     ) -> int:
         """Launch a subprocess, stream stdout/stderr to job.log, and support instant kill."""
         self.check_cancelled()
+        if abort_event is not None and abort_event.is_set():
+            raise EngineError("ERR_RECONSTRUCTION_FAILED", "Parallel transfer was aborted")
         if log_output:
             self.log(f"$ {' '.join(cmd)}")
         proc = subprocess.Popen(
@@ -381,6 +384,8 @@ class JobContext:
                 timer = threading.Timer(timeout, expire)
                 timer.start()
             self.check_cancelled()  # cancellation during Popen/registration
+            if abort_event is not None and abort_event.is_set():
+                raise EngineError("ERR_RECONSTRUCTION_FAILED", "Parallel transfer was aborted")
             assert proc.stdout is not None
             with self.log_path.open("a", encoding="utf-8", buffering=1) as stream:
                 for raw_line in proc.stdout:
@@ -463,7 +468,7 @@ class BaseReconstructionEngine(ABC):
         result = self.compress_export(ctx, frames, poses, training)
         ctx.log(
             f"Completed space '{ctx.space_id}' in {result.duration_sec:.2f}s "
-            f"({training.splat_count} splats)"
+            f"({result.manifest.reconstruction.splat_count} splats)"
         )
         ctx.report_stage("COMPLETED", 100.0, eta_sec=0)
         return result

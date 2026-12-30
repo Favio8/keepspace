@@ -103,6 +103,7 @@ class SpzExportStats:
     pruned_outliers: int
     pruned_cap: int
     pruned_floaters: int = 0
+    suspected_floaters: int = 0
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -331,6 +332,88 @@ def _slice_cloud(cloud: GaussianCloud, mask_or_idx: np.ndarray) -> GaussianCloud
     )
 
 
+def _isolated_artifacts(
+    positions: np.ndarray,
+    center: np.ndarray,
+    radius: float,
+    alignment: CanonicalAlignment | None,
+    needles: np.ndarray,
+    haze: np.ndarray,
+    relative_size: np.ndarray,
+) -> np.ndarray:
+    """Only remove thin streaks or lens haze with weak geometric support.
+
+    A long Gaussian could be part of a real wire. Require isolation *and* few
+    plausible views before removing it. A camera frustum is a conservative
+    proxy for visibility here, not a depth map or a photometric observation.
+    """
+    drop = np.zeros(len(positions), dtype=bool)
+    candidates = np.flatnonzero(needles | haze)
+    if not len(candidates):
+        return drop
+    # Two staggered voxel grids avoid classifying a point at the edge of a
+    # populated cell as isolated. Limit the grid to 64^3 counters.
+    for offset in (0., .5):
+        cells = np.clip((positions - center) * (16 / radius) + 32 + offset, 0, 63).astype(np.int32)
+        keys = (cells[:, 0] * 64 + cells[:, 1]) * 64 + cells[:, 2]
+        occupancy = np.bincount(keys)
+        candidates = candidates[occupancy[keys[candidates]] <= 2]
+        if not len(candidates):
+            return drop
+    if alignment is None or len(alignment.cameras) < 2:
+        # Without cameras a diffuse region cannot be classified as lens haze.
+        drop[candidates] = needles[candidates]
+        return drop
+
+    cameras = alignment.cameras
+    support = np.zeros(len(candidates), dtype=np.int16)
+    near_camera = np.zeros(len(candidates), dtype=bool)
+    range2 = (relative_size[candidates] * radius * 2) ** 2
+    for i in np.linspace(0, len(cameras) - 1, min(len(cameras), 32), dtype=int):
+        camera = cameras[i]
+        eye = alignment.scale * (alignment.R_align @ (camera.center - alignment.centroid))
+        rays = positions[candidates] - eye
+        dist2 = np.einsum("ij,ij->i", rays, rays)
+        depth = rays @ (alignment.R_align @ camera.forward)
+        close = dist2 < range2
+        near_camera |= close
+        # A wide 120-degree cone errs on the side of preserving details.
+        support += (~close) & (depth > 0) & (dist2 <= 4 * depth**2)
+    drop[candidates] = (support < 2) & (needles[candidates] | near_camera)
+    return drop
+
+
+def _floater_mask(
+    cloud: GaussianCloud, alpha: np.ndarray, distance: np.ndarray, center: np.ndarray,
+    radius: float, alignment: CanonicalAlignment | None,
+) -> tuple[np.ndarray, int]:
+    """Separate definite volumetric giants from ambiguous large surfaces."""
+    relative = np.clip(cloud.log_scales - math.log(radius), -15.0, 10.0)
+    relative.sort(axis=1)
+    np.exp(relative, out=relative)
+    small, mid, large = relative.T
+    # Flat, wide Gaussians often describe an entire wall or tabletop. Do not
+    # interpret a single long axis or a small thickness alone as a defect.
+    sheet = (small < mid * 0.08) & (mid > large * 0.18) & (large < 1.5) & (distance <= 2 * radius)
+    oversized = ~sheet & ((large > 0.60) | ((distance > 2 * radius) & (large > 0.25)))
+    needles = (large > 0.12) & (mid * 60 < large) & (alpha < 0.35)
+    haze = (large > 0.05) & (small > large * 0.25) & (alpha < 0.20)
+    isolated = _isolated_artifacts(cloud.positions, center, radius, alignment, needles, haze, large)
+    # A Gaussian wider than the scene on all three axes is not a thin surface.
+    # For less certain detections, rank and bound removals instead of disabling
+    # the entire pass as soon as the candidate fraction exceeds 20%.
+    definite = small > 0.60
+    possible = np.flatnonzero((oversized | isolated) & ~definite)
+    suspected = int(np.count_nonzero(definite)) + len(possible)
+    limit = max(0, cloud.count // 5 - int(np.count_nonzero(definite)))
+    if len(possible) > limit:
+        severity = large[possible] * (1 + 0.5 * (distance[possible] > 2 * radius))
+        severity *= 2 - alpha[possible]
+        possible = possible[np.argsort(-severity, kind="stable")[:limit]]
+    definite[possible] = True
+    return definite, suspected
+
+
 def prune_and_canonicalize(
     cloud: GaussianCloud,
     *,
@@ -347,6 +430,7 @@ def prune_and_canonicalize(
         "pruned_faint": 0,
         "pruned_outliers": 0,
         "pruned_floaters": 0,
+        "suspected_floaters": 0,
         "pruned_cap": 0,
     }
     if cloud.count == 0:
@@ -384,6 +468,7 @@ def prune_and_canonicalize(
             effective_alignment = finalize_alignment_with_points(
                 effective_alignment, work.positions
             )
+        core = effective_alignment.centroid.copy()
         # Fit exactly once, after Gaussian-derived bounds have settled.
         if register is not None:
             effective_alignment = register(effective_alignment)
@@ -403,7 +488,11 @@ def prune_and_canonicalize(
             quats_wxyz=new_q,
             sh_coeffs=rotate_sh(work.sh_coeffs, effective_alignment.R_align) if work.sh_coeffs is not None else None,
         )
-        scene_center = np.zeros(3, dtype=np.float64)
+        # Registering against an archived trajectory can translate the scene.
+        # Crop around the original core transformed into that same frame.
+        scene_center = effective_alignment.scale * (
+            effective_alignment.R_align @ (core - effective_alignment.centroid)
+        )
         r_core_eval = max(effective_alignment.r_core * effective_alignment.scale, 0.25)
     else:
         scene_center, r_core_raw = compute_robust_bounds(work.positions)
@@ -424,32 +513,33 @@ def prune_and_canonicalize(
             alpha = alpha[inlier_mask]
             dists = dists[inlier_mask]
 
-    # 4b. Surgically prune only world-scale giant background blobs and far oversized
-    # peripheral smudges, preserving legitimate flat pancake splats on smooth walls/desks.
+    # 4b. Preserve legitimate flat surfaces and supported thin structures.
     if prune_floaters and work.count >= 64 and dists is not None:
-        scales = np.exp(np.clip(work.log_scales.astype(np.float64), -15.0, 10.0))
-        max_s = np.max(scales, axis=1)
-        is_floater = (max_s > 0.60 * r_core_eval) | (
-            (dists > 2.0 * r_core_eval) & (max_s > 0.25 * r_core_eval)
+        is_floater, counts["suspected_floaters"] = _floater_mask(
+            work, alpha, dists, scene_center, r_core_eval, effective_alignment,
         )
         floater_count = int(np.count_nonzero(is_floater))
-        if 0 < floater_count <= int(work.count * 0.20):
+        if floater_count:
             keep_mask = ~is_floater
             counts["pruned_floaters"] = floater_count
             work = _slice_cloud(work, keep_mask)
             alpha = alpha[keep_mask]
             dists = dists[keep_mask]
 
-    # 5. Enforce max_splats cap ranked by distance-weighted alpha * prod(clamped_scales)^(1/3)
+    # 5. Reward useful footprint up to a plateau. Large diffuse blobs must
+    # not outrank every small, opaque detail just because they occupy volume.
     if max_splats is not None and max_splats > 0 and work.count > max_splats:
-        clamped_ls = np.clip(work.log_scales.astype(np.float64), -10.0, 2.0)
-        geom_mean_scale = np.exp(np.mean(clamped_ls, axis=1))
+        log_size = np.clip(work.log_scales - math.log(r_core_eval), -15.0, 10.0)
+        geom = np.exp(log_size.mean(axis=1))
+        largest = np.exp(log_size.max(axis=1))
+        footprint = np.sqrt(np.minimum(geom / 0.015, 1.0))
+        footprint /= 1 + (geom / 0.10) ** 2 + (largest / 0.45) ** 2
         dists_cap = (
             dists
             if dists is not None
             else np.linalg.norm(work.positions.astype(np.float64) - scene_center[None, :], axis=1)
         )
-        importance = alpha * geom_mean_scale / np.maximum(dists_cap, 0.5 * r_core_eval)
+        importance = alpha * footprint / np.maximum(dists_cap, 0.5 * r_core_eval)
         top_idx = np.argpartition(importance, -max_splats)[-max_splats:]
         top_idx.sort()
         counts["pruned_cap"] = int(work.count - max_splats)
@@ -669,6 +759,7 @@ def _convert_cloud_to_spz(
         pruned_outliers=counts["pruned_outliers"],
         pruned_cap=counts["pruned_cap"],
         pruned_floaters=counts["pruned_floaters"],
+        suspected_floaters=counts["suspected_floaters"],
     )
     return stats, updated_alignment
 

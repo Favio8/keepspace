@@ -30,6 +30,10 @@ def test_archive_restore_keeps_later_text_and_assets(tmp_path):
         assert restored["title"] == "after version two"
         assert restored["model_version"] == first["model_version"]
         assert restored["revision"] > new["revision"]
+        assert first["completed_job_id"] == r["job_id"] != job == new["completed_job_id"]
+        proof = c.get(url + "/cache-proof?include_original=true").json()
+        assert restored["completed_job_id"] == proof["completed_job_id"] == r["job_id"]
+        assert proof["capture_id"] == r["job_id"]
         assert c.get(restored["urls"]["splat"]).is_success
         assert c.get(restored["urls"]["raw_video"]).content == b"my video"
 
@@ -52,6 +56,7 @@ def test_sparse_cache_is_bound_to_selected_frames_and_verified(tmp_path):
     from types import SimpleNamespace
 
     from app.engines import sfm_cache
+    from tests.test_spz_and_geometry import write_sparse_fixture
 
     ctx = SimpleNamespace(settings=make_settings(tmp_path), space_id="space", check_cancelled=lambda: None)
     binary = tmp_path / "colmap"
@@ -61,9 +66,7 @@ def test_sparse_cache_is_bound_to_selected_frames_and_verified(tmp_path):
     frames = SimpleNamespace(selected_frames=[frame])
     key = sfm_cache.key_for(ctx, frames, binary)
     src = tmp_path / "sparse"
-    src.mkdir()
-    for name in ("cameras.bin", "images.bin", "points3D.bin"):
-        (src / name).write_bytes((9).to_bytes(8, "little"))
+    write_sparse_fixture(src, 9, 9)
     sfm_cache.save_sparse(ctx, key, src)
     assert sfm_cache.restore_sparse(ctx, key, tmp_path / "reused", 10) == 9
     frame.write_bytes(b"b")

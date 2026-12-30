@@ -10,6 +10,7 @@ from app.engines import brush_engine, filters
 from app.engines.base import EngineError, FrameExtractionResult
 from app.engines.geometry import ColmapCamera, ColmapCameraPose, compute_canonical_alignment
 from tests.test_pipeline_resilience import context
+from tests.test_spz_and_geometry import write_sparse_fixture
 
 
 @pytest.mark.parametrize("sharp_per_end", [12, 32])
@@ -19,21 +20,24 @@ def test_dim_pan_covers_original_timeline_even_when_ends_are_sharp(monkeypatch, 
               for i in range(120)]
     monkeypatch.setattr(filters, "_score_frame", lambda p: (values[int(p.name)], np.array(int(p.name) * 3)))
     selected, scores = filters.select_sharp_frames(paths, target_frames=30)
-    assert [int(p.name) // 4 for p in selected] == list(range(30))
-    assert all(score == max(values[4*i:4*i+4]) for i, (_, score) in enumerate(scores))
+    assert len(selected) == 30 and selected == sorted(set(selected), key=lambda p: int(p.name))
+    assert {int(p.name) // 20 for p in selected} == set(range(6))
+    assert sum(score >= 45 for _, score in scores) >= 20
+    assert all(score in (80, 33) for _, score in scores)
     assert any(score == 33 for _, score in scores)
 
 
 def test_dim_backfill_has_a_floor_and_cannot_bypass_sharp_gate(monkeypatch):
     paths = [Path(str(i)) for i in range(80)]
     values = [45.] * 19 + [15.75] * 11 + [15.74] * 50
-    monkeypatch.setattr(filters, "_score_frame", lambda p: (values[int(p.name)], np.array(0)))
+    monkeypatch.setattr(filters, "_score_frame", lambda p: (values[int(p.name)], np.array(3 * int(p.name))))
     with pytest.raises(EngineError) as exc:
         filters.select_sharp_frames(paths, target_frames=40)
     assert exc.value.code == "ERR_TOO_BLURRY"
     values[-1] = 45.
     selected, scores = filters.select_sharp_frames(paths, target_frames=40)
-    assert selected == paths[:30] + paths[-1:]
+    assert 20 < len(selected) <= 30
+    assert selected[:20] == paths[:20] and selected[-1] == paths[-1]
     assert min(value for _, value in scores) == 15.75
 
 
@@ -67,7 +71,6 @@ def cascade(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_supports_view_graph_calibrator", lambda _: True)
     monkeypatch.setattr(engine, "_detect_colmap_flag_prefixes",
                         lambda _: ("FeatureExtraction", "FeatureMatching", "SiftExtraction"))
-    monkeypatch.setattr(brush_engine, "compute_colmap_canonical_alignment", lambda _: None)
     commands = []
 
     def simulate(total, attempts, *, guided=True):
@@ -93,8 +96,7 @@ def cascade(tmp_path, monkeypatch):
                 if attempt is None:
                     return 1
                 reg, pts = attempt
-                (output / "images.bin").write_bytes(struct.pack("<Q", reg))
-                (output / "points3D.bin").write_bytes(struct.pack("<Q", pts))
+                write_sparse_fixture(output, reg, pts)
             if cmd[1] == "image_undistorter":
                 return 1
             return 0
@@ -112,7 +114,7 @@ def cascade(tmp_path, monkeypatch):
 @pytest.mark.parametrize("guided", [True, False])
 def test_exhaustive_rescues_even_at_120_frames(cascade, guided):
     _, simulate, commands = cascade
-    assert simulate(120, [(78, 5000), (99, 4300)], guided=guided) == (99, 4300)
+    assert simulate(120, [(78, 5000), (77, 4900), (99, 4300)], guided=guided) == (99, 4300)
     assert commands.count("exhaustive_matcher") == (1 if guided else 2)
     assert commands.count("view_graph_calibrator") == commands.count("global_mapper") == 2
 
@@ -124,14 +126,34 @@ def test_exhaustive_budget_limits(cascade, total, reg):
     assert "exhaustive_matcher" not in commands
 
 
+def test_registration_ratio_cannot_rescue_three_points(cascade):
+    _, simulate, commands = cascade
+    with pytest.raises(EngineError) as exc:
+        simulate(80, [(80, 0), (78, 3), (55, 0), (48, 3)])
+    assert exc.value.code == "ERR_SFM_LOW_REGISTRATION"
+    assert commands.count("mapper") == 2 and "exhaustive_matcher" in commands
+    assert "image_undistorter" not in commands
+
+
+def test_rescue_uses_the_same_quality_score_as_fragment_selection(cascade, monkeypatch):
+    _, simulate, commands = cascade
+    # Model the small apparent coverage gain of a spurious high-error closure.
+    def score(path, registered, points, total):
+        return filters.model_quality(path, registered, points, total) - (0.12 if registered > 65 else 0.)
+
+    monkeypatch.setattr(brush_engine, "model_quality", score)
+    assert simulate(100, [(62, 3000), (64, 3000), (66, 3000), (65, 3000)]) == (65, 3000)
+    assert commands.count("mapper") == 2
+
+
 @pytest.mark.parametrize("rescue,expected", [
-    ([(61, 8000)], (64, 3000)),
-    ([(64, 4000)], (64, 4000)),
+    ([(61, 8000), None], (64, 3000)),
+    ([(64, 4000), None], (64, 4000)),
     ([None, None], (64, 3000)),
 ])
 def test_weaker_or_failed_rescue_never_destroys_better_model(cascade, rescue, expected):
     _, simulate, _ = cascade
-    assert simulate(100, [(64, 3000), *rescue]) == expected
+    assert simulate(100, [(64, 3000), None, *rescue]) == expected
 
 
 @pytest.mark.parametrize("total,reg,pts,accept", [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -15,7 +16,7 @@ import numpy as np
 from PIL import Image
 
 from app.engines.base import EngineError
-from app.engines.geometry import parse_colmap_images
+from app.engines.geometry import parse_colmap_images, parse_colmap_points3d
 from app.storage import retry_locked
 
 STEP_RE = re.compile(r"(?:step|iter(?:ation)?)\s*[:=]?\s*(\d+)\s*/\s*(\d+)", re.IGNORECASE)
@@ -73,8 +74,55 @@ def _laplacian_variance(image: Image.Image) -> float:
 def _score_frame(path: Path) -> tuple[float, np.ndarray]:
     with Image.open(path) as img:
         gray = img.convert("L")
+        # Score each preset on the same pixel scale. Detect high-frequency noise
+        # in the quieter tiles instead of treating sensor grain as scene detail.
+        gray.thumbnail((960, 960), Image.Resampling.BILINEAR)
         thumb = gray.resize((48, 48), Image.Resampling.BILINEAR)
-        return _laplacian_variance(gray), np.asarray(thumb, dtype=np.int16)
+        descriptor = np.asarray(thumb, dtype=np.int16)
+        if np.ptp(descriptor) > 0:
+            descriptor -= int(np.median(descriptor))
+        # Severe JPEG compression also creates structured grain. Do not
+        # promote an otherwise blank view on the strength of 8x8 blocks.
+        if np.std(descriptor) < 7 and np.std(gray.resize((12, 12), Image.Resampling.BILINEAR)) < 2:
+            return 0.0, descriptor
+        sharpness = _laplacian_variance(gray)
+        w, h = gray.size
+        if min(w, h) >= 16:
+            # For independent pixel noise of variance v the diagonal differences
+            # below have variance 4v and the Laplacian has variance 20v. A small
+            # margin accounts for choosing the lower quartile of tile energies.
+            data = np.asarray(gray, dtype=np.float32)[:h // 16 * 16, :w // 16 * 16]
+            diff = data[::2, ::2] - data[1::2, ::2] - data[::2, 1::2] + data[1::2, 1::2]
+            tiles = (diff * diff).reshape(h // 16, 8, w // 16, 8).mean(axis=(1, 3))
+            sharpness = max(0.0, sharpness - 6.0 * float(np.percentile(tiles, 25)))
+        return sharpness, descriptor
+
+
+def _distinct_views(
+    scores: list[tuple[float, np.ndarray]], eligible: list[int], threshold: float,
+) -> list[int]:
+    """Keep the sharpest frame of each view, even across pauses and repeated pans."""
+    if not eligible or threshold <= 0:
+        return eligible
+    views = np.asarray([thumb for _, thumb in scores], dtype=np.float32).reshape(len(scores), -1)
+    # The MAD of block means lower-bounds the full MAD. Only compare full
+    # descriptors for plausible matches, keeping slow accumulation affordable.
+    coarse = (views.reshape(-1, 8, 6, 8, 6).mean(axis=(2, 4)).reshape(-1, 64)
+              if views.shape[1] == 48 * 48 else views)
+    anchors: list[int] = []
+    chosen: list[int] = []
+    for index in eligible:
+        possible = np.flatnonzero(np.abs(coarse[anchors] - coarse[index]).mean(axis=1) < threshold)
+        for group in possible:
+            if np.abs(views[anchors[group]] - views[index]).mean() < threshold:
+                # The anchor never moves: a slow pan eventually becomes a new view.
+                if scores[index][0] > scores[chosen[group]][0]:
+                    chosen[group] = index
+                break
+        else:
+            anchors.append(index)
+            chosen.append(index)
+    return sorted(chosen)
 
 
 def select_sharp_frames(
@@ -84,24 +132,35 @@ def select_sharp_frames(
     min_sharp_frames: int = 20,
     blur_threshold: float = 45.0,
     dedup_mad_threshold: float = 2.0,
+    timestamps: list[float] | None = None,
+    duration: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[list[Path], list[tuple[Path, float]]]:
-    """Score candidate frames with Laplacian variance and pick sharpest per time window."""
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
-        scores = list(pool.map(_score_frame, candidate_paths))
-        scored = [(idx, candidate_paths[idx], score) for idx, (score, _) in enumerate(scores)]
-    passing = [item for item in scored if item[2] >= blur_threshold]
+    """Select distinct, well-distributed views with a guaranteed final sharp quota."""
+    if target_frames < 1 or min_sharp_frames < 1:
+        raise ValueError("Frame counts must be positive")
 
-    if len(passing) < min_sharp_frames:
-        best_score = max((s[2] for s in scored), default=0.0)
+    def score(path: Path) -> tuple[float, np.ndarray]:
+        if check_cancelled:
+            check_cancelled()
+        return _score_frame(path)
+
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
+        scores = list(pool.map(score, candidate_paths))
+    quality = np.asarray([value for value, _ in scores])
+    passing = int(np.count_nonzero(quality >= blur_threshold))
+
+    if passing < min_sharp_frames:
+        best_score = float(quality.max(initial=0))
         raise EngineError(
             code="ERR_TOO_BLURRY",
             message=(
-                f"Only {len(passing)} sharp frames survived blur filtering "
+                f"Only {passing} sharp frames survived blur and noise filtering "
                 f"(minimum {min_sharp_frames} required, threshold={blur_threshold:.1f}). "
                 "Please record more slowly with steady lighting."
             ),
             details={
-                "sharp_frames": len(passing),
+                "sharp_frames": passing,
                 "candidate_frames": len(candidate_paths),
                 "min_required": min_sharp_frames,
                 "blur_threshold": blur_threshold,
@@ -109,43 +168,72 @@ def select_sharp_frames(
             },
         )
 
-    # Relax only after the strict scene-level gate. Even when there are plenty
-    # of sharp frames they may all come from just one end of the pan.
+    # A dim part of a pan can be useful, but it must not displace the minimum
+    # number of sharp views or become the majority of the training set.
     floor = min(blur_threshold, max(12.0, blur_threshold * 0.35))
-    eligible = [item for item in scored if item[2] >= floor]
-    dedup_min = min(target_frames, min_sharp_frames)
-    if dedup_mad_threshold > 0 and len(eligible) > dedup_min:
-        distinct = [eligible[0]]
-        previous = scores[eligible[0][0]][1]
-        for item in eligible[1:]:
-            # Anchor each group at its first view, even if a later frame is
-            # sharper. Otherwise a slow pan getting brighter never accumulates.
-            if np.mean(np.abs(scores[item[0]][1] - previous)) >= dedup_mad_threshold:
-                distinct.append(item)
-                previous = scores[item[0]][1]
-            elif item[2] > distinct[-1][2]:
-                distinct[-1] = item
-        if len(distinct) >= dedup_min:
-            eligible = distinct
+    eligible = _distinct_views(scores, np.flatnonzero(quality >= floor).tolist(), dedup_mad_threshold)
+    sharp = [i for i in eligible if quality[i] >= blur_threshold]
+    required = min(target_frames, min_sharp_frames)
+    if len(sharp) < required:
+        raise EngineError(
+            "ERR_SFM_LOW_REGISTRATION",
+            f"Only {len(sharp)} distinct clear views (minimum {required}). "
+            "Walk slowly around the scene instead of turning in place.",
+            {"distinct_sharp_frames": len(sharp), "min_required": required, "sharp_frames": passing},
+        )
 
-    # Use original timestamps, not the rank among survivors. Split crowded
-    # windows evenly when another window is entirely blank or a static pause.
+    # Preserve a common set of source frames across quality presets. Skip a
+    # landmark if it is much softer than the best candidate in the same window.
+    preferred: set[int] = set()
+    times = np.arange(len(scores), dtype=float)
+    length = float(len(scores))
+    if timestamps is not None:
+        times = np.asarray(timestamps, dtype=float)
+        if (times.shape != quality.shape or not np.isfinite(times).all()
+                or times[0] < 0 or (np.diff(times) < 0).any()):
+            raise ValueError("Frame times must be finite, ordered and match the candidate count")
+        length = max(duration or 0, float(times[-1]), 1e-6)
+        if duration and duration > 0:
+            landmarks = np.arange(SHARED_VIEWS) * duration / SHARED_VIEWS
+            preferred.update(np.searchsorted(times, landmarks - 1e-6).tolist())
+
     desired = min(target_frames, len(eligible))
-    if not desired:
-        return [], []
-    windows: list[list[tuple[int, Path, float]]] = [[] for _ in range(desired)]
-    for item in eligible:
-        windows[item[0] * desired // len(scored)].append(item)
-    windows = [window for window in windows if window]
-    while len(windows) < desired:
-        largest = max(range(len(windows)), key=lambda i: len(windows[i]))
-        window = windows[largest]
-        mid = len(window) // 2
-        windows[largest:largest+1] = [window[:mid], window[mid:]]
+    windows: list[list[int]] = [[] for _ in range(desired)]
+    for i in eligible:
+        windows[min(desired - 1, int(times[i] * desired / length))].append(i)
 
-    chosen = [max(window, key=lambda item: item[2]) for window in windows]
+    chosen: list[int] = []
+    dim: list[int] = []
+    for window in windows:
+        if not window:
+            continue
+        best = max(window, key=quality.__getitem__)
+        if quality[best] >= blur_threshold:
+            threshold = max(blur_threshold, quality[best] * 0.75)
+            chosen.append(next((i for i in window if i in preferred and quality[i] >= threshold), best))
+        else:
+            dim.append(best)
+    # Retain a spread of darker views, then fill gaps with the sharp
+    # distinct frames at the largest temporal distance from the current set.
+    budget = min(len(dim), desired - required, desired // 3, len(sharp) // 2)
+    if budget:
+        chosen.extend(dim[i] for i in np.linspace(0, len(dim) - 1, budget, dtype=int))
+    if len(chosen) < desired:
+        remaining = np.asarray(sorted(set(sharp).difference(chosen)), dtype=int)
+        distance = np.min(np.abs(times[remaining, None] - times[chosen]), axis=1)
+        for _ in range(min(desired - len(chosen), len(remaining))):
+            pos = int(np.argmax(distance))
+            new = int(remaining[pos])
+            chosen.append(new)
+            distance = np.minimum(distance, np.abs(times[remaining] - times[new]))
+            distance[pos] = -1
+    chosen.sort()
+    selected = [(candidate_paths[i], float(quality[i])) for i in chosen]
+    return [p for p, _ in selected], selected
 
-    return [item[1] for item in chosen], [(item[1], item[2]) for item in chosen]
+
+# Every candidate grid contains these same source-time boundaries.
+SHARED_VIEWS = 24
 
 
 def parse_colmap_registered_images(sparse_model_dir: Path) -> int:
@@ -176,31 +264,63 @@ def parse_colmap_points3d_count(sparse_model_dir: Path) -> int:
     return 0
 
 
+def usable_colmap_counts(
+    registered: int, points: int, total: int, min_ratio: float, *, allow_partial: bool = False,
+) -> bool:
+    # The trainer needs at least four points for its three-neighbour initializer.
+    # Also reject long tracks supported by only a handful of landmarks.
+    if not 2 <= registered <= total or points < max(4, math.ceil(registered / 4)):
+        return False
+    ratio = registered / total
+    return ratio >= min_ratio or (
+        allow_partial and registered >= 24 and ratio >= 0.42 and points >= 2500
+    )
+
+
 def model_quality(folder: Path, registered: int, points: int, total: int) -> float:
-    """Prefer broad capture coverage at comparable counts, penalizing reprojection error."""
-    if not total:
-        return 0.
-    names = [c.name for c in parse_colmap_images(folder)]
+    """Use one geometric score for fragments, mapper retries and cache validation."""
+    if not usable_colmap_counts(registered, points, total, 0.0):
+        return -math.inf
+    cameras = parse_colmap_images(folder)
+    names = [c.name for c in cameras]
+    if len(names) != registered or len(set(names)) != registered:
+        return -math.inf
     ids = [int(name[6:-4]) for name in names if re.fullmatch(r"frame_\d+\.jpg", name)]
     span = (max(ids) - min(ids) + 1) / total if ids else registered / total
     errors = []
+    sample = []
     binary = folder / "points3D.bin"
     if binary.is_file():
+        size = binary.stat().st_size
+        if size < 8 + points * 51:
+            return -math.inf
         with binary.open("rb") as f:
             f.seek(8)
             for _ in range(min(points, 1024)):
                 row = f.read(51)
                 if len(row) != 51:
-                    break
+                    return -math.inf
                 error, length = struct.unpack_from("<dQ", row, 35)
-                if np.isfinite(error) and error >= 0:
-                    errors.append(error)
-                if length > 1_000_000:
-                    break
+                if not math.isfinite(error) or error < 0 or f.tell() + length * 8 > size:
+                    return -math.inf
+                errors.append(error)
+                sample.append(struct.unpack_from("<3d", row, 8))
                 f.seek(length * 8, 1)
+        xyz = np.asarray(sample, dtype=float)
+    else:
+        xyz = parse_colmap_points3d(folder)[:1024]
+    if len(xyz) < 4 or not np.isfinite(xyz).all() or np.ptp(xyz, axis=0).max() < 1e-10:
+        return -math.inf
+    centers = np.asarray([c.center for c in cameras])
+    origin = np.median(centers, axis=0)
+    baseline = float(np.percentile(np.linalg.norm(centers - origin, axis=1), 90))
+    depth = float(np.median(np.linalg.norm(xyz - origin, axis=1)))
+    # Pure rotation can register many images without a triangulable baseline.
+    if not math.isfinite(depth + baseline) or baseline <= max(1e-10, depth * 1e-4):
+        return -math.inf
     error = float(np.median(errors)) if errors else 1.
     return (registered / total + 0.12 * min(span, 1.) + 0.04 * min(points / 10000, 1.)
-            - 0.025 * min(error, 5.))
+            - 0.025 * min(error, 10.))
 
 
 def select_and_promote_best_colmap_model(
@@ -210,7 +330,7 @@ def select_and_promote_best_colmap_model(
     usable: Callable[[int, int], bool] | None = None,
     total: int = 0,
 ) -> tuple[Path, int, int]:
-    """Inspect all COLMAP sparse/* sub-models, pick max (registered_images, points3D), promote to sparse/0."""
+    """Pick a usable, broad, low-error sparse model and promote it to sparse/0."""
     subdirs = sorted(
         (p for p in sparse_root.iterdir() if p.name.isascii() and p.name.isdecimal()
          and p.is_dir() and p.resolve() == p.absolute()),
@@ -231,9 +351,12 @@ def select_and_promote_best_colmap_model(
         if log:
             log(f"COLMAP candidate sparse/{sub.name}: {reg} images, {pts} 3D points")
 
-    winner_dir, winner_reg, winner_pts = max(candidates, key=lambda item: (
-        usable(item[1], item[2]) if usable else True,
-        model_quality(*item, total) if total and len(candidates) > 1 else 0., item[1], item[2]))
+    def rank(item: tuple[Path, int, int]) -> tuple[bool, float, int, int]:
+        _, reg, pts = item
+        score = model_quality(*item, total) if total and len(candidates) > 1 else 0.
+        return math.isfinite(score) and (usable(reg, pts) if usable else True), score, reg, pts
+
+    winner_dir, winner_reg, winner_pts = max(candidates, key=rank)
     target_zero = sparse_root / "0"
 
     if winner_reg == 0:

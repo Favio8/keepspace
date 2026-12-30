@@ -113,7 +113,11 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> Test
     env.update({
         "KEEPSPACE_STARTUP_PROGRESS": str(progress),
         "KEEPSPACE_SHUTDOWN_SECRET": shutdown_key,
-        "KEEPSPACE_STANDALONE": "0",
+        # Use an empty, disposable settings root for both runtimes. The source
+        # worker would otherwise consult the user's two .env files on import.
+        "KEEPSPACE_STANDALONE": "1",
+        "KEEPSPACE_USER_DATA_DIR": str(data_dir.parent),
+        "KEEPSPACE_DEMO_DIR": str(REPO_ROOT / "samples" / "demo_scene"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "HOST": "127.0.0.1",
         "PORT": str(port),
@@ -124,6 +128,9 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> Test
         "REQUIRE_AUTH": "true",
         "AUTO_START_TUNNEL": "false",
         "COLAB_ENABLED": "false",
+        "REQUIRE_VAULT_AUTH": "true",
+        "ADVERTISED_HOST": "127.0.0.1",
+        "ADVERTISED_PORT": str(port),
         "KEEP_AWAKE": "false",
         "PAIRING_TOKEN": token,
         "SEED_DEMO_SCENE": "false",
@@ -131,8 +138,7 @@ def start_worker(port: int, vault_dir: Path, data_dir: Path, token: str) -> Test
         "MOCK_STAGE_DELAY_SEC": "0.05",
     })
     if BUNDLED:
-        env.update(KEEPSPACE_STANDALONE="1", KEEPSPACE_USER_DATA_DIR=str(data_dir.parent),
-                   KEEPSPACE_DEMO_DIR=str(BUNDLE / "samples/demo_scene"),
+        env.update(KEEPSPACE_DEMO_DIR=str(BUNDLE / "samples/demo_scene"),
                    PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(WORKER_DIR))
     # Drain logs to a file. A full Windows pipe can otherwise stall the server mid-test.
     log_path = data_dir.parent / f"worker-{port}.log"
@@ -228,13 +234,13 @@ def poll_job(client: httpx.Client, job_id: str, timeout_sec: float = 30.0) -> di
     raise TimeoutError(f"Job {job_id} did not finish within {timeout_sec}s")
 
 
-def main() -> int:
+def main(*, scratch: Path | None = None) -> int:
     print("============================================================")
     print("  KeepSpace End-to-End Verification (AC-01 / AC-02 / AC-04)", "bundled" if BUNDLED else "source")
     print("============================================================")
 
-    scratch = REPO_ROOT / "tmp"
-    scratch.mkdir(exist_ok=True)
+    scratch = scratch or REPO_ROOT / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
     tmp_root = Path(tempfile.mkdtemp(prefix="keepspace_e2e_", dir=scratch))
     vault_dir = tmp_root / "vault"
     data_dir = tmp_root / "data"
@@ -299,6 +305,17 @@ def main() -> int:
             init_data = init_res.json()
             upload_id = init_data["upload_id"]
             assert init_data["total_chunks"] == len(chunks)
+            receipt_url = f"/api/uploads/{upload_id}/receipt"
+            assert client.get(receipt_url).status_code == 404
+
+            # Cancelling an independent, unfinished transfer must neither
+            # enqueue a job nor affect another original from the same phone.
+            spare = client.post("/api/uploads/init", json={"filename": "spare.mp4", "total_size": 3})
+            assert spare.status_code == 201, spare.text
+            spare_url = "/api/uploads/" + spare.json()["upload_id"]
+            assert client.put(spare_url + "/chunk/0", content=b"abc").status_code == 200
+            assert client.delete(spare_url).json()["cleaned"] is True
+            assert client.post(spare_url + "/complete", json={}).status_code == 410
 
             # Upload first 2 chunks, then simulate disconnect
             for idx in (0, 1):
@@ -352,6 +369,9 @@ def main() -> int:
             final_job = poll_job(client, job_id)
             assert final_job["status"] == "COMPLETED", f"Job failed: {final_job}"
             assert final_job["progress"] == 100.0
+            final_receipt = comp_data | {"active_job_id": None, "status": "COMPLETED"}
+            assert client.get(receipt_url).json() == final_receipt
+            assert client.delete(f"/api/uploads/{upload_id}").status_code == 409
 
             space_dir = vault_dir / space_id
             manifest_file = space_dir / "manifest.json"
@@ -425,6 +445,10 @@ def main() -> int:
             assert len(after_recon["pins"]) == 1
             assert after_recon["pins"][0]["id"] == "pin_e2e_01"
             assert after_recon["reconstruction"]["preset"] == "high"
+            proof = client.get(f"/api/spaces/{space_id}/cache-proof?include_original=true").json()
+            assert proof["engine"] == "mock" and proof["partial"] is False
+            assert proof["completed_job_id"] == recon_job["job_id"] and proof["capture_id"] == job_id
+            assert proof["raw_sha256"] == full_sha256
             print("  PASS: Pins, attachments, default camera, and recompute (.bak + pin preservation) verified.")
 
         # ------------------------------------------------------------------
@@ -459,6 +483,8 @@ def main() -> int:
             assert detail["title"] == "大四 402 寝室 E2E"
             assert detail["pins"][0]["id"] == "pin_e2e_01"
             assert detail["pins"][0]["photos"] == [att_path]
+            assert client2.get(receipt_url).json() == final_receipt
+            assert client2.get("/api/jobs").json()["jobs"] == []
 
             att_fetch = client2.get(f"/vault/{space_id}/{att_path}")
             assert att_fetch.status_code == 200 and len(att_fetch.content) > 10
