@@ -229,11 +229,21 @@ fn desktop_restart_worker(state: State<'_, Desktop>) -> Result<(), String> {
     state.worker.restart().map_err(|err| err.to_string())
 }
 
+fn worker_tooltip(message: &str) -> String {
+    // Windows allows 127 UTF-16 code units plus the terminator. Keep complete
+    // characters even when a startup progress message contains emoji.
+    let first_line = message.lines().next().unwrap_or_default();
+    format!(
+        "KeepSpace · {}",
+        first_line.chars().take(57).collect::<String>()
+    )
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let item = |id: &str, title: &str| MenuItem::with_id(app, id, title, true, None::<&str>);
     let open = item("open", "打开 KeepSpace")?;
     let pairing = item("pairing", "手机配对与出门远程")?;
-    let restart = item("restart", "重启算力节点")?;
+    let restart = item("restart", "重启算力节点或重连外部节点")?;
     let autostart = CheckMenuItem::with_id(
         app,
         "autostart",
@@ -279,7 +289,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                     result
                 }
-                "restart" => desktop.worker.restart(),
+                "restart" => {
+                    let result = desktop.worker.restart();
+                    if let Err(err) = &result {
+                        if let Some(tray) = app.tray_by_id("keepspace") {
+                            if let Err(err) =
+                                tray.set_tooltip(Some(worker_tooltip(&err.to_string())))
+                            {
+                                desktop.worker.report(err);
+                            }
+                        }
+                    }
+                    result
+                }
                 "vault" => {
                     let app = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
@@ -371,18 +393,17 @@ pub fn run() {
                     let app = handle.clone();
                     if let Err(err) = handle.run_on_main_thread(move || {
                         let desktop = app.state::<Desktop>();
-                        if !desktop.worker.is_quitting() {
-                            let label = match state.status {
-                                "ready" => "算力节点已就绪",
-                                "starting" => "算力节点启动中",
-                                _ => "算力节点异常，请查看日志",
-                            };
-                            if let Some(tray) = app.tray_by_id("keepspace") {
-                                if let Err(err) =
-                                    tray.set_tooltip(Some(format!("KeepSpace · {label}")))
-                                {
-                                    desktop.worker.report(err);
-                                }
+                        if desktop.worker.is_quitting() {
+                            return;
+                        }
+                        let label = state.message.as_deref().unwrap_or(match state.status {
+                            "ready" => "算力节点已就绪",
+                            "starting" => "算力节点启动中",
+                            _ => "算力节点异常，请查看日志",
+                        });
+                        if let Some(tray) = app.tray_by_id("keepspace") {
+                            if let Err(err) = tray.set_tooltip(Some(worker_tooltip(label))) {
+                                desktop.worker.report(err);
                             }
                         }
                         if let Err(err) = app.emit("ks:worker-state", state) {
@@ -470,6 +491,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_reports_recovery_without_overflowing_the_windows_tooltip() {
+        let tip = worker_tooltip("端口已变更，请退出后重开应用。\n其他详情");
+        assert_eq!(tip, "KeepSpace · 端口已变更，请退出后重开应用。");
+        assert!(worker_tooltip(&"🔄".repeat(100)).encode_utf16().count() <= 127);
+    }
 
     #[test]
     fn navigation_is_limited_to_the_app_and_exact_dev_origin() {
