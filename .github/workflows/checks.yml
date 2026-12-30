@@ -76,3 +76,44 @@ jobs:
           npm --prefix apps/mobile ci
           cd apps/mobile
           npx --no-install expo export --platform android --output-dir ../../tmp/ci-android
+      - name: Check phone geometry and Gaussian training on CPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopencv-dev
+          cmake -S apps/mobile/modules/keepspace-native/tests -B tmp/cpu -DCMAKE_BUILD_TYPE=Release
+          cmake --build tmp/cpu --parallel 2
+          ctest --test-dir tmp/cpu --output-on-failure
+          python3 -m unittest discover -s apps/mobile/modules/keepspace-native/tests -p 'test_*.py'
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_NO_DOTENV: '1'
+      KEEPSPACE_METRO_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Build a clean native Android preview
+        working-directory: apps/mobile
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;26.1.10909125' 'cmake;3.22.1'
+          npm ci
+          npx --no-install expo prebuild --platform android --no-install
+          grep -q 'android:allowBackup="false"' android/app/src/main/AndroidManifest.xml
+          export NODE_ENV=production
+          cd android
+          bash gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --max-workers=2
+          apk=app/build/outputs/apk/release/app-release.apk
+          unzip -Z1 "$apk" > apk-entries.txt
+          grep -qx 'lib/arm64-v8a/libkeepspace_native.so' apk-entries.txt
+          grep -qx 'lib/arm64-v8a/libopencv_java4.so' apk-entries.txt
+          grep -qx 'assets/index.android.bundle' apk-entries.txt
