@@ -125,15 +125,14 @@ export class AudioController {
     el.addEventListener("pause", () => this.emitState());
     el.addEventListener("error", () => {
       if (this.element !== el) return;
-      this._muted = true;
-      this.emitState();
       const code = el.error?.code;
+      this.clear();
       this.onError?.(code ? `Audio element error (code ${code})` : "Audio playback failed");
     });
-    el.src = src;
     this.element = el;
     this._available = true;
-    return true;
+    el.src = src;
+    return this._available;
   }
 
   /** `muted` undefined → toggle. Ramps over 300 ms. */
@@ -166,7 +165,7 @@ export class AudioController {
     if (this._muted || !this._available) return;
     const token = this.loadToken;
     const seq = this.toggleSeq;
-    if (this.ctx && this.ctx.state === "suspended") {
+    if (this.buffer && this.ctx && this.ctx.state === "suspended") {
       this.ctx.resume().then(() => token === this.loadToken && this.emitState(), () => undefined);
     } else if (this.element && this.element.paused) {
       const el = this.element;
@@ -266,10 +265,11 @@ export class AudioController {
     this.gain = null;
     this.buffer = null;
     if (this.element) {
-      this.element.pause();
-      this.element.removeAttribute("src");
-      this.element.load();
+      const el = this.element;
       this.element = null;
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
     }
     this._available = false;
     this._muted = true;

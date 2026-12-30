@@ -5,7 +5,8 @@
  */
 import type { JSX } from "preact";
 import { useRef } from "preact/hooks";
-import type { JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
+import type { EngineName, JobStatus, PairingInfo, SpaceSummary } from "../../api/types";
+import { reconstructionEngines } from "../format";
 import type { UploadItem } from "../useUploads";
 import type { ConnState } from "../useWorker";
 import { Icon } from "./Icon";
@@ -31,7 +32,8 @@ export interface SidebarProps {
   resolveUrl(path: string | null): string | null;
   onSelect(id: string): void;
   onOpenPairing(): void;
-  captures: { capture_id: string; title: string; engine: string; has_preview?:boolean }[];
+  captures: { capture_id: string; title: string; engine: EngineName; has_preview?:boolean }[];
+  engines: EngineName[];
   reviewFolders: string[];
   onPurgeCapture(id:string): void;
   onRetryCapture(id: string, engine: string): void;
@@ -137,11 +139,12 @@ export function Sidebar(p: SidebarProps): JSX.Element {
           <h3>待恢复原片</h3>
           {p.captures.map(c => <p key={c.capture_id}>
             <strong>{c.title}</strong>
-            {(p.pairing?.available_engines ?? [c.engine]).map(engine =>
+            {reconstructionEngines(c.engine, p.engines).map(engine =>
               <button key={engine} class="ks-link" type="button"
                 onClick={() => p.onRetryCapture(c.capture_id, engine)}>
                 {engine === "brush" ? "本地重试" : engine === "gsplat" ? "云端重试" : "生成演示"}
               </button>)}
+            {!reconstructionEngines(c.engine, p.engines).length && <small>请配置可用的重建引擎后重试</small>}
             {!c.has_preview && <button class="ks-link ks-link--danger" type="button"
               onClick={()=>p.onPurgeCapture(c.capture_id)}>删除原片</button>}
           </p>)}

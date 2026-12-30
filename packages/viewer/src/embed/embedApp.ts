@@ -23,10 +23,10 @@ declare global {
   interface Window {
     /** Convenience hook for `injectJavaScript`: `window.KeepSpaceViewer.receive(raw)`. */
     KeepSpaceViewer?: { receive(raw: string | object): void; version: string; inspect(): ViewerInspection };
-    __ksStreamStart?: (totalBytes: number) => boolean;
-    __ksStreamChunk?: (base64Slice: string) => number;
+    __ksStreamStart?: (totalBytes: number, requestId?: string) => boolean;
+    __ksStreamChunk?: (base64Slice: string, requestId?: string) => number;
     __ksStreamFinish?: (loadSpaceMsg: string | object) => Promise<boolean>;
-    __ksStreamAbort?: () => void;
+    __ksStreamAbort?: (requestId?: string) => void;
     __ksSetSway?: (enabled: boolean) => boolean;
     /** Disposes the WebGL2 engine and releases GPU context immediately before WebView unmount. */
     __ksDispose?: () => void;
@@ -48,6 +48,8 @@ export class ChunkedReceiver {
   private length = 0;
   /** Base64 chars left over when a slice length is not a multiple of 4. */
   private carry = "";
+  private expected = 0;
+  private owner?: string;
 
   get active(): boolean {
     return this.buf !== null;
@@ -57,10 +59,17 @@ export class ChunkedReceiver {
     return this.length;
   }
 
-  start(totalBytes: number): void {
+  owns(requestId?: string): boolean {
+    return this.active && this.owner === requestId;
+  }
+
+  start(totalBytes: number, requestId?: string): void {
+    if (requestId && (!Number.isSafeInteger(totalBytes) || totalBytes <= 0)) throw new Error("Invalid stream size");
     const size = Number.isFinite(totalBytes) && totalBytes > 0 ? Math.floor(totalBytes) : 1 << 20;
     if (size > inputLimit()) throw new Error("Mobile model too large");
     this.buf = new Uint8Array(size);
+    this.owner = requestId;
+    this.expected = requestId ? size : 0;
     this.length = 0;
     this.carry = "";
   }
@@ -92,6 +101,7 @@ export class ChunkedReceiver {
       this.length = decodeBase64QuantumInto(padded, this.buf, this.length);
       this.carry = "";
     }
+    if (this.expected && this.length !== this.expected) throw new Error("Incomplete model stream");
     const out = this.length === this.buf.byteLength ? this.buf : this.buf.subarray(0, this.length);
     this.reset();
     return out;
@@ -99,6 +109,8 @@ export class ChunkedReceiver {
 
   reset(): void {
     this.buf = null;
+    this.owner = undefined;
+    this.expected = 0;
     this.length = 0;
     this.carry = "";
   }
@@ -106,6 +118,7 @@ export class ChunkedReceiver {
   private ensure(size: number): void {
     const buf = this.buf!;
     if (size <= buf.byteLength) return;
+    if (this.expected) throw new Error("Model stream exceeds declared size");
     if (size > inputLimit()) throw new Error("Mobile model too large");
     const grown = new Uint8Array(Math.min(inputLimit(),Math.max(size, buf.byteLength * 2)));
     grown.set(buf.subarray(0, this.length));
@@ -133,7 +146,7 @@ export function startEmbed(root: HTMLElement): void {
   };
 
   let pendingSpaceId = "";
-  let requestId = "";
+  let activeRequestId: string | undefined;
   let hideTimer = 0;
   // Declared before `new ViewerEngine` to avoid TDZ crash when WebGL2 is unavailable synchronously.
   let bridge: HostBridge | null = null;
@@ -148,7 +161,8 @@ export function startEmbed(root: HTMLElement): void {
       loader.classList.remove("is-indeterminate");
       bar.style.transform = "scaleX(0.04)";
     },
-    onLoadProgress: (f, loaded, total) => {
+    onLoadProgress: (f, loaded, total, requestId) => {
+      if (requestId !== activeRequestId) return;
       const clamped = f === null ? null : Math.max(0, Math.min(1, f));
       loader.classList.toggle("is-indeterminate", clamped === null);
       if (clamped !== null) bar.style.transform = `scaleX(${Math.max(0.04, clamped * 0.9)})`;
@@ -163,9 +177,13 @@ export function startEmbed(root: HTMLElement): void {
       });
     },
     onLoaded: info => {
+      const { requestId } = info;
+      if (requestId !== activeRequestId) return;
       if (requestId) bridge?.post("MODEL_LOADED",{spaceId:info.spaceId, requestId});
     },
     onFirstFrame: info => {
+      const { requestId } = info;
+      if (requestId !== activeRequestId) return;
       loader.classList.remove("is-indeterminate");
       bar.style.transform = "scaleX(1)";
       window.clearTimeout(hideTimer);
@@ -179,7 +197,8 @@ export function startEmbed(root: HTMLElement): void {
     onSwayChange: (on) => postHost({ ks_host: "sway", ok: true, on }),
     onPinPlaced: (position, screenPoint) => bridge?.post("PIN_PLACED", { spaceId: activeSpaceId(), position, screenPoint }),
     onPinSelected: (pin) => bridge?.post("PIN_SELECTED", { spaceId: activeSpaceId(), pinId: pin.id, pin }),
-    onError: (code, message, recoverable) => {
+    onError: (code, message, recoverable, requestId) => {
+      if (requestId && requestId !== activeRequestId) return;
       if (code === "ERR_LOAD_FAILED") {
         window.clearTimeout(hideTimer);
         hideTimer = 0;
@@ -191,13 +210,20 @@ export function startEmbed(root: HTMLElement): void {
   });
 
   const stream = new ChunkedReceiver();
+  let streamUpdate: LoadSpacePayload | null = null;
 
   const handle = (msg: HostToViewerMessage): void => {
     switch (msg.type) {
       case "LOAD_SPACE":
+        if (msg.payload.requestId && stream.owns(msg.payload.requestId) && !msg.payload.splatBase64) {
+          // New pins for this model must not discard the partially received bytes.
+          streamUpdate = msg.payload;
+          break;
+        }
         stream.reset();
+        streamUpdate = null;
         pendingSpaceId = msg.payload.spaceId;
-        requestId = msg.payload.requestId ?? "";
+        activeRequestId = msg.payload.requestId;
         void engine.loadSpace(msg.payload);
         break;
       case "TOGGLE_AUDIO":
@@ -244,25 +270,33 @@ export function startEmbed(root: HTMLElement): void {
 
   const streamError = (message: string): Error => {
     stream.reset();
+    streamUpdate = null;
     bridge?.post("ERROR", { code: "ERR_INVALID_MESSAGE", message, recoverable: true });
     return new Error(message);
   };
-  window.__ksStreamStart = (totalBytes) => {
+  window.__ksStreamStart = (totalBytes, requestId) => {
+    if (requestId && activeRequestId && requestId !== activeRequestId) return false;
     try {
-      stream.start(totalBytes);
+      stream.start(totalBytes, requestId);
+      streamUpdate = null;
       return true;
     } catch (err) {
       throw streamError(`__ksStreamStart: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-  window.__ksStreamChunk = (slice) => {
+  window.__ksStreamChunk = (slice, requestId) => {
+    if (stream.active && !stream.owns(requestId)) return -1;
     try {
       return stream.push(String(slice));
     } catch (err) {
       throw streamError(`__ksStreamChunk: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-  window.__ksStreamAbort = () => stream.reset();
+  window.__ksStreamAbort = (requestId) => {
+    if (!stream.owns(requestId)) return;
+    stream.reset();
+    streamUpdate = null;
+  };
   window.__ksStreamFinish = async (loadSpaceMsg) => {
     if (!stream.active) throw streamError("__ksStreamFinish called before __ksStreamStart");
     let raw: unknown = loadSpaceMsg;
@@ -283,6 +317,12 @@ export function startEmbed(root: HTMLElement): void {
     const parsed = parseHostMessage({ ...envelope, payload });
     if (!parsed.ok) throw streamError(`__ksStreamFinish: ${parsed.reason}`);
     if (parsed.message.type !== "LOAD_SPACE") throw streamError("__ksStreamFinish expects a LOAD_SPACE message");
+    const target = parsed.message.payload;
+    if (!stream.owns() && !stream.owns(target.requestId)) return false;
+    const latest = streamUpdate && streamUpdate.spaceId === target.spaceId &&
+      streamUpdate.splatUrl === target.splatUrl && streamUpdate.coordinateFrame === target.coordinateFrame
+      ? streamUpdate : target;
+    streamUpdate = null;
     let bytes: Uint8Array;
     try {
       bytes = stream.finish();
@@ -290,9 +330,9 @@ export function startEmbed(root: HTMLElement): void {
       throw streamError(`__ksStreamFinish: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (bytes.byteLength === 0) throw streamError("__ksStreamFinish: no bytes received");
-    pendingSpaceId = parsed.message.payload.spaceId;
-    requestId = parsed.message.payload.requestId ?? "";
-    await engine.loadSpace({ ...parsed.message.payload, splatBytes: bytes }, { rethrow: true });
+    pendingSpaceId = latest.spaceId;
+    activeRequestId = latest.requestId;
+    await engine.loadSpace({ ...latest, splatBytes: bytes }, { rethrow: true });
     return true;
   };
 

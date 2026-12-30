@@ -486,6 +486,12 @@ export class ApiClient {
     if (signal) opts.signal = signal;
     return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`, opts);
   }
+  uploadReceipt(uploadId: string, signal?: AbortSignal): Promise<UploadCompleteResponse> {
+    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}/receipt`, { signal, timeoutMs: 120_000 });
+  }
+  cancelUpload(uploadId: string): Promise<{ upload_id: string; cancelled: boolean }> {
+    return this.request(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE", timeoutMs: 3_000 });
+  }
   uploadChunk(
     uploadId: string,
     index: number,

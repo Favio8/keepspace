@@ -14,7 +14,7 @@ import { deviceBudget } from "./splat/splatData";
 import { stripVaultSig } from "../api/hmac";
 import type { CameraPose, LoadSpacePayload, MemoryPin, Vec3, ViewerErrorCode, ViewerMode } from "../bridge/protocol";
 import { AudioController } from "./audioController";
-import { CameraRig, poseIsUsable } from "./cameraRig";
+import { CameraRig, cameraForPose, openingPose, poseIsUsable } from "./cameraRig";
 import { TapDetector } from "./interaction";
 import { clamp, V3 } from "./math";
 import { buildPickIndex, pickSplat } from "./picking";
@@ -25,6 +25,7 @@ import { isAbortError, loadSplatSource, type SplatSource } from "./splat/loadSpl
 
 export interface LoadedInfo {
   spaceId: string;
+  requestId?: string;
   count: number;
   format: string;
   bytes: number;
@@ -34,13 +35,13 @@ export interface LoadedInfo {
 
 export interface ViewerEvents {
   onLoadStart?(spaceId: string): void;
-  onLoadProgress?(fraction: number | null, loaded?: number, total?: number | null): void;
+  onLoadProgress?(fraction: number | null, loaded?: number, total?: number | null, requestId?: string): void;
   onLoaded?(info: LoadedInfo): void;
   onFirstFrame?(info: LoadedInfo): void;
   onClear?(): void;
   onPinPlaced?(position: Vec3, screenPoint: { x: number; y: number }): void;
   onPinSelected?(pin: MemoryPin): void;
-  onError?(code: ViewerErrorCode, message: string, recoverable: boolean): void;
+  onError?(code: ViewerErrorCode, message: string, recoverable: boolean, requestId?: string): void;
   onModeChange?(mode: ViewerMode): void;
   onAudioChange?(available: boolean, playing: boolean): void;
   /** Volumetric sway switched on / off (API call, pin mode or user input). */
@@ -52,6 +53,7 @@ export interface ViewerEvents {
  * assembled by the chunked `__ksStream*` receiver (never part of the bridge wire format).
  */
 export type LoadSpaceRequest = LoadSpacePayload & { splatBytes?: Uint8Array; coordinateFrame?: string | null };
+type SceneAudio = Pick<LoadSpacePayload, "spaceId" | "ambientAudioUrl" | "ambientAudioBase64" | "autoPlayAudio">;
 
 interface DisjointTimerQueryExt {
   TIME_ELAPSED_EXT: number;
@@ -63,10 +65,12 @@ const OCCLUSION_MAX_SPLATS = 3_000_000;
 const OCCLUSION_PINS_PER_FRAME = 2;
 const OCCLUSION_SETTLE_MS = 220;
 const RESIZE_DEBOUNCE_MS = 120;
-const DRS_STEPS = [2, 1.75, 1.5, 1.25] as const;
+/** Scale from this device's actual ceiling, including pixel-capped tablets and 1x phones. */
+export const resolutionSteps = (top: number): readonly number[] => [top, top * 0.875, top * 0.75, top * 0.625];
 const DRS_SLOW_MS = 22;
 const DRS_FAST_MS = 14;
 const DRS_FRAMES = 3;
+const DRS_RECOVERY_FRAMES = 12;
 const DRS_EMA = 0.25;
 const DRS_NOMINAL_MS = 1000 / 60;
 const DRS_MAX_SAMPLE_MS = 250;
@@ -104,12 +108,13 @@ export class ViewerEngine {
   /** Currently mounted mesh identity (only updated once a load finishes). */
   private loaded: { spaceId: string; splatUrl: string; info: LoadedInfo } | null = null;
   /** Identity of an in-flight download/decode, kept separate from `loaded`. */
-  private inFlightTarget: { spaceId: string; splatUrl: string; freshBinary: boolean } | null = null;
+  private inFlightTarget: { spaceId: string; splatUrl: string; frame: string | null } | null = null;
   private pendingPayload: LoadSpaceRequest | null = null;
   private awaitingFrame: SplatMesh | null = null;
   private currentFrame?: string | null;
   private initialCamera: CameraPose | null = null;
   private audioKey: string | null = null;
+  private pendingAudio: SceneAudio | null = null;
   private _mode: ViewerMode = "orbit";
   private loadToken = 0;
   private loadAbort: AbortController | null = null;
@@ -119,13 +124,13 @@ export class ViewerEngine {
   private resizeTimer = 0;
   private occlusionTimer = 0;
   private drsRestoreTimer = 0;
-  private sortWaitTimer = 0;
   private pickIndexTimer = 0;
   private pendingPickIndex = false;
   private sized = false;
   /** Pixel ratio currently applied to rendering, and the full-quality target. */
   private ratio = 1;
   private maxRatio = 1;
+  private ladder = resolutionSteps(1);
   /** Smoothed GPU or frame interval (ms). */
   private frameMs = DRS_NOMINAL_MS;
   private lastFrameAt = 0;
@@ -216,7 +221,13 @@ export class ViewerEngine {
       onDoubleTap: (x, y) => this.handleDoubleTap(x, y),
     });
     this.audio.onStateChange = (playing) => this.events.onAudioChange?.(this.audio.available, playing);
-    this.audio.onError = (msg) => this.events.onError?.("ERR_AUDIO_PLAYBACK", msg, true);
+    this.audio.onError = (msg) => {
+      if (!this.audio.available) {
+        this.audioKey = null;
+        this.events.onAudioChange?.(false, false);
+      }
+      this.events.onError?.("ERR_AUDIO_PLAYBACK", msg, true);
+    };
     if (canvas) {
       canvas.addEventListener("webglcontextlost", this.onContextLost);
       canvas.addEventListener("webglcontextrestored", this.onContextRestoredListener);
@@ -272,172 +283,178 @@ export class ViewerEngine {
   }
 
   async loadSpace(p: LoadSpaceRequest, opts: { keepView?: boolean; rethrow?: boolean } = {}): Promise<void> {
-    const freshBinary = Boolean(p.splatBase64) || Boolean(p.splatBytes);
-    const splatKey = stripVaultSig(p.splatUrl);
-    const sameLoaded = this.mesh !== null && this.loaded?.spaceId === p.spaceId && stripVaultSig(this.loaded.splatUrl) === splatKey && !freshBinary;
-    const sameInFlight = this.inFlightTarget !== null && this.inFlightTarget.spaceId === p.spaceId && stripVaultSig(this.inFlightTarget.splatUrl) === splatKey && !freshBinary && !this.inFlightTarget.freshBinary;
-    const hotSwap = opts.keepView === true && this.mesh !== null && this.loaded?.spaceId === p.spaceId;
-    if (!hotSwap || sameLoaded) {
-      this.initialCamera = p.initialCamera;
-      this.setPins(p.pins);
-      if (!sameLoaded) this.pins.setDraft(null);
-    }
-    const hasAudioSource = Boolean(p.ambientAudioUrl || p.ambientAudioBase64);
-    const audioKey = `${p.spaceId}|${stripVaultSig(p.ambientAudioUrl)}|${p.ambientAudioBase64 ? p.ambientAudioBase64.length : 0}`;
-    if (audioKey !== this.audioKey) {
-      this.audioKey = audioKey;
-      void this.loadAudio(p, audioKey, hasAudioSource);
-    }
-    if (sameLoaded) {
-      if (this.inFlightTarget) {
-        this.loadToken++;
-        this.loadAbort?.abort();
-        this.loadAbort = null;
-        this.inFlightTarget = null;
-        // Clear any loading spinner triggered by the aborted in-flight space.
-        if (this.loaded) this.events.onLoaded?.(this.loaded.info);
-      }
-      if (poseIsUsable(p.initialCamera, this.mesh!.data.bounds)) this.extendReference(p.initialCamera);
-      return;
-    }
-    if (sameInFlight) {
+    if (this.disposed) return;
+    const binary = Boolean(p.splatBase64 || p.splatBytes);
+    const splatUrl = stripVaultSig(p.splatUrl);
+    const frame = p.coordinateFrame ?? null;
+    const pending = this.inFlightTarget;
+    if (!binary && pending?.spaceId === p.spaceId && pending.splatUrl === splatUrl && pending.frame === frame) {
+      // Pin/audio updates can arrive while a transferred byte buffer is being
+      // decoded. Keep that decode alive and apply the newest metadata at commit.
       this.pendingPayload = p;
       return;
     }
-    this.pendingPayload = p;
+    if (!binary && this.mesh && this.loaded?.spaceId === p.spaceId &&
+        this.loaded.splatUrl === splatUrl && frame === (this.currentFrame ?? null)) {
+      if (pending) {
+        this.loadToken++;
+        this.loadAbort?.abort();
+        this.loadAbort = null;
+        this.inFlightTarget = this.pendingPayload = null;
+      }
+      this.initialCamera = p.initialCamera;
+      this.setPins(p.pins);
+      if (poseIsUsable(p.initialCamera, this.mesh.data.bounds)) this.extendReference(p.initialCamera);
+      if (this.awaitingFrame) this.queueAudio(p);
+      else this.syncAudio(p);
+      // Restore a previously mounted generation after a failed/cancelled swap.
+      // A new host request for cached geometry deserves its own completion.
+      const info = this.loaded.info;
+      if (pending || !p.requestId || p.requestId !== info.requestId) {
+        this.loaded.info = { ...info, requestId: p.requestId };
+        this.events.onLoaded?.(this.loaded.info);
+        if (!this.awaitingFrame && !this.contextLost) this.events.onFirstFrame?.(this.loaded.info);
+      }
+      return;
+    }
 
     const token = ++this.loadToken;
     this.loadAbort?.abort();
     const abort = new AbortController();
     this.loadAbort = abort;
     const started = performance.now();
-    this.inFlightTarget = { spaceId: p.spaceId, splatUrl: splatKey, freshBinary };
+    this.inFlightTarget = { spaceId: p.spaceId, splatUrl, frame };
+    this.pendingPayload = p;
+    const hotSwap = opts.keepView === true && this.mesh !== null && this.loaded?.spaceId === p.spaceId;
+    const resetView = !hotSwap || frame !== (this.currentFrame ?? null);
     if (!hotSwap) {
       this.disposeMesh();
       this.loaded = null;
+      this.initialCamera = null;
+      this.setPins([]);
+      this.pins.setDraft(null);
+      this.audioKey = null;
+      this.audio.clear();
+      this.events.onAudioChange?.(false, false);
       this.rig.clearSceneBounds();
-      if (poseIsUsable(p.initialCamera, null)) this.rig.setPose(p.initialCamera);
     }
-    const resetView = !hotSwap || p.coordinateFrame !== this.currentFrame;
     this.events.onLoadStart?.(p.spaceId);
+    let staged: SplatMesh | null = null;
     try {
+      const gl = this.gl;
+      if (!gl) throw new Error("WebGL2 is not available on this device");
       const source: SplatSource = { url: p.splatUrl };
       if (p.splatBytes) source.bytes = p.splatBytes;
       else if (p.splatBase64) source.base64 = p.splatBase64;
       if (p.splatFormat) source.format = p.splatFormat;
       const { data, format, bytes } = await loadSplatSource(
         source,
-        (loaded, total) => token === this.loadToken && this.events.onLoadProgress?.(total ? loaded / total : null, loaded, total),
+        (loaded, total) => {
+          if (token === this.loadToken) {
+            this.events.onLoadProgress?.(total ? loaded / total : null, loaded, total, this.pendingPayload?.requestId);
+          }
+        },
         abort.signal,
       );
       if (token !== this.loadToken) return;
-      if (!this.gl) throw new Error("WebGL2 is not available on this device");
-      const mesh = new SplatMesh(this.gl, data, this.maxTextureSize);
+      if (gl.isContextLost()) throw new Error("图形上下文暂不可用");
+      // Errors from an earlier draw do not belong to the candidate. Drain only
+      // before allocation, so allocation/upload errors stay visible to validation.
+      for (let n = 0; n < 8 && gl.getError() !== gl.NO_ERROR; n++) { /* previous errors */ }
+      const mesh = staged = new SplatMesh(gl, data, this.maxTextureSize);
+      if (gl.getError() !== gl.NO_ERROR) throw new Error("模型纹理上传失败，请尝试更小的模型");
+      const pose = openingPose(this.pendingPayload.initialCamera, data.bounds);
       if (hotSwap) {
-        try {
-          mesh.prepare(this.rig.camera);
-          if (!mesh.hasSorted) await new Promise<void>((resolve) => {
+        // Camera coordinates are part of the generation. Sorting a new frame
+        // from the old viewpoint can cull every splat before the validation draw.
+        const camera = resetView
+          ? cameraForPose(pose, data.bounds, this.rig.camera.aspect)
+          : this.rig.camera;
+        mesh.prepare(camera);
+        if (!mesh.hasSorted) {
+          await new Promise<void>((resolve) => {
             const done = () => {
-              clearTimeout(timer);
               abort.signal.removeEventListener("abort", done);
+              mesh.onSortApplied = null;
               resolve();
             };
-            const timer = window.setTimeout(() => {
-              done();
-            }, 2500);
             abort.signal.addEventListener("abort", done, { once: true });
+            // The sorter's watchdog computes a synchronous order if the worker stalls.
             mesh.onSortApplied = done;
           });
-          if (token !== this.loadToken) { mesh.dispose(); return; }
-          if (!mesh.hasSorted || this.gl.isContextLost()) throw new Error("模型尚未就绪，保留原模型");
-          // Submit a validation draw with writes masked, retaining the previous mesh on a GPU error.
-          this.gl.colorMask(false, false, false, false);
-          try {
-            mesh.render(this.rig.camera, this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
-          } finally {
-            this.gl.colorMask(true, true, true, true);
-          }
-          if (this.gl.getError() !== this.gl.NO_ERROR) throw new Error("显存不足，保留原模型");
-        } catch (error) {
-          mesh.dispose();
-          throw error;
         }
+        if (token !== this.loadToken) return;
+        if (!mesh.hasSorted || gl.isContextLost()) throw new Error("模型尚未就绪，保留原模型");
+        gl.colorMask(false, false, false, false);
+        try {
+          if (!mesh.render(camera, gl.drawingBufferWidth, gl.drawingBufferHeight)) {
+            throw new Error("当前视角无法显示新模型，已保留原模型");
+          }
+        } finally {
+          gl.colorMask(true, true, true, true);
+        }
+        if (gl.getError() !== gl.NO_ERROR) throw new Error("新模型绘制失败，已保留原模型");
         this.disposeMesh();
-        const next = this.pendingPayload ?? p;
-        this.initialCamera = next.initialCamera;
-        this.setPins(next.pins);
-        this.pins.setDraft(null);
       }
+
+      const next = this.pendingPayload;
+      this.initialCamera = next.initialCamera;
+      this.pins.setDraft(null);
+      this.setPins(next.pins);
+      this.queueAudio(next);
       mesh.onSortApplied = () => {
-        if (this.mesh === mesh && this.pendingFade) {
+        if (this.mesh !== mesh) return;
+        if (this.pendingFade && mesh.hasSorted) {
           this.pendingFade = false;
-          window.clearTimeout(this.sortWaitTimer);
-          this.sortWaitTimer = 0;
           this.fade = { start: performance.now(), ms: 450 };
         }
         this.invalidate();
       };
       mesh.opacity = hotSwap ? 1 : 0;
       this.mesh = mesh;
+      staged = null;
       const info: LoadedInfo = {
-        spaceId: p.spaceId,
+        spaceId: next.spaceId,
+        requestId: next.requestId,
         count: data.count,
         format,
         bytes,
         sortMode: mesh.sortMode,
         loadMs: Math.round(performance.now() - started),
       };
-      this.loaded = { spaceId: p.spaceId, splatUrl: splatKey, info };
-
-      const pose = this.initialCamera && poseIsUsable(this.initialCamera, data.bounds)
-        ? this.initialCamera
-        : CameraRig.poseForBounds(data.bounds);
-      this.currentFrame = p.coordinateFrame;
+      this.loaded = { spaceId: next.spaceId, splatUrl, info };
+      this.currentFrame = frame;
       if (resetView) this.rig.setReferenceDistance(poseDistance(pose));
       this.rig.setSceneBounds(data.bounds);
       this.pins.sceneRadius = data.bounds.radius;
-      if (hotSwap && resetView) this.rig.setPose(pose);
+      if (resetView) this.rig.setPose(pose);
+      if (!hotSwap) this.rig.playIntro();
+      mesh.prepare(this.rig.camera);
       if (!hotSwap) {
-        this.rig.setPose(pose);
-        this.rig.playIntro();
-        // Kick off the initial sort right away so worker mode lands before fade-in (no unsorted flash).
-        mesh.prepare(this.rig.camera);
-        if (mesh.hasSorted) {
-          this.pendingFade = false;
-          this.fade = { start: performance.now(), ms: 450 };
-        } else {
-          this.pendingFade = true;
-          this.fade = null;
-          window.clearTimeout(this.sortWaitTimer);
-          this.sortWaitTimer = window.setTimeout(() => {
-            this.sortWaitTimer = 0;
-            if (this.mesh === mesh && this.pendingFade) {
-              this.pendingFade = false;
-              this.fade = { start: performance.now(), ms: 450 };
-              this.invalidate();
-            }
-          }, 250);
-        }
-      } else {
-        mesh.prepare(this.rig.camera);
+        this.pendingFade = !mesh.hasSorted;
+        this.fade = mesh.hasSorted ? { start: performance.now(), ms: 450 } : null;
       }
       this.markMoved();
-      // Defer pick-index warm-up until after the intro & fade finish (off the critical first-frame path).
       this.pendingPickIndex = this.pins.count > 0;
-      if (this.pendingPickIndex && !this.rig.introActive && !this.fade && !this.pendingFade) {
-        this.schedulePickIndex();
-      }
+      if (this.pendingPickIndex && !this.rig.introActive && !this.fade && !this.pendingFade) this.schedulePickIndex();
       this.awaitingFrame = mesh;
       this.events.onLoaded?.(info);
     } catch (err) {
       if (token !== this.loadToken || isAbortError(err)) return;
-      if (!hotSwap) this.loaded = null;
+      if (!hotSwap) {
+        this.disposeMesh();
+        this.loaded = null;
+      }
       const message = err instanceof Error ? err.message : String(err);
-      this.events.onError?.("ERR_LOAD_FAILED", message, true);
+      this.events.onError?.("ERR_LOAD_FAILED", message, this.webgl2, this.pendingPayload?.requestId);
       if (opts.rethrow) throw err;
     } finally {
+      staged?.dispose();
       if (this.loadAbort === abort) this.loadAbort = null;
-      if (token === this.loadToken) { this.inFlightTarget = null; this.pendingPayload = null; }
+      if (token === this.loadToken) {
+        this.inFlightTarget = null;
+        this.pendingPayload = null;
+      }
     }
   }
 
@@ -476,11 +493,28 @@ export class ViewerEngine {
     }, 0);
   }
 
-  private async loadAudio(p: LoadSpacePayload, key: string, hadSource: boolean): Promise<void> {
+  private queueAudio({ spaceId, ambientAudioUrl, ambientAudioBase64, autoPlayAudio }: SceneAudio): void {
+    // Do not keep a source model's base64 or detached bytes alive just for its soundtrack.
+    this.pendingAudio = { spaceId, ambientAudioUrl, ambientAudioBase64, autoPlayAudio };
+  }
+
+  private syncAudio(p: SceneAudio): void {
+    const key = `${p.spaceId}|${stripVaultSig(p.ambientAudioUrl)}|${p.ambientAudioBase64 ?? ""}`;
+    if (key === this.audioKey) return;
+    this.audioKey = key;
+    void this.loadAudio(p, key).catch((error: unknown) => {
+      if (key !== this.audioKey) return;
+      this.audioKey = null;
+      this.events.onAudioChange?.(false, false);
+      this.events.onError?.("ERR_AUDIO_PLAYBACK", String(error), true);
+    });
+  }
+
+  private async loadAudio(p: SceneAudio, key: string): Promise<void> {
     const ok = await this.audio.load({ url: p.ambientAudioUrl ?? null, base64: p.ambientAudioBase64 ?? null });
     if (key !== this.audioKey) return;
     // If loading an explicit audio source failed, reset audioKey so reloading the space retries.
-    if (!ok && hadSource) this.audioKey = null;
+    if (!ok && (p.ambientAudioUrl || p.ambientAudioBase64)) this.audioKey = null;
     this.events.onAudioChange?.(ok, false);
     if (ok && p.autoPlayAudio) await this.audio.toggle(false);
   }
@@ -531,8 +565,9 @@ export class ViewerEngine {
 
   resetCamera(): void {
     const bounds = this.mesh?.data.bounds ?? null;
-    if (this.initialCamera && poseIsUsable(this.initialCamera, bounds)) this.rig.setPose(this.initialCamera, true);
-    else if (bounds) this.rig.setPose(CameraRig.poseForBounds(bounds), true);
+    if (bounds) this.rig.setPose(this.initialCamera
+      ? openingPose(this.initialCamera, bounds)
+      : CameraRig.poseForBounds(bounds), true);
     this.invalidate();
   }
 
@@ -702,7 +737,9 @@ export class ViewerEngine {
     this.width = w;
     this.height = h;
     this.maxRatio = ratio;
-    if (this.ratio > this.maxRatio) this.ratio = this.maxRatio;
+    this.ladder = resolutionSteps(ratio);
+    this.ratio = ratio;
+    this.slowFrames = this.fastFrames = 0;
     this.rig.setAspect(w / h);
     window.clearTimeout(this.resizeTimer);
     if (!this.sized) this.applySize();
@@ -751,7 +788,7 @@ export class ViewerEngine {
 
   private updateResolution(now: number): void {
     if (!this.gl || this.contextLost) return;
-    const ladder = this.ratioLadder();
+    const ladder = this.ladder;
     let rung = ladder.findIndex((r) => r <= this.ratio + 1e-6);
     if (rung < 0) rung = 0;
     const settled = !this.rig.animating && now - this.lastMove >= DRS_SETTLE_MS;
@@ -769,7 +806,7 @@ export class ViewerEngine {
       if (++this.slowFrames >= DRS_FRAMES) next = Math.min(ladder.length - 1, rung + 1);
     } else if (this.frameMs < fastMs) {
       this.slowFrames = 0;
-      if (++this.fastFrames >= DRS_FRAMES) next = Math.max(0, rung - 1);
+      if (++this.fastFrames >= DRS_RECOVERY_FRAMES) next = Math.max(0, rung - 1);
     } else {
       this.slowFrames = this.fastFrames = 0;
     }
@@ -788,11 +825,6 @@ export class ViewerEngine {
     this.slowFrames = this.fastFrames = 0;
     this.frameMs = this.hasGpuTimer ? this.vsyncMs * 0.6 : this.vsyncMs;
     this.dirty = true;
-  }
-
-  private ratioLadder(): number[] {
-    const top = this.maxRatio;
-    return [top, ...DRS_STEPS.filter((s) => s < top - 1e-6)];
   }
 
   private sampleFrame(now: number): void {
@@ -845,10 +877,10 @@ export class ViewerEngine {
         if (query) this.gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
       }
 
+      let drewModel = false;
       const draw = (renderW: number, renderH: number): void => {
-        // Hold drawing while waiting for the first worker sort on a fresh fade-in (zero unsorted flash).
-        if (mesh && (!this.pendingFade || mesh.hasSorted)) {
-          mesh.render(this.rig.camera, renderW, renderH);
+        if (mesh && mesh.hasSorted && !this.pendingFade) {
+          drewModel = mesh.render(this.rig.camera, renderW, renderH);
         }
       };
       if (this.hdr) this.hdr.render(draw, drsScale);
@@ -865,11 +897,19 @@ export class ViewerEngine {
         this.gl.endQuery(ext.TIME_ELAPSED_EXT);
         this.timerQueries.push(query);
       }
-      if (mesh && this.awaitingFrame === mesh && this.loaded && !this.pendingFade &&
-          mesh.hasSorted && mesh.opacity > 0 && mesh.visibleCount > 0 && !this.gl.isContextLost()) {
+      if (mesh && this.awaitingFrame === mesh && this.loaded && drewModel &&
+          mesh.opacity >= 1 / 255 && !this.gl.isContextLost()) {
         this.awaitingFrame = null;
-        if (this.gl.getError() === this.gl.NO_ERROR) this.events.onFirstFrame?.(this.loaded.info);
-        else this.events.onError?.("ERR_LOAD_FAILED","首帧绘制失败，请降低模型精度",true);
+        const info = this.loaded.info;
+        if (this.gl.getError() === this.gl.NO_ERROR) {
+          if (this.pendingAudio) this.syncAudio(this.pendingAudio);
+          this.pendingAudio = null;
+          this.events.onFirstFrame?.(info);
+        } else {
+          this.disposeMesh();
+          this.loaded = null;
+          this.events.onError?.("ERR_LOAD_FAILED", "首帧绘制失败，请降低模型精度", true, info.requestId);
+        }
       }
       this.pins.update(this.rig.camera, this.width, this.height);
     } else {
@@ -947,9 +987,9 @@ export class ViewerEngine {
     this.occlusionQueue = null;
     window.clearTimeout(this.pickIndexTimer);
     this.pickIndexTimer = 0;
-    window.clearTimeout(this.sortWaitTimer);
-    this.sortWaitTimer = 0;
+    this.fade = null;
     this.pendingFade = false;
+    this.pendingAudio = null;
     if (!this.mesh) return;
     this.mesh.dispose();
     this.mesh = null;
@@ -963,7 +1003,6 @@ export class ViewerEngine {
     window.clearTimeout(this.resizeTimer);
     window.clearTimeout(this.occlusionTimer);
     window.clearTimeout(this.drsRestoreTimer);
-    window.clearTimeout(this.sortWaitTimer);
     window.clearTimeout(this.pickIndexTimer);
     document.removeEventListener("visibilitychange", this.onVisibility);
     if (this.canvas) {
@@ -973,6 +1012,7 @@ export class ViewerEngine {
     this.loadToken++;
     this.loadAbort?.abort();
     this.loadAbort = null;
+    this.audioKey = null;
     this.resizeObs.disconnect();
     this.taps.dispose();
     this.disposeMesh();

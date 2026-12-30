@@ -6,7 +6,7 @@
  */
 import { ApiError, type ApiClient } from "./client";
 import { createIncrementalSha256, sha256Hex } from "./sha256";
-import type { UploadCompleteResponse, UploadInitRequest } from "./types";
+import type { EngineName, UploadCompleteResponse, UploadInitRequest } from "./types";
 
 export const CHUNK_SIZE = 5 * 1024 * 1024;
 const MAX_ATTEMPTS = 6;
@@ -26,6 +26,27 @@ export interface UploadProgress {
 
 export type UploadMeta = Omit<UploadInitRequest, "filename" | "total_size" | "chunk_size" | "sha256">;
 
+export function uploadConfirmation(result: UploadCompleteResponse, engine?: EngineName | null) {
+  const demo = engine === "mock";
+  if (!result.archived || result.status === "UNAVAILABLE") {
+    return { warning: true, message: "无法确认电脑上的原片，请保留本地视频并检查节点" };
+  }
+  switch (result.status) {
+    case "QUEUED":
+      return { warning: false, message: demo ? "原片已保存，演示任务正在排队" : "原片已保存，重建任务正在排队" };
+    case "EXTRACTING": case "SFM": case "TRAINING": case "EXPORTING":
+      return { warning: false, message: demo ? "原片已保存，正在生成演示模型" : "原片已保存，重建正在进行中" };
+    case "COMPLETED":
+      return { warning: false, message: demo ? "原片已保存，演示模型已发布" : "原片已保存，空间已发布" };
+    case "FAILED": case "CANCELLED": case "RECOVERY_REQUIRED": {
+      const state = result.status === "FAILED" ? "任务失败" : result.status === "CANCELLED" ? "任务已取消" : "没有运行中的任务";
+      return { warning: true, message: `原片已保存，${state}。可在「待恢复原片」中重试` };
+    }
+    default:
+      return { warning: true, message: "原片已保存，暂时无法确认重建状态" };
+  }
+}
+
 export async function resumeKey(node: string, f: File, meta: UploadMeta): Promise<string> {
   const hash = await createIncrementalSha256();
   hash.update(new TextEncoder().encode(JSON.stringify([node, f.name, f.size, f.lastModified, meta])).buffer as ArrayBuffer);
@@ -34,12 +55,23 @@ export async function resumeKey(node: string, f: File, meta: UploadMeta): Promis
   return "keepspace.upload.v2:" + hash.hex();
 }
 
-function safeStorage(): Storage | null {
+function savedSession(key: string): string | null {
   try {
-    return window.localStorage;
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
+}
+
+function rememberSession(key: string, id: string): void {
+  try { window.localStorage.setItem(key, id); }
+  catch { /* A full or disabled storage area should not abort a live transfer. */ }
+}
+
+function forgetSession(key: string, id: string): void {
+  try {
+    if (savedSession(key) === id) window.localStorage.removeItem(key);
+  } catch { /* A later replay is idempotent. */ }
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -61,6 +93,7 @@ export class ChunkedUpload {
   private readonly ctrl = new AbortController();
   private progress: UploadProgress;
   private key = "";
+  private discardOnCancel = false;
   private readonly target: string;
   private readonly origin: string;
 
@@ -82,7 +115,8 @@ export class ChunkedUpload {
     };
   }
 
-  cancel(): void {
+  cancel(discardPartial = false): void {
+    this.discardOnCancel ||= discardPartial;
     this.ctrl.abort();
     this.emit({ phase: "cancelled", message: "已取消上传" });
   }
@@ -95,6 +129,7 @@ export class ChunkedUpload {
   private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
+        if (this.ctrl.signal.aborted) throw new ApiError(0, "ERR_ABORTED", "Upload cancelled");
         if (this.target !== (this.api.nodeId ?? this.api.baseUrl) || this.origin !== this.api.baseUrl) throw new Error("已切换节点，上传已暂停");
         const out = await fn();
         if (this.progress.phase === "paused") this.emit({ phase: "uploading", message: "" });
@@ -109,21 +144,22 @@ export class ChunkedUpload {
     }
   }
 
-  private async openSession(): Promise<{ uploadId: string; chunkSize: number; total: number; have: Set<number>; warnings: string[] }> {
+  private async openSession(): Promise<{ uploadId: string; chunkSize: number; total: number; have: Set<number>; warnings: string[]; committed: boolean }> {
     const key = this.key;
-    const storage = safeStorage();
-    const saved = storage?.getItem(key);
+    const saved = savedSession(key);
     if (saved) {
       try {
         const s = await this.api.uploadStatus(saved, this.ctrl.signal);
+        if (s.upload_id !== saved) throw new Error("无法确认原上传会话，请保留视频并检查节点");
         if ((s.status === "uploading" || s.status === "completed") && s.total_size === this.file.size) {
-          return { uploadId: s.upload_id, chunkSize: s.chunk_size, total: s.total_chunks, have: new Set(s.received_chunks), warnings: [] };
+          return { uploadId: s.upload_id, chunkSize: s.chunk_size, total: s.total_chunks,
+            have: new Set(s.received_chunks), warnings: [], committed: s.status === "completed" };
         }
       } catch (err) {
         if (this.ctrl.signal.aborted) throw err;
         if (!(err instanceof ApiError) || ![404, 410].includes(err.status)) throw err;
       }
-      storage?.removeItem(key);
+      forgetSession(key, saved);
     }
     const init = await this.api.uploadInit(
       {
@@ -135,15 +171,24 @@ export class ChunkedUpload {
       },
       this.ctrl.signal,
     );
-    storage?.setItem(key, init.upload_id);
-    return { uploadId: init.upload_id, chunkSize: init.chunk_size, total: init.total_chunks, have: new Set(init.received_chunks), warnings: init.warnings };
+    rememberSession(key, init.upload_id);
+    return { uploadId: init.upload_id, chunkSize: init.chunk_size, total: init.total_chunks,
+      have: new Set(init.received_chunks), warnings: init.warnings, committed: false };
   }
 
   async start(): Promise<UploadCompleteResponse> {
+    let unfinished: string | null = null;
+    let sessionId: string | null = null;
     try {
       this.key = await resumeKey(this.target, this.file, this.meta);
       const session = await this.withRetry(() => this.openSession());
-      const { uploadId, chunkSize, total, have } = session;
+      const { uploadId, chunkSize, total, have, committed } = session;
+      if (!uploadId || !Number.isSafeInteger(chunkSize) || chunkSize < 1024 || chunkSize > 20 * 1024 * 1024 ||
+          total !== Math.ceil(this.file.size / chunkSize) || [...have].some(i => !Number.isSafeInteger(i) || i < 0 || i >= total)) {
+        throw new Error("分片信息不一致，请检查电脑节点后重试");
+      }
+      sessionId = uploadId;
+      if (!committed) unfinished = uploadId;
       const resumed = have.size > 0;
       this.emit({ phase: "uploading", totalChunks: total, resumed, warnings: session.warnings });
       const fileHash = await createIncrementalSha256();
@@ -153,27 +198,53 @@ export class ChunkedUpload {
         const start = i * chunkSize;
         const buf = await this.file.slice(start, Math.min(this.file.size, start + chunkSize)).arrayBuffer();
         fileHash.update(buf);
-        if (!have.has(i)) {
+        if (!committed && !have.has(i)) {
           const chunkHash = await sha256Hex(buf);
           await this.withRetry(() => this.api.uploadChunk(uploadId, i, buf, chunkHash, this.ctrl.signal));
         }
         sent += buf.byteLength;
         this.emit({ sentBytes: sent, chunk: i + 1 });
       }
+      if (this.ctrl.signal.aborted) throw new ApiError(0, "ERR_ABORTED", "Upload cancelled");
+      unfinished = null;
       this.emit({ phase: "finalizing", message: "校验并合并分片…" });
       const digest = fileHash.hex();
-      const done = await this.withRetry(() => this.api.uploadComplete(uploadId, digest, this.ctrl.signal));
-      if (done?.archived !== true || done.upload_id !== uploadId || done.sha256 !== digest ||
-          !done.job_id || !done.space_id || this.target !== (this.api.nodeId ?? this.api.baseUrl)) {
+      const done = await this.withRetry(async () => {
+        if (committed) {
+          try {
+            return await this.api.uploadReceipt(uploadId, this.ctrl.signal);
+          } catch (e) {
+            // Preview 2 exposes only the idempotent completion endpoint.
+            if (!(e instanceof ApiError) || ![404, 405].includes(e.status)) throw e;
+          }
+        }
+        return this.api.uploadComplete(uploadId, digest, this.ctrl.signal);
+      });
+      if (done?.upload_id !== uploadId || done.sha256 !== digest || !done.job_id || !done.space_id ||
+          this.target !== (this.api.nodeId ?? this.api.baseUrl) || this.origin !== this.api.baseUrl) {
         throw new Error("电脑尚未确认原片归档。请保留原片，检查节点后重试。");
       }
-      safeStorage()?.removeItem(this.key);
-      this.emit({ phase: "done", message: "上传完成，已加入重建队列" });
+      const confirmation = uploadConfirmation(done, this.meta.engine);
+      if (done.archived !== true || done.status === "UNAVAILABLE") {
+        // A matching, explicitly closed receipt cannot accept chunks ever again.
+        // Never automatically re-upload if the response was merely incomplete.
+        if (done.status === "UNAVAILABLE" && done.archived === false) forgetSession(this.key, uploadId);
+        throw new Error(confirmation.message);
+      }
+      forgetSession(this.key, uploadId);
+      this.emit({ phase: "done", message: confirmation.message });
       return done;
     } catch (err) {
-      if (err instanceof ApiError && err.code === "ERR_CHECKSUM_MISMATCH") safeStorage()?.removeItem(this.key);
+      if (sessionId && err instanceof ApiError && err.code === "ERR_CHECKSUM_MISMATCH") forgetSession(this.key, sessionId);
       if (this.ctrl.signal.aborted) {
         this.emit({ phase: "cancelled", message: "已取消上传" });
+        if (unfinished && this.discardOnCancel && this.origin === this.api.baseUrl &&
+            this.target === (this.api.nodeId ?? this.api.baseUrl)) {
+          try {
+            const reply = await this.api.cancelUpload(unfinished);
+            if (reply.cancelled === true && reply.upload_id === unfinished) forgetSession(this.key, unfinished);
+          } catch { /* Offline, old Worker, or already archived. Keep the receipt for recovery. */ }
+        }
       } else {
         const msg = err instanceof ApiError ? `${err.code}: ${err.message}` : String(err);
         this.emit({ phase: "error", message: msg });
@@ -203,7 +274,8 @@ export function probeVideoDuration(file: File): Promise<number | null> {
     };
     v.preload = "metadata";
     v.muted = true;
-    v.onloadedmetadata = () => done(Number.isFinite(v.duration) ? Math.round(v.duration * 10) / 10 : null);
+    // Reject oversize containers locally, even at 180.01 s. Round only in the label.
+    v.onloadedmetadata = () => done(Number.isFinite(v.duration) ? v.duration : null);
     v.onerror = () => done(null);
     timer = window.setTimeout(() => done(null), 4000);
     v.src = url;

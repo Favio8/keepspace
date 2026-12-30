@@ -21,23 +21,31 @@
  *    (lands exactly, pointer cancels, reduced motion skips), `__ksSetSway` sway (bounded figure-8,
  *    drag / pin mode stop it), console O / P / 画面调节 + 1440–820 px layouts, JobQueue STEP / PSNR
  *    telemetry and the ERR_SFM_LOW_REGISTRATION recovery hint.
- * Screenshots land in .verify/. Set CHROME_PATH to override the browser.
+ * Screenshots land in .verify/ (or a fresh repository tmp/ folder with
+ * KS_VERIFY_TMP=1). Set CHROME_PATH to override the browser.
  * 无第三方依赖的无头浏览器端到端校验。
  */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, extname, join, normalize, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const phoneOnly = process.argv.includes("--phone-only");
+if (phoneOnly && (process.argv.includes("--with-worker") || process.argv.includes("--worker-only"))) {
+  throw new Error("--phone-only must run without a Worker");
+}
 if (process.env.KS_WORKER_URL) throw new Error("Live gallery testing is disabled. Use --with-worker for a disposable Mock node.");
 const scratch = resolve(root, "../../tmp");
 mkdirSync(scratch, { recursive:true });
-const outDir = join(root, ".verify");
+const outDir = process.env.KS_VERIFY_TMP === "1"
+  ? mkdtempSync(join(scratch, "viewer-screenshots-"))
+  : join(root, ".verify");
 mkdirSync(outDir, { recursive: true });
 
 const CHROME = [
@@ -82,8 +90,22 @@ const fakeRemoteState = {
   last_error: null,
 };
 
-function fakeWorker(rel, req, res, { jobs = [] } = {}) {
+function fakeWorker(rel, req, res, { jobs = [], phone = false } = {}) {
   const json = (body) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+  if (phone) {
+    const id = "phone_take", splat = `/vault/${id}/scene.splat`;
+    const summary = { id, title: "离线手机空间", captured_at: "2026-12-22T23:00:00+08:00", location: null,
+      cover_url: null, splat_url: splat, ambient_audio_url: null, pin_count: 0, has_raw_video: false,
+      reconstruction: { ...fakeReconstruction, engine: "device" } };
+    if (rel === "/api/spaces") return json({ total: 1, spaces: [summary] });
+    if (rel === `/api/spaces/${id}`) return json({
+      ...summary, schema_version: "1.0", initial_camera: VEIL_CAM, pins: [],
+      assets: { splat: "scene.splat", ambient_audio: null, cover: null, raw_video: null },
+      urls: { splat, ambient_audio: null, cover: null, raw_video: null },
+    });
+    if (rel === splat) return res.writeHead(200, { "Content-Type": "application/octet-stream" })
+      .end(encodeWallSplat([0, 0, 1], [199, 89, 30, 255]));
+  }
   const demoManifest = JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
   const splat = `/vault/${FAKE_SPACE_ID}/scene.ply`;
   if (rel === "/api/health") return json({ status: "ok", version: "1.0.0", engine: "brush", mock_mode: false, engines_available: ["brush", "gsplat", "mock"] });
@@ -149,6 +171,7 @@ const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://x");
   let rel = decodeURIComponent(url.pathname);
   if (rel.startsWith("/fakeworker/")) return fakeWorker(rel.slice("/fakeworker".length), req, res);
+  if (rel.startsWith("/fakephone/")) return fakeWorker(rel.slice("/fakephone".length), req, res, { phone: true });
   if (rel.startsWith("/fakejobs/")) return fakeWorker(rel.slice("/fakejobs".length), req, res, { jobs: FAKE_JOBS });
   const base = rel.startsWith("/embed/") ? join(root, "dist-embed") : join(root, "dist");
   rel = rel.replace(/^\/embed\//, "/");
@@ -161,12 +184,13 @@ const server = createServer((req, res) => {
   res.writeHead(200, { "Content-Type": MIME[extname(file)] ?? "application/octet-stream" });
   res.end(readFileSync(file));
 });
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const origin = `http://127.0.0.1:${server.address().port}`;
+if (!phoneOnly) await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const origin = phoneOnly ? "" : `http://127.0.0.1:${server.address().port}`;
 
 const profile = mkdtempSync(join(scratch,"viewer-browser-"));
 const chrome = spawn(CHROME, [
   "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  "--disable-background-networking", "--disable-component-update", "--no-default-browser-check",
   "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
   "--window-size=1440,900", "about:blank",
 ], { stdio: ["ignore", "ignore", "pipe"] });
@@ -211,7 +235,7 @@ const send = (method, params = {}, sessionId) =>
     browserWs.send(JSON.stringify({ id, method, params, sessionId }));
   });
 
-async function openPage(url, preload, { block = [] } = {}) {
+async function openPage(url, preload, { block = [], offlinePhone = false } = {}) {
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   const s = (m, p) => send(m, p, sessionId);
@@ -232,13 +256,42 @@ async function openPage(url, preload, { block = [] } = {}) {
     if (msg.sessionId === sessionId && msg.method === "Network.requestWillBeSent") requests.push(msg.params.request.url);
   });
   await s("Network.enable");
-  await s("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  if (offlinePhone) {
+    await s("Network.setUserAgentOverride", {
+      userAgent: "Mozilla/5.0 (Linux; Android 15; wv) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36",
+    });
+    await s("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+    await s("Emulation.setDeviceMetricsOverride", { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await s("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  } else {
+    await s("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
   if (preload) await s("Page.addScriptToEvaluateOnNewDocument", { source: preload });
   await s("Page.navigate", { url });
   const evaluate = async (expression) => {
     const r = await s("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
+  };
+  // Exercise the actual browser confirmation. A different prompt or an
+  // unexpected navigation must never receive our synthetic "accept".
+  const confirm = async (expression, expected, accept) => {
+    let matched = false, answer;
+    const handle = (event) => {
+      if (event.sessionId !== sessionId || event.method !== "Page.javascriptDialogOpening") return;
+      const { type, message, url: source } = event.params;
+      matched = !answer && type === "confirm" && source?.split(/[?#]/)[0] === url.split(/[?#]/)[0] && message.includes(expected);
+      answer = s("Page.handleJavaScriptDialog", { accept: matched && accept });
+    };
+    listeners.push(handle);
+    try {
+      await evaluate(expression);
+      await answer;
+      if (!matched) throw new Error("Expected confirmation containing " + expected);
+    } finally {
+      listeners.splice(listeners.indexOf(handle), 1);
+    }
   };
   const waitFor = async (expression, timeout = 20000) => {
     const t0 = Date.now();
@@ -304,7 +357,7 @@ async function openPage(url, preload, { block = [] } = {}) {
     for (let i = 1; i <= steps; i++) await mouse("mouseMoved", x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps);
     await mouse("mouseReleased", x1, y1);
   };
-  return { evaluate, waitFor, click, mouse, drag, cdp: s, screenshot, litRatio, meanRgb, diffRatio, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
+  return { evaluate, confirm, waitFor, click, mouse, drag, cdp: s, screenshot, litRatio, meanRgb, diffRatio, setFiles, setViewport, key, logs, requests, close: () => send("Target.closeTarget", { targetId }) };
 }
 
 const results = [];
@@ -313,8 +366,8 @@ const check = (name, ok, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  — ${detail}` : ""}`);
 };
 
-const manifest = JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
-const plyBytes = readFileSync(join(root, "dist/demo/scene.ply"));
+const manifest = phoneOnly ? null : JSON.parse(readFileSync(join(root, "dist/demo/manifest.json"), "utf8"));
+const plyBytes = phoneOnly ? Buffer.alloc(0) : readFileSync(join(root, "dist/demo/scene.ply"));
 const plyB64 = plyBytes.toString("base64");
 
 /** Minimal Niantic SPZ v3 encoder (gzip, 24-bit fixed positions, smallest-three quats). */
@@ -699,7 +752,58 @@ async function veilLevel(page, back, name) {
   return { v: (rgb[0] + rgb[1] + rgb[2]) / 3, rgb, err };
 }
 
-if (!process.argv.includes("--worker-only")) {
+// Read the exact file copied into the APK in phone-only mode. No HTTP asset,
+// Worker, Android SDK or device is needed to exercise this WebView contract.
+async function verifyOfflinePhone(artifact) {
+  const url = pathToFileURL(artifact).href + "?embed=1";
+  const p = await openPage(url, EMBED_PRELOAD, { offlinePhone: true, block: ["http://*", "https://*"] });
+  try {
+    const ready = await p.waitFor("window.__out.find(m=>m.type==='READY')");
+    const metrics = await p.evaluate("({offline:!navigator.onLine,width:innerWidth,height:innerHeight})");
+    check("offline portrait file viewer starts without a server",
+      ready.payload.webgl2 && metrics.offline && metrics.width === 360 && metrics.height === 780,
+      JSON.stringify(metrics));
+    const scene = encodeWallSplat([0, 0, 1], [199, 89, 30, 255]);
+    const payload = {
+      spaceId: "local~desk", requestId: "phone-take", coordinateFrame: "device001",
+      splatUrl: "file:///offline/scene.splat", splatFormat: "splat", initialCamera: VEIL_CAM, pins: [],
+    };
+    await p.evaluate(`window.__ksStreamStart(${scene.length}, "phone-take")`);
+    for (let offset = 0; offset < scene.length; offset += 16384) {
+      const slice = scene.subarray(offset, offset + 16384).toString("base64");
+      await p.evaluate(`window.__ksStreamChunk("${slice}", "phone-take")`);
+    }
+    await p.evaluate(`window.__ksStreamFinish(${JSON.stringify(payload)})`);
+    await p.waitFor("window.__out.some(m=>m.type==='FIRST_FRAME')");
+    const lifecycle = await p.evaluate("window.__out.filter(m=>m.payload?.requestId==='phone-take').map(m=>m.type)");
+    check("tagged raw phone model receives one matching geometry and frame notification",
+      lifecycle.join(",") === "MODEL_LOADED,FIRST_FRAME");
+    await sleep(900);
+    const shot = await p.screenshot("offline-phone.png");
+    const rgb = await p.meanRgb(shot, [344, 764, 32, 32]);
+    check("file-based phone scene renders expected RGB", maxDiff3(rgb, [199,89,30]) < 10, JSON.stringify(rgb));
+    await p.evaluate(`window.KeepSpaceViewer.receive({ protocol:'keepspace-bridge/v1', type:'SET_MODE', payload:{mode:'pin'} })`);
+    await p.cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 180, y: 390 }] });
+    await p.cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    const pin = await p.waitFor("window.__out.find(m=>m.type==='PIN_PLACED')", 5000).catch(() => null);
+    check("portrait touch places a pin in the local scene at the rendered surface",
+      pin?.payload.spaceId === payload.spaceId && Math.hypot(...pin.payload.position) < 0.05, JSON.stringify(pin?.payload));
+    const noErrors = await p.evaluate("!window.__out.some(m=>m.type==='ERROR')");
+    check("phone viewer needs no network and emits no exceptions",
+      noErrors && !p.logs.some(m => m.startsWith("EXCEPTION")) && !p.requests.some(u => /^https?:/.test(u)));
+  } finally {
+    await p.close();
+  }
+}
+
+try {
+if (phoneOnly) {
+  const artifact = resolve(root, "../../apps/mobile/assets/viewer/embed.html");
+  check("mobile asset equals the current single-file build",
+    readFileSync(artifact).equals(readFileSync(join(root, "dist-embed/embed.html"))));
+  await verifyOfflinePhone(artifact);
+} else if (!process.argv.includes("--worker-only")) {
+await verifyOfflinePhone(join(root, "dist-embed/embed.html"));
 // ---------------- 1. single-file embed.html + bridge ----------------
 {
   const html = readFileSync(join(root, "dist-embed/embed.html"), "utf8");
@@ -715,6 +819,12 @@ if (!process.argv.includes("--worker-only")) {
   check("LOAD_SPACE via splatBase64 without errors", !loadErr, loadErr ? JSON.stringify(loadErr.payload) : "");
   const lifecycle = await p.evaluate("window.__out.filter(m=>m.payload?.requestId==='first-demo').map(m=>m.type)");
   check("MODEL_LOADED precedes FIRST_FRAME on the same request",lifecycle.join(",")==="MODEL_LOADED,FIRST_FRAME");
+  await sendHost("LOAD_SPACE", {
+    requestId: "cached-demo", spaceId: manifest.id, splatUrl: "offline://demo/scene.ply",
+    initialCamera: manifest.initial_camera, pins: manifest.pins,
+  });
+  const cached = await p.evaluate("window.__out.filter(m=>m.payload?.requestId==='cached-demo').map(m=>m.type)");
+  check("a fresh request for already-visible geometry receives its own completion without reloading", cached.join(",") === "MODEL_LOADED,FIRST_FRAME");
   const shot = await p.screenshot("embed-orbit.png");
   const lit = await p.litRatio(shot, [0, 0, 1440, 900]);
   check("splats render visibly", lit > 0.15, `${(lit * 100).toFixed(1)}% of pixels lit`);
@@ -727,15 +837,24 @@ if (!process.argv.includes("--worker-only")) {
   check("PIN_PLACED on surface tap", !!placed, placed ? `position ${JSON.stringify(placed.payload.position)} screen ${JSON.stringify(placed.payload.screenPoint)}` : "no event");
   await p.screenshot("embed-pin.png");
 
-  // Look away from the room into empty space, then tap → ERR_NO_SURFACE_HIT.
-  // (Target stays within 3.5 × radius of the scene center, so the pose counts as usable.)
-  await new Promise((r) => setTimeout(r, 400));
+  // Select a truly empty part of this camera's viewport. A reset to a backwards
+  // camera now deliberately corrects the view, so its centre is no longer empty.
+  const corner = await p.litRatio(shot, [1394, 24, 12, 12]);
+  await p.click(1400, 30);
+  const miss = await p.waitFor("window.__out.find(m=>m.type==='ERROR'&&m.payload.code==='ERR_NO_SURFACE_HIT')", 5000).catch(() => null);
+  const placementCount = await p.evaluate("window.__out.filter(m=>m.type==='PIN_PLACED').length");
+  check("ERR_NO_SURFACE_HIT on empty tap", corner === 0 && !!miss && placementCount === 1,
+    miss ? miss.payload.message : "no event");
+
+  // A finite pose within the distance limits but facing away should auto-frame on reset.
   await sendHost("LOAD_SPACE", { spaceId: manifest.id, splatUrl: "offline://demo/scene.ply", initialCamera: { position: [0, 1, 6], target: [0, 1, 7], up: [0, 1, 0], fov: 50 }, pins: manifest.pins });
   await sendHost("SET_MODE", { mode: "pin", resetCamera: true });
   await new Promise((r) => setTimeout(r, 1400));
-  await p.click(720, 450);
-  const miss = await p.waitFor("window.__out.find(m=>m.type==='ERROR'&&m.payload.code==='ERR_NO_SURFACE_HIT')", 5000).catch(() => null);
-  check("ERR_NO_SURFACE_HIT on empty tap", !!miss, miss ? miss.payload.message : "no event");
+  const corrected = await p.evaluate("window.KeepSpaceViewer.inspect().camera");
+  const correctedLit = await p.litRatio(await p.screenshot("embed-reset-backwards.png"), [0,0,1440,900]);
+  check("reset corrects a backwards saved camera and still renders the room",
+    Math.abs(corrected.target[2]) < 1 && corrected.position[2] > corrected.target[2] && correctedLit > 0.15,
+    JSON.stringify({ corrected, correctedLit }));
 
   await sendHost("CAMERA_SAVE_DEFAULT", { requestId: "req-1" });
   const cam = await p.waitFor("window.__out.find(m=>m.type==='CAMERA_SAVE_DEFAULT')", 3000).catch(() => null);
@@ -754,21 +873,36 @@ if (!process.argv.includes("--worker-only")) {
   const first = spzB64Chunks.shift();
   spzB64Chunks.unshift(first.slice(0, 1001), first.slice(1001));
   await p.evaluate("window.__out.length = 0; 0");
-  const started = await p.evaluate(`window.__ksStreamStart(${spz.length})`);
+  const started = await p.evaluate(`window.__ksStreamStart(${spz.length}, "phone-stream")`);
   let received = 0;
-  for (const c of spzB64Chunks) received = await p.evaluate(`window.__ksStreamChunk(${JSON.stringify(c)})`);
+  for (const [i, c] of spzB64Chunks.entries()) {
+    received = await p.evaluate(`window.__ksStreamChunk(${JSON.stringify(c)}, "phone-stream")`);
+    if (i === 0) {
+      await sendHost("LOAD_SPACE", {
+        requestId: "phone-stream", spaceId: "stream_spz_v3", splatUrl: "stream://stream_spz_v3", splatFormat: "spz",
+        initialCamera: { position: [0, 1, 400], target: [0, 1, 500], up: [0, 1, 0], fov: 50 },
+        pins: [{ ...manifest.pins[0], title: "mid-stream edit" }],
+      });
+      const stale = await p.evaluate('window.__ksStreamAbort("old-stream"); window.__ksStreamChunk("AAAA", "old-stream")');
+      check("a stale chunk and abort cannot touch the active phone stream", stale === -1);
+    }
+  }
   check("__ksStreamChunk assembles exact byte count", started === true && received === spz.length, `${received}/${spz.length} bytes in ${spzB64Chunks.length} slices`);
   const streamMsg = {
     protocol: "keepspace-bridge/v1",
     type: "LOAD_SPACE",
     // Absurd target 500 m away → viewer must fall back to an auto-framed pose.
-    payload: { spaceId: "stream_spz_v3", splatUrl: "", splatFormat: "spz", initialCamera: { position: [0, 1, 400], target: [0, 1, 500], up: [0, 1, 0], fov: 50 }, pins: [] },
+    payload: { requestId: "phone-stream", spaceId: "stream_spz_v3", splatUrl: "", splatFormat: "spz", initialCamera: { position: [0, 1, 400], target: [0, 1, 500], up: [0, 1, 0], fov: 50 }, pins: [] },
     timestamp: Date.now(),
   };
   const finished = await p.evaluate(`window.__ksStreamFinish(${JSON.stringify(JSON.stringify(streamMsg))})`);
   await new Promise((r) => setTimeout(r, 2500));
   const streamErr = await p.evaluate("window.__out.find(m=>m.type==='ERROR')");
   check("__ksStreamFinish loads SPZ v3 without errors", finished === true && !streamErr, streamErr ? JSON.stringify(streamErr.payload) : `${(spz.length / 1024).toFixed(0)} KiB gzip`);
+  const streamLifecycle = await p.evaluate("window.__out.filter(m=>m.payload?.requestId==='phone-stream').map(m=>m.type)");
+  const updatedPin = await p.evaluate("document.querySelector('.ks-pin__label')?.textContent");
+  check("mid-stream pin refresh preserves the bytes and applies latest metadata once",
+    streamLifecycle.join(",") === "MODEL_LOADED,FIRST_FRAME" && updatedPin === "mid-stream edit");
   const hostLoads = await p.evaluate("window.__out.filter(m => m.ks_host === 'load')");
   check("embed emits { ks_host: 'load', done: false } and { ks_host: 'load', loaded: 1, total: 1, done: true }",
     hostLoads.some((m) => m.done === false) && hostLoads.some((m) => m.done === true && m.loaded === 1 && m.total === 1),
@@ -815,11 +949,39 @@ if (!process.argv.includes("--worker-only")) {
   const big = tilePly(plyBytes, 12);
   const bigB64 = big.ply.toString("base64");
   await p.evaluate("window.__out.length = 0; 0");
+  // Deterministically exceed the old 250 ms fade timeout without depending on CPU speed.
+  await p.evaluate(`(() => {
+    const WorkerCtor = window.Worker;
+    const proto = WebGL2RenderingContext.prototype;
+    const draw = proto.drawElementsInstanced;
+    const probe = window.__firstOrder = { delayed: false, waiting: false, rawDraws: 0 };
+    proto.drawElementsInstanced = function(...args) {
+      if (probe.waiting) probe.rawDraws++;
+      return draw.apply(this, args);
+    };
+    window.Worker = class extends WorkerCtor {
+      postMessage(msg, ...options) {
+        if (msg?.type === "sort" && !probe.delayed) {
+          probe.waiting = probe.delayed = true;
+          setTimeout(() => {
+            probe.waiting = false;
+            super.postMessage(msg, ...options);
+          }, 400);
+          return;
+        }
+        super.postMessage(msg, ...options);
+      }
+    };
+    window.__restoreSortProbe = () => { window.Worker = WorkerCtor; proto.drawElementsInstanced = draw; };
+  })()`);
   await p.evaluate(`window.__ksStreamStart(${big.ply.length})`);
   for (let o = 0; o < bigB64.length; o += 1 << 20) await p.evaluate(`window.__ksStreamChunk(${JSON.stringify(bigB64.slice(o, o + (1 << 20)))})`);
   const bigCam = { position: [2.25, 1.85, 2.75], target: [-0.15, 0.72, -0.35], up: [0, 1, 0], fov: 50 };
   await p.evaluate(`window.__ksStreamFinish(${JSON.stringify({ spaceId: "big_worker", splatUrl: "", initialCamera: bigCam, pins: [] })})`);
   await new Promise((r) => setTimeout(r, 3500));
+  const orderProbe = await p.evaluate("window.__restoreSortProbe(); window.__firstOrder");
+  check("a delayed first sort never draws unsorted splats", orderProbe.delayed && !orderProbe.waiting && orderProbe.rawDraws === 0,
+    JSON.stringify(orderProbe));
   const bigShot1 = await p.screenshot("embed-worker-a.png");
   // Orbit to the opposite side (forces a re-sort through the worker) and check again.
   await sendHost("LOAD_SPACE", { spaceId: "big_worker", splatUrl: "stream://big_worker", initialCamera: { ...bigCam, position: [-2.4, 1.85, -3.2] }, pins: [] });
@@ -1332,10 +1494,37 @@ if (!process.argv.includes("--worker-only")) {
   await p.close();
 }
 
+// Phone shares are real .splat scenes without a raw video or an executable "device" engine.
+{
+  const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakephone`)}`, null,
+    { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
+  await p.waitFor("document.querySelector('.ks-workspace[data-loaded-space=phone_take] .ks-hud-info')", 20000);
+  await p.evaluate("document.querySelector('.ks-hud-mini--info').click()");
+  await p.waitFor("document.querySelector('.ks-hud-tech [data-k=format]')");
+  const phoneDetails = await p.evaluate(`({
+    source: document.querySelector('.ks-hud-tech [data-k=engine] dd').textContent,
+    format: document.querySelector('.ks-hud-tech [data-k=format] dd').textContent,
+    card: document.querySelector('.ks-card__engine')?.textContent,
+  })`);
+  await p.evaluate("document.querySelectorAll('.ks-tool')[4].click()");
+  await p.waitFor("document.querySelector('.ks-drawer')");
+  const phoneDrawer = await p.evaluate(`({
+    options: Array.from(document.querySelectorAll('.ks-drawer [data-engine]'), e=>e.dataset.engine),
+    disabled: document.querySelector('.ks-drawer__submit button').disabled,
+  })`);
+  check("phone .splat metadata renders, while the phone engine and demo stay out of the worker choices",
+    phoneDetails.source === "手机生成" && phoneDetails.card === "手机生成" &&
+    phoneDetails.format === ".splat" && phoneDrawer.disabled &&
+    phoneDrawer.options.includes("brush") && !phoneDrawer.options.includes("device") && !phoneDrawer.options.includes("mock"),
+    JSON.stringify({phoneDetails, phoneDrawer}));
+  await p.screenshot("console-phone-export.png");
+  await p.close();
+}
+
 // ---------------- 2b. Console against a fake Worker advertising gsplat (clean HUD + collapsible 技术详情 + engine labels) ----------------
 {
   const p = await openPage(`${origin}/?api=${encodeURIComponent(`${origin}/fakeworker`)}`, null, { block: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"] });
-  await p.waitFor("document.querySelector('.ks-hud-info') && !document.querySelector('.ks-loading')", 20000);
+  await p.waitFor(`document.querySelector('.ks-workspace[data-loaded-space=${FAKE_SPACE_ID}] .ks-hud-info')`, 20000);
   let vaultReq = null;
   for (let i = 0; i < 40 && !vaultReq; i++) {
     vaultReq = p.requests.find((u) => u.includes(`/vault/${FAKE_SPACE_ID}/scene.ply`)) ?? null;
@@ -1550,7 +1739,7 @@ if (process.argv.includes("--with-worker") || process.argv.includes("--worker-on
       true,
       mock ? "demo pill shown" : "no mock pill",
     );
-    await p.waitFor("document.querySelector('.ks-hud-info')", 20000);
+    await p.waitFor("document.querySelector('.ks-workspace[data-loaded-space=demo_scene] .ks-hud-info')", 20000);
     const before = (await api("/api/spaces")).spaces;
     if (before.length !== 1 || before[0]?.id !== "demo_scene") throw new Error("Unexpected test gallery");
     const first = before[0];
@@ -1612,10 +1801,15 @@ if (process.argv.includes("--with-worker") || process.argv.includes("--worker-on
     writeFileSync(fake, buf);
     await p.setFiles(".ks-dropzone input[type=file]", [fake]);
     await p.waitFor("document.querySelector('.ks-modal .ks-filechip')", 5000);
-    await new Promise((r) => setTimeout(r, 4500)); // duration probe times out for random bytes
-    await p.evaluate(
-      "[...document.querySelectorAll('.ks-modal__foot button')].find(b=>b.textContent.includes('开始上传')).click()",
-    );
+    const uploadButton = "[...document.querySelectorAll('.ks-modal__foot button')].find(b=>b.textContent.includes('开始上传'))";
+    await p.waitFor(`!!(${uploadButton}) && !(${uploadButton}).disabled`, 8000);
+    check("video location extraction is opt-in, even for an isolated demo",
+      await p.evaluate("document.querySelector('.ks-modal [name=include_embedded_location]')?.checked === false"));
+    await p.confirm(uploadButton + ".click()", "示例模型", false);
+    const cancelled = await p.evaluate("!!document.querySelector('.ks-modal .ks-filechip')");
+    check("declining a demo keeps the selected file without starting a job",
+      cancelled && !(await api("/api/jobs?limit=5")).jobs.some(j => j.title.includes(stamp)));
+    await p.confirm(uploadButton + ".click()", "示例模型", true);
     const t0 = Date.now();
     const done = await p
       .waitFor(
@@ -1639,12 +1833,13 @@ if (process.argv.includes("--with-worker") || process.argv.includes("--worker-on
       await p.evaluate(
         `document.querySelectorAll('.ks-card')[[...document.querySelectorAll('.ks-card__title')].findIndex(e=>e.textContent.includes('${stamp}'))].click()`,
       );
-      await p.waitFor(`document.querySelector('.ks-hud-info__title')?.textContent.includes('${stamp}')`, 10000);
+      await p.waitFor(`document.querySelector('.ks-workspace[data-loaded-space="${job.space_id}"] .ks-hud-info__title')?.textContent.includes('${stamp}')`, 10000);
       await p.evaluate("document.querySelectorAll('.ks-tool')[4].click()");
       await p.waitFor("document.querySelector('.ks-drawer')", 3000);
       await p.screenshot("worker-reconstruct-drawer.png");
-      await p.evaluate(
+      await p.confirm(
         "[...document.querySelectorAll('.ks-drawer button')].find(b=>b.textContent.includes('重新生成')).click()",
+        "演示模式", true,
       );
       await new Promise((r) => setTimeout(r, 1500));
       const recJobs = (await api("/api/jobs?limit=5")).jobs.filter((j) => j.space_id === job.space_id);
@@ -1679,13 +1874,19 @@ if (process.argv.includes("--with-worker") || process.argv.includes("--worker-on
   }
 }
 
-const closed = once(chrome,"exit");
-void send("Browser.close").catch(()=>chrome.kill());
-const killTimer=setTimeout(()=>chrome.kill(),5000);
-await closed;
-clearTimeout(killTimer);
-rmSync(profile,{recursive:true,force:true,maxRetries:8,retryDelay:150});
-server.close();
+} finally {
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    const closed = once(chrome, "exit");
+    void send("Browser.close").catch(() => chrome.kill());
+    const killTimer = setTimeout(() => chrome.kill(), 5000);
+    await closed;
+    clearTimeout(killTimer);
+  }
+  if (server.listening) server.close();
+  // On Windows helper processes can briefly hold a lock after the parent exits.
+  // The async implementation retries individual EPERM/EBUSY files and directories.
+  await rm(profile, { recursive: true, force: true, maxRetries: 12, retryDelay: 200 });
+}
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed. Screenshots: ${outDir}`);
 process.exit(failed.length ? 1 : 0);

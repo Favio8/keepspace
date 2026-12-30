@@ -376,6 +376,39 @@ try {
       threw = true;
     }
     check("ChunkedReceiver.finish() rejects dangling 1-char incomplete base64", threw);
+
+    r.start(payload.byteLength, "active");
+    r.push(b64.slice(0, 8));
+    const owned = r.owns("active") && !r.owns("stale");
+    let rejectedShort = false;
+    try { r.finish(); } catch { rejectedShort = true; }
+    r.reset();
+    r.start(4, "exact");
+    let rejectedLong = false;
+    try { r.push(b64); } catch { rejectedLong = true; }
+    r.reset();
+    check("tagged mobile streams enforce request ownership and the exact declared length",
+      owned && rejectedShort && rejectedLong && !r.owns("exact"));
+  }
+
+  {
+    const { viewerRequest, planViewerLoad, acceptModelEvent } = await loadTsModule("../../apps/mobile/src/viewer/bridge.ts");
+    const active = viewerRequest("current", "scene.spz");
+    const event = (type, requestId = "current", spaceId = "s") => ({ type, payload: { requestId, spaceId } });
+    check("metadata refreshes wait for their own first frame and coalesce into one follow-up",
+      planViewerLoad(active, "scene.spz", false) === "defer" &&
+      acceptModelEvent(active, "s", event("FIRST_FRAME")) === "ignore" &&
+      acceptModelEvent(active, "s", event("MODEL_LOADED", "stale")) === "ignore" &&
+      acceptModelEvent(active, "s", event("MODEL_LOADED")) === "loaded" &&
+      planViewerLoad(active, "scene.spz", false) === "defer" &&
+      acceptModelEvent(active, "s", event("FIRST_FRAME", "current", "other")) === "ignore" &&
+      acceptModelEvent(active, "s", event("FIRST_FRAME")) === "refresh" &&
+      acceptModelEvent(active, "s", event("MODEL_LOADED")) === "ignore" &&
+      acceptModelEvent(active, "s", event("FIRST_FRAME")) === "ignore" &&
+      active.ready && !active.metadataPending &&
+      planViewerLoad(active, "scene.spz", false) === "refresh" &&
+      planViewerLoad(active, "repaired.spz", false) === "start" &&
+      planViewerLoad(active, "scene.spz", true) === "start");
   }
 
   // ---------------- 5. SplatSorter oscillation & dolly-back while in-flight ----------------
@@ -456,6 +489,58 @@ try {
     );
 
     sorter.dispose();
+    const positions = new Float32Array(count * 3);
+    positions[2] = -1;
+    positions[5] = -2;
+    const appliedFallback = [];
+    const stalled = new SplatSorter(positions, count, null, new Uint32Array(count), (indices, vis) => {
+      appliedFallback.push([indices[0], indices[1], vis]);
+    });
+    let notified = 0;
+    stalled.onApplied = () => notified++;
+    stalled.request(rowB);
+    stalled.request(rowA);
+    const stalledWorker = globalThis.__lastFakeWorker;
+    stalledWorker.deliver(99, new Uint32Array(0), -1);
+    const skipped = appliedFallback.length === 0;
+    stalledWorker.onerror({});
+    check("sort worker failure uses latest row, with real depth order before readiness",
+      skipped && stalled.mode === "main-thread" && notified === 1 && appliedFallback.length === 1 &&
+      appliedFallback[0].join(",") === "1,0," + count && stalledWorker.terminated);
+    stalled.dispose();
+
+    const hung = new SplatSorter(positions, count, null, new Uint32Array(count), (ix) => appliedFallback.push([ix[0]]));
+    const realTimer = globalThis.setTimeout;
+    let firstDeadline;
+    try {
+      globalThis.setTimeout = (callback) => { firstDeadline = callback; return 42; };
+      hung.request(rowA);
+    } finally {
+      globalThis.setTimeout = realTimer;
+    }
+    const noPrematureApply = appliedFallback.length === 1;
+    firstDeadline?.();
+    check("silent sort worker timeout computes a sorted fallback without publishing raw order",
+      noPrematureApply && appliedFallback[1]?.[0] === 1 && hung.mode === "main-thread");
+    hung.dispose();
+
+    const later = new SplatSorter(positions, count, null, new Uint32Array(count), (ix) => appliedFallback.push([ix[0]]));
+    const laterWorker = globalThis.__lastFakeWorker;
+    const deadlines = [];
+    try {
+      globalThis.setTimeout = (callback) => { deadlines.push(callback); return deadlines.length; };
+      later.request(rowB);
+      laterWorker.deliver(1, new Uint32Array(count), count);
+      later.request(rowA);
+    } finally {
+      globalThis.setTimeout = realTimer;
+    }
+    deadlines[0]?.();
+    const oldTimerIgnored = later.mode === "worker";
+    deadlines[1]?.();
+    check("a stalled re-sort recovers from the current camera only, even after the first order arrived",
+      oldTimerIgnored && later.mode === "main-thread" && appliedFallback.at(-1)?.[0] === 1 && laterWorker.terminated);
+    later.dispose();
     delete globalThis.__lastFakeWorker;
   }
 
@@ -497,7 +582,7 @@ try {
 
     // EPS_PHI overhead/nadir pole safety with poseIsUsable() & mat4LookAt()
     const { EPS_PHI, Spherical, V3, createMat4, mat4LookAt } = await loadTsModule("src/viewer/math.ts");
-    const { poseIsUsable } = await loadTsModule("src/viewer/cameraRig.ts");
+    const { poseIsUsable, openingPose, cameraForPose } = await loadTsModule("src/viewer/cameraRig.ts");
     const bounds = { center: [0, 0, 0], radius: 2 };
     const topPos = new Spherical(3, 0, 0.7).makeSafe().toV3(new V3());
     const botPos = new Spherical(3, Math.PI, 0.7).makeSafe().toV3(new V3());
@@ -514,6 +599,22 @@ try {
       EPS_PHI === 0.002 && topUsable && botUsable && viewFinite && noSnap,
       `EPS_PHI=${EPS_PHI}, top=${topUsable}, bot=${botUsable}, rx=${viewM[0].toFixed(4)}`,
     );
+
+    const box = { ...bounds, min: [-1, -1, -1], max: [1, 1, 1] };
+    const away = { position: [0, 0, 2], target: [0, 0, 3], up: [0, 1, 0], fov: 50 };
+    const auto = openingPose(away, box);
+    const staged = cameraForPose(auto, box, 0.5);
+    check("a valid saved camera facing behind the point cloud is reframed before the first sort",
+      poseIsUsable(away, box) && auto !== away && openingPose(auto, box) === auto &&
+      staged.aspect === 0.5 && staged.viewMatrix[14] < 0 && staged.near > 0);
+
+    const { resolutionSteps } = await loadTsModule("src/viewer/viewerEngine.ts");
+    check("the display budget remains adaptive below 1x, with full resolution at rest",
+      [0.72, 1, 1.25, 1.5, 2].every((top) => {
+        const steps = resolutionSteps(top);
+        return steps[0] === top && steps.length >= 3 && steps.at(-1) >= top * 0.5 &&
+          steps.slice(1).every((step, i) => step < steps[i] && step > 0);
+      }));
 
     // DecodeWorker pre-ready onerror falls back synchronously without neutering bytes and sets decodeWorkerBlocked
     const blockedWorkerPlugin = {
@@ -570,6 +671,140 @@ try {
       res1.data.count === 4096 && b1.byteLength === 4096 * 32 && spawnsAfterFirst === 1 && res2.data.count === 4096 && spawnsAfterSecond === 1,
       `spawns=${spawnsAfterFirst}->${spawnsAfterSecond}, count=${res1.data.count}`,
     );
+    for (const bits of [0x3f808b1f, 0x3f088b1f]) {
+      const marker = mkSplatBuf(1);
+      new DataView(marker.buffer).setUint32(0, bits, true);
+      const explicit = await loadSplatSource({ bytes: marker, format: "splat" });
+      const extension = await loadSplatSource({ bytes: marker, url: "file:///scene.splat?v=3" });
+      check("valid .splat coordinate sharing a gzip prefix remains readable (" + bits.toString(16) + ")",
+        explicit.format === "splat" && extension.format === "splat" && explicit.data.count === 1);
+    }
+    let rejectedGzip = false;
+    try {
+      await loadSplatSource({ bytes: new Uint8Array([31, 139, 8, 0, 1, 2, 3, 4]), format: "spz" });
+    } catch { rejectedGzip = true; }
+    check("truncated SPZ is rejected even with relaxed raw .splat detection", rejectedGzip);
+  }
+  {
+    const { sampledRow, computeBounds } = await loadTsModule("src/viewer/splat/splatData.ts");
+    const { loadSplatFile } = await loadTsModule("src/viewer/splat/splatLoader.ts");
+    const { loadPly } = await loadTsModule("src/viewer/splat/plyLoader.ts");
+    const { loadSpz } = await loadTsModule("src/viewer/splat/spzLoader.ts");
+    const count = 32768;
+    const budget = { maxPoints: count / 2, maxDegree: 0 };
+    const body = new Float32Array(count * 3);
+    const rows = new Uint8Array(count * 32);
+    const spz = new Uint8Array(16 + count * 20);
+    const header = new DataView(spz.buffer);
+    [0x5053474e, 3, count].forEach((x, i) => header.setUint32(i * 4, x, true));
+    const dataView = new DataView(rows.buffer);
+    for (let i = 0; i < count; i++) {
+      body[i * 3] = i % 2;
+      dataView.setFloat32(i * 32, i % 2, true);
+      rows.set([i % 2, 0, 0, 255, 255, 128, 128, 128], i * 32 + 24);
+      spz[16 + i * 9] = i % 2;
+      spz[16 + count * 9 + i] = 255;
+      spz[16 + count * 10 + i * 3] = i % 2;
+    }
+    const cloud = Buffer.concat([Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex ${count}\nproperty float x\nproperty float y\nproperty float z\nend_header\n`), Buffer.from(body.buffer)]);
+    const tested = [loadSplatFile(rows.buffer, budget), loadPly(cloud, budget), loadSpz(gzipSync(spz), budget)];
+    const mix = tested.map((d) => d.centers.reduce((sum, x) => sum + x, 0) / d.count);
+    const bounds = computeBounds(body, count);
+    check("2:1 phone sampling preserves interleaved surfaces across PLY, SPLAT, gzip SPZ and camera bounds",
+      tested.every((d) => d.count === budget.maxPoints) && mix.every((x) => x > 0.47 && x < 0.53) &&
+      bounds.center[0] === 0.5 &&
+      tested.every((d) => d.centers.every((v, i) => i % 3 || v === sampledRow(i / 3, count, budget.maxPoints) % 2)) &&
+      [tested[0], tested[2]].every((d) => d.colors.every((v, i) => i % 4 || v === d.centers[(i / 4) * 3])),
+      "fraction retained from odd rows " + mix.join(", "));
+    const sample = Array.from({ length: 2999 }, (_, i) => sampledRow(i, 8191, 2999));
+    check("uneven sample bins remain deterministic, monotone, distinct and within the source",
+      sample.every((x, i) => Number.isInteger(x) && x >= 0 && x < 8191 && (i === 0 || x > sample[i - 1]) && x === sampledRow(i, 8191, 2999)));
+  }
+  {
+    // Exercise real sorting, packing, scene transitions and event handling.
+    // Simulate DOM and GL calls only. Pixel checks run separately in Chromium.
+    const { ViewerEngine } = await loadTsModule("src/viewer/viewerEngine.ts");
+    const draw = [];
+    let error = 0, masked = false, failMasked = false, cameraZ = 0, frame;
+    const gl = new Proxy({
+      NO_ERROR: 0, drawingBufferWidth: 320, drawingBufferHeight: 320,
+      getParameter: () => 4096, getExtension: () => null, isContextLost: () => false,
+      getError: () => { const result = error; error = 0; return result; },
+      getUniformLocation: (_program, name) => name,
+      uniformMatrix4fv(name, _transpose, matrix) { if (name === "uView") cameraZ = -matrix[14]; },
+      colorMask(on) { masked = !on; },
+      drawElementsInstanced() {
+        draw.push({ masked, cameraZ });
+        if (masked && failMasked) error = 0x0505;
+      },
+    }, { get: (target, key) => target[key] ?? (() => true) });
+    const element = () => Object.assign(new EventTarget(), {
+      style: {}, dataset: {}, classList: { add() {}, toggle() {} },
+      remove() {}, appendChild() {}, getContext: () => gl, clientWidth: 320, clientHeight: 320,
+    });
+    const elements = [];
+    const globals = {
+      window: Object.assign(new EventTarget(), { clearTimeout, setTimeout, devicePixelRatio: 1 }),
+      document: Object.assign(new EventTarget(), { hidden: false, createElement: element }),
+      matchMedia: () => ({ matches: true }),
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: (fn) => { frame = fn; return 1; }, cancelAnimationFrame() {},
+      Audio: class extends EventTarget {
+        constructor() { super(); elements.push(this); }
+        pause() {} removeAttribute() {} load() {}
+      },
+    };
+    const old = Object.fromEntries(Object.keys(globals).map((key) => [key, globalThis[key]]));
+    Object.assign(globalThis, globals);
+    const events = [];
+    const engine = new ViewerEngine(element(), {
+      onLoaded: (info) => events.push("model-" + info.requestId),
+      onFirstFrame: (info) => events.push("frame-" + info.requestId),
+      onError: (code, _message, _recoverable, id) => events.push(code + "-" + id),
+    });
+    const scene = (z, id) => {
+      const bytes = new Uint8Array(32);
+      new Float32Array(bytes.buffer).set([0, 0, z, 0.08, 0.08, 0.08]);
+      bytes.set([100, 100, 100, 255, 255, 128, 128, 128], 24);
+      return { requestId: id, coordinateFrame: id, spaceId: "s", splatUrl: id + ".splat",
+        splatBytes: bytes, pins: [], ambientAudioUrl: "ambient.m4a",
+        initialCamera: { position: [0, 0, z + 3], target: [0, 0, z], up: [0, 1, 0], fov: 50 } };
+    };
+    try {
+      await engine.loadSpace(scene(0, "v1"));
+      const noEarlyAudio = elements.length === 0;
+      frame(performance.now() + 500);
+      await Promise.resolve();
+      check("ambient audio starts loading only after a successful first model draw",
+        noEarlyAudio && elements.length === 1 && events.join(",") === "model-v1,frame-v1");
+      elements[0].dispatchEvent(new Event("error"));
+      const resetAudio = !engine.audio.available;
+      await engine.loadSpace({ ...scene(0, "v1"), splatBytes: undefined });
+      check("failed HTML audio fallback clears availability and allows the same URL to load again",
+        resetAudio && elements.length === 2 && engine.audio.available);
+      error = 0x0502; // An unrelated error before candidate allocation.
+      const next = scene(10, "v2");
+      await engine.loadSpace(next, { keepView: true });
+      frame(performance.now() + 600);
+      check("cross-frame validation uses the new camera even when all new points are behind the old camera",
+        draw.some((d) => d.masked && d.cameraZ === 13) && events.at(-1) === "frame-v2" && !masked);
+      failMasked = true;
+      await engine.loadSpace(scene(20, "v3"), { keepView: true });
+      const previousRemains = events.at(-1) === "ERR_LOAD_FAILED-v3" && engine.peekCameraPose().position[2] === 13 && !masked;
+      await engine.loadSpace({ ...next, splatBytes: undefined, requestId: "rollback" }, { keepView: true });
+      check("failed validation preserves the old camera and a cached restore re-emits model and frame",
+        previousRemains && events.slice(-2).join(",") === "model-rollback,frame-rollback");
+      await engine.loadSpace({ ...next, splatBytes: undefined, initialCamera: {
+        position: [0, 0, 11], target: [0, 0, 12], up: [0, 1, 0], fov: 50,
+      } }, { keepView: true });
+      engine.resetCamera();
+      engine.rig.completeFlight();
+      check("resetting the camera also corrects a stored pose facing away from the scene",
+        engine.peekCameraPose().target.join(",") === "0,0,10");
+    } finally {
+      engine.dispose();
+      Object.assign(globalThis, old);
+    }
   }
   {
     const { pickSplat } = await loadTsModule("src/viewer/picking.ts");
@@ -581,6 +816,41 @@ try {
     d.colors[3] = 30;
     d.bounds = computeBounds(d.centers, 1);
     check("isolated low-opacity floater is not a pin surface", !pickSplat(d, [0, 0, 0], [0, 0, -1]));
+    const layered = allocSplatData(16384);
+    layered.scales.fill(0.08);
+    for (let i = 0; i < layered.count; i++) {
+      layered.centers[i * 3 + 2] = -2;
+      layered.rotations[i * 4] = 1;
+      layered.colors[i * 4 + 3] = 126;
+    }
+    layered.bounds = computeBounds(layered.centers, layered.count);
+    const overlap = pickSplat(layered, [0, 0, 0], [0, 0, -1]);
+    check("overlapping layers maintain source-order ties and reject a zero-length ray",
+      overlap?.splatIndex === 1 && overlap.t === 2 && !pickSplat(layered, [0, 0, 0], [0, 0, 0]));
+    const mixed = allocSplatData(2048);
+    const reference = [];
+    for (let i = 0; i < mixed.count; i++) {
+      mixed.centers[i * 3 + 2] = -(1 + ((i * 571) % mixed.count) / 256);
+      mixed.scales.fill(0.01 + (i % 5) * 0.1, 3 * i, 3 * i + 3);
+      mixed.rotations[i * 4] = 1;
+      const byte = (i * 29) % 150;
+      mixed.colors[i * 4 + 3] = byte;
+      if (byte > 25.5) reference.push({ i, t: -mixed.centers[i * 3 + 2], alpha: byte / 255 });
+    }
+    mixed.bounds = computeBounds(mixed.centers, mixed.count);
+    reference.sort((a, b) => a.t - b.t || a.i - b.i);
+    let exact = true;
+    for (const near of [0.001, 1.5, 3.71, 6.2, 8.98]) {
+      for (const far of [2, 5, 8.99, Infinity]) {
+        for (const surfaceAlpha of [0.3, 0.5, 0.8, 0.98]) {
+          let through = 1;
+          const expected = reference.find((r) => r.t >= near && r.t <= far && (1 - (through *= 1 - r.alpha)) >= surfaceAlpha);
+          const hit = pickSplat(mixed, [0, 0, 0], [0, 0, -1], { near, far, surfaceAlpha });
+          if (hit?.splatIndex !== expected?.i || (hit && Math.abs(hit.alpha - (1 - through)) > 1e-9)) exact = false;
+        }
+      }
+    }
+    check("front-to-back heap matches a full depth sort across overlapping boxes, 80 clipping and opacity cases", exact);
     const { loadSpz } = await loadTsModule("src/viewer/splat/spzLoader.ts");
     const raw = new Uint8Array(16 + 10 * 65);
     const header = new DataView(raw.buffer);
@@ -622,8 +892,51 @@ try {
       }
   }
   {
-    const { resumeKey, ChunkedUpload } = await loadTsModule("src/api/uploader.ts");
+    const { reconstructionDraft } = await loadTsModule("src/console/components/ReconstructDrawer.tsx");
+    const { engineLabel, reconstructionEngines, visibleEngines } = await loadTsModule("src/console/format.ts");
+    const { mergeEngines } = await loadTsModule("src/console/useWorker.ts");
+    check("phone models are labelled as phone-generated and never advertised as a worker action",
+      engineLabel("device") === "手机生成" &&
+      mergeEngines(["device", "mock", "unknown"], ["brush", "device"]).join(",") === "mock,brush" &&
+      visibleEngines(["device"]).length === 0 &&
+      reconstructionEngines("device", ["mock"]).length === 0 &&
+      reconstructionEngines("device", ["device", "mock", "brush", "gsplat"]).join(",") === "brush,gsplat" &&
+      reconstructionEngines("mock", ["mock"]).join(",") === "mock");
+    const presets = { brush: { high: { target_frames: 120, max_splats: 800000, iterations: 12000,
+      max_image_edge: 1600, sh_degree: 3 } } };
+    const edits = { itersText: "13000" };
+    const draft = reconstructionDraft("brush", "high", presets, edits);
+    const polled = reconstructionDraft("brush", "high", structuredClone(presets), edits);
+    const modified = structuredClone(presets);
+    modified.brush.high.target_frames = 135;
+    const refreshed = reconstructionDraft("brush", "high", modified, edits);
+    const expected = JSON.stringify({ engine: "brush", preset: "high", iterations: 13000 });
+    check("high quality edits keep the baseline across polling and send only changed fields",
+      [draft, polled, refreshed].every(d => d.custom && JSON.stringify(d.request) === expected) &&
+      refreshed.frames === 135 && refreshed.itersText === "13000" && refreshed.splats === 800000);
+    check("unchanged, partial and cloud drafts preserve their own preset values",
+      !reconstructionDraft("brush", "high", presets, { itersText: "12000" }).custom &&
+      reconstructionDraft("brush", "high", presets, { itersText: "" }).itersText === "" &&
+      JSON.stringify(reconstructionDraft("gsplat", "high", undefined, { frames: 140, splats: 1000000 }).request) ===
+        JSON.stringify({ engine: "gsplat", preset: "high", target_frames: 140 }));
+  }
+  {
+    const { resumeKey, ChunkedUpload, uploadConfirmation, probeVideoDuration } = await loadTsModule("src/api/uploader.ts");
     const file = new File(["desk"], "desk.mp4", { lastModified: 100 });
+    const prevDoc = globalThis.document, prevWin = globalThis.window;
+    try {
+      const video = {
+        duration: 180.01, load() {}, removeAttribute() {},
+        set src(_url) { this.onloadedmetadata(); },
+      };
+      globalThis.document = { createElement: () => video };
+      globalThis.window = { setTimeout, clearTimeout };
+      check("duration preflight never rounds an overlong video into the 180 second allowance",
+        await probeVideoDuration(file) === 180.01);
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
     const key = await resumeKey("node", file, { engine: "brush" });
     check(
       "resume fingerprint binds node and engine",
@@ -632,7 +945,10 @@ try {
     );
     const prev = globalThis.window;
     const memory = new Map([[key, "upl_old"]]);
-    globalThis.window = { localStorage: { getItem: (k) => memory.get(k), removeItem: (k) => memory.delete(k) } };
+    globalThis.window = { localStorage: {
+      getItem: (k) => memory.get(k), setItem: (k, id) => memory.set(k, id), removeItem: (k) => memory.delete(k),
+    } };
+    const digest = createHash("sha256").update("desk").digest("hex");
     const api = {
       baseUrl: "test",
       nodeId: "node",
@@ -644,16 +960,33 @@ try {
         total_chunks: 1,
         received_chunks: [0],
       }),
-      uploadComplete: async (id, sha256) => ({
+      uploadComplete: async () => { throw new Error("a confirmed session should only read the receipt"); },
+      uploadReceipt: async (id) => ({
         archived: true,
         upload_id: id,
-        sha256,
+        sha256: digest,
         space_id: "s",
         job_id: "correct",
       }),
     };
     const done = await new ChunkedUpload(api, file, { engine: "brush" }, () => {}).start();
     check("resumed committed web upload replays receipt", done.job_id === "correct" && !memory.size);
+    const confirmation = (status, engine = "brush") => uploadConfirmation({ ...done, status }, engine);
+    check("upload confirmations distinguish queued, running, published, demo and recoverable originals",
+      confirmation("QUEUED").message.includes("排队") && confirmation("TRAINING").message.includes("进行中") &&
+      confirmation("COMPLETED").message.includes("已发布") && confirmation("COMPLETED", "mock").message.includes("演示") &&
+      ["FAILED", "CANCELLED", "RECOVERY_REQUIRED"].every(status => {
+        const info = confirmation(status);
+        return info.warning && info.message.includes("待恢复原片") && !info.message.includes("排队");
+      }) && confirmation(undefined).warning);
+    memory.set(key, "upl_old");
+    const complete = api.uploadReceipt;
+    api.uploadReceipt = async (...args) => ({ ...await complete(...args), status: "RECOVERY_REQUIRED" });
+    let recovered;
+    const saved = await new ChunkedUpload(api, file, { engine: "brush" }, p => { recovered = p; }).start();
+    check("a saved original without a job does not cause a duplicate upload or queue claim",
+      saved.status === "RECOVERY_REQUIRED" && recovered.phase === "done" &&
+      recovered.message.includes("待恢复原片") && !memory.size);
     for (const invalid of [
       { archived: false },
       { sha256: "different" },
@@ -661,10 +994,10 @@ try {
       { job_id: "" },
     ]) {
       memory.set(key, "upl_old");
-      api.uploadComplete = async (id, sha256) => ({
+      api.uploadReceipt = async (id) => ({
         archived: true,
         upload_id: id,
-        sha256,
+        sha256: digest,
         space_id: "s",
         job_id: "correct",
         ...invalid,
@@ -676,6 +1009,37 @@ try {
         phase === "error" && memory.has(key),
       );
     }
+    const opened = {
+      ...api,
+      uploadInit: async () => ({ upload_id: "upl_live", chunk_size: 1024, total_chunks: 1, received_chunks: [], warnings: [] }),
+      uploadChunk: async () => ({ received_chunks: [0] }),
+      uploadComplete: async id => ({ ...await complete(id), status: "QUEUED" }),
+    };
+    for (const [explicit, switchNode] of [[true,false], [false,false], [true,true]]) {
+      memory.clear();
+      let cancelled = 0;
+      const temp = { ...opened, cancelUpload: async id => { cancelled++; return { cancelled:true, upload_id:id }; } };
+      const transfer = new ChunkedUpload(temp, file, { engine: "brush" }, p => {
+        if (p.phase === "uploading") {
+          if (switchNode) temp.nodeId = "different";
+          transfer.cancel(explicit);
+        }
+      });
+      await transfer.start().catch(() => {});
+      const discarded = explicit && !switchNode;
+      check("only explicit cancellation of this node frees unfinished chunks " + JSON.stringify({ explicit, switchNode }),
+        discarded ? cancelled === 1 && !memory.size : cancelled === 0 && memory.get(key) === "upl_live");
+    }
+    memory.set(key, "upl_old");
+    const wrongSession = { ...api, uploadStatus: async () => ({ ...await api.uploadStatus(), upload_id: "other" }) };
+    const wrong = await new ChunkedUpload(wrongSession, file, { engine: "brush" }, () => {}).start().catch(e => e);
+    check("a mismatched status response cannot redirect or discard a resumed upload",
+      wrong instanceof Error && wrong.message.includes("上传会话") && memory.get(key) === "upl_old");
+    memory.clear();
+    globalThis.window.localStorage.setItem = () => { throw Error("quota"); };
+    const live = await new ChunkedUpload(opened, file, { engine: "brush" }, () => {}).start();
+    check("a full web storage quota does not interrupt an in-memory upload",
+      live.archived && live.upload_id === "upl_live" && live.sha256 === digest);
     globalThis.window = prev;
   }
 } finally {

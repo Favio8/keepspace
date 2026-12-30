@@ -104,6 +104,38 @@ function minOrbitDistance(radius: number): number {
   return Math.min(0.15, Math.max(0.01, radius * 0.005));
 }
 
+function setClipping(camera: PerspectiveCamera, radius: number): void {
+  camera.near = Math.min(0.05, Math.max(0.005, radius * 0.001));
+  camera.far = Math.max(100, radius * 60);
+  camera.updateProjectionMatrix();
+}
+
+/** A detached camera to sort and validate an incoming model before swapping the live rig. */
+export function cameraForPose(pose: CameraPose, bounds: SplatBounds, aspect: number): PerspectiveCamera {
+  const camera = new PerspectiveCamera(pose.fov, aspect);
+  setClipping(camera, bounds.radius);
+  const target = v3(pose.target);
+  const offset = v3(pose.position).sub(target);
+  const min = minOrbitDistance(bounds.radius);
+  if (offset.length() < min) offset.normalize().scale(min);
+  camera.position.copy(target).add(offset);
+  camera.up.copy(v3(pose.up).normalize());
+  camera.lookAt(target);
+  return camera;
+}
+
+/** A persisted camera can be finite yet point completely away from the cloud. */
+export function openingPose(pose: CameraPose, bounds: SplatBounds): CameraPose {
+  if (poseIsUsable(pose, bounds)) {
+    const dir = v3(pose.target).sub(v3(pose.position)).normalize();
+    // The box support point maximises depth along the view direction.
+    const farthest = [dir.x, dir.y, dir.z].reduce((sum, d, i) =>
+      sum + d * ((d < 0 ? bounds.min : bounds.max)[i]! - pose.position[i]!), 0);
+    if (farthest > Math.min(0.05, Math.max(0.005, bounds.radius * 0.001))) return pose;
+  }
+  return CameraRig.poseForBounds(bounds);
+}
+
 type DragMode = "none" | "orbit" | "pan" | "dolly" | "touch2";
 
 export class CameraRig {
@@ -371,9 +403,7 @@ export class CameraRig {
   setSceneBounds(bounds: SplatBounds): void {
     this.hasBounds = true;
     this.sceneRadius = bounds.radius;
-    this.camera.near = Math.min(0.05, Math.max(0.005, bounds.radius * 0.001));
-    this.camera.far = Math.max(100, bounds.radius * 60);
-    this.camera.updateProjectionMatrix();
+    setClipping(this.camera, bounds.radius);
     this.applyLimits();
   }
 

@@ -23,6 +23,7 @@ interface ZoneProps {
 /** Returns a user-facing reason when `f` cannot be uploaded, else null. */
 export function rejectVideo(f: File): string | null {
   if (!f.type.startsWith("video/") && !VIDEO_EXT.test(f.name)) return "请选择视频文件（.mp4 / .mov）";
+  if (f.size === 0) return "这段视频是空文件，请重新选择";
   if (f.size > MAX_SIZE) return "视频超过 2 GB 上限";
   return null;
 }
@@ -105,6 +106,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   const base = file.name.replace(/\.[^.]+$/, "");
   const [title, setTitle] = useState(`${captured.getFullYear()}.${String(captured.getMonth() + 1).padStart(2, "0")} ${base}`.slice(0, 60));
   const [location, setLocation] = useState("");
+  const [useEmbeddedLocation, setUseEmbeddedLocation] = useState(false);
   const [preset, setPreset] = useState<PresetName>("balanced");
   // The demo `mock` engine is only offered when nothing real exists (or it is the node default,
   // so the preselected engine never silently changes).
@@ -124,7 +126,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
 
   useEffect(() => {
     let alive = true;
-    void probeVideoDuration(file).then((d) => alive && setDuration(d));
+    void probeVideoDuration(file).catch(() => null).then((d) => alive && setDuration(d));
     return () => {
       alive = false;
     };
@@ -134,7 +136,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   const tooShort = typeof duration === "number" && duration < 10;
   // duration === undefined → still probing metadata; wait so duration_sec is sent to /init.
   const probing = duration === undefined;
-  const valid = !!engine && title.trim().length > 0 && title.length <= 60 && !tooLong && !probing;
+  const valid = !!engine && shownEngines.includes(engine) && title.trim().length > 0 && title.length <= 60 && !tooLong && !probing;
 
   const submit = (): void => {
     if (!valid) return;
@@ -143,6 +145,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
       title: title.trim(),
       captured_at: isoWithOffset(captured),
       location: location.trim() ? { name: location.trim(), lat: null, lng: null } : null,
+      include_embedded_location: useEmbeddedLocation,
       extract_audio: audio,
       preset,
       engine,
@@ -153,7 +156,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
   return (
     <Modal
       title="记录新空间"
-      subtitle="确认信息后开始上传并自动生成 3D 空间"
+      subtitle={engine === "mock" ? "只会保存原片和生成示例模型，不能还原视频中的场景。" : "确认后将完整原片发送到当前电脑。"}
       onClose={onCancel}
       width={520}
       footer={
@@ -169,7 +172,7 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
         <Icon name="film" size={18} />
         <span class="ks-filechip__name">{file.name}</span>
         <span class="num">{formatBytes(file.size)}</span>
-        <span class="num">{duration === undefined ? "…" : duration === null ? "时长未知" : `${duration}s`}</span>
+        <span class="num">{duration === undefined ? "…" : duration === null ? "时长未知" : `${Math.ceil(duration * 10) / 10}s`}</span>
       </div>
       {tooLong && <p class="ks-inline-error">视频超过 180 秒，请先裁剪后再上传</p>}
       {tooShort && <p class="ks-inline-warn">视频短于 10 秒，视角可能不足，重建质量会受影响</p>}
@@ -181,6 +184,11 @@ export function UploadDialog({ file, engines, defaultEngine, onCancel, onConfirm
         <label class="ks-field">
           <span>地点 <small>可选</small></span>
           <input value={location} maxLength={120} placeholder="例如：东区宿舍 402" onInput={(e) => setLocation((e.target as HTMLInputElement).value)} />
+        </label>
+        <label class="ks-check">
+          <input type="checkbox" name="include_embedded_location" checked={useEmbeddedLocation}
+            onChange={(e) => setUseEmbeddedLocation(e.currentTarget.checked)} />
+          <span>用视频自带的坐标标记空间</span>
         </label>
         <div class="ks-field">
           <span>画质预设</span>

@@ -131,6 +131,22 @@ function percentile(sorted: Float32Array, p: number): number {
 export const BOUNDS_SAMPLES = 16_384;
 
 /**
+ * Pick one repeatable row per non-overlapping stratum. A fixed stride systematically
+ * drops one of two interleaved surfaces at 2:1. A stateless integer mix keeps every
+ * SPZ plane in step even when a row straddles decompression chunks.
+ */
+export function sampledRow(index: number, count: number, retained: number): number {
+  if (count === retained) return index;
+  const begin = Math.floor(index * count / retained);
+  const end = Math.floor((index + 1) * count / retained);
+  if (end - begin < 2) return begin;
+  let x = Math.imul(index ^ (index >>> 16), 0x7feb352d);
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+  const fraction = ((x ^ (x >>> 16)) >>> 0) / 0x100000000;
+  return begin + Math.floor((end - begin) * fraction);
+}
+
+/**
  * Removes dead splats (opacity byte === 0) and malformed splats with non-finite center/scale
  * or negative scale. Compacts in place and shrinks backing buffers when > 10% are dropped.
  */
@@ -176,27 +192,25 @@ export function computeBounds(centers: Float32Array, count: number): SplatBounds
   if (count === 0) return { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], radius: 1 };
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  const step = Math.max(1, Math.floor(count / BOUNDS_SAMPLES));
-  const n = Math.ceil(count / step);
+  const n = Math.min(count, BOUNDS_SAMPLES);
   const axes = [new Float32Array(n), new Float32Array(n), new Float32Array(n)] as const;
-  let k = 0;
   for (let i = 0; i < count; i++) {
     for (let a = 0; a < 3; a++) {
       const v = centers[i * 3 + a] ?? 0;
       if (v < min[a]!) min[a] = v;
       if (v > max[a]!) max[a] = v;
     }
-    if (i % step === 0 && k < n) {
-      axes[0][k] = centers[i * 3] ?? 0;
-      axes[1][k] = centers[i * 3 + 1] ?? 0;
-      axes[2][k] = centers[i * 3 + 2] ?? 0;
-      k++;
-    }
+  }
+  for (let k = 0; k < n; k++) {
+    const j = sampledRow(k, count, n) * 3;
+    axes[0][k] = centers[j]!;
+    axes[1][k] = centers[j + 1]!;
+    axes[2][k] = centers[j + 2]!;
   }
   const center: [number, number, number] = [0, 0, 0];
   let radius = 0;
   for (let a = 0; a < 3; a++) {
-    const arr = axes[a]!.subarray(0, k).sort();
+    const arr = axes[a]!.sort();
     const lo = percentile(arr, 0.02);
     const hi = percentile(arr, 0.98);
     center[a] = (lo + hi) / 2;
@@ -220,8 +234,11 @@ export interface DecodeBudget {
 
 /** Mobile WebViews get a bounded working set even for desktop-quality archives. */
 export function deviceBudget(): DecodeBudget | undefined {
-  if (typeof navigator === "undefined" || !/Android|iPhone|iPad/i.test(navigator.userAgent)) return;
-  const ram = (navigator as Navigator & {deviceMemory?: number}).deviceMemory ?? 4;
+  if (typeof navigator === "undefined") return;
+  // iPadOS in desktop mode exposes a Mac UA but retains touch capabilities.
+  const tablet = /Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
+  if (!tablet && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return;
+  const ram = (navigator as Navigator & {deviceMemory?: number}).deviceMemory || 4;
   if (ram <= 2) return {maxPoints: 250000, maxDegree: 1};
   if (ram <= 4) return {maxPoints: 500000, maxDegree: 2};
   return {maxPoints: 650000, maxDegree: 3};

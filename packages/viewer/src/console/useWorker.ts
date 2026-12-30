@@ -442,7 +442,8 @@ export function useWorker(onJobFinished: (job: JobStatus) => void): WorkerHook {
     return () => window.clearInterval(t);
   }, [api, applyPairing, conn, handleErr]);
 
-  const enginesKey = mergeEngines(pairing?.available_engines, health?.engines_available).join(",");
+  const enginesKey = mergeEngines(pairing?.available_engines, health?.engines_available)
+    .filter(engine => engine !== "gsplat" || !pairing?.cloud_cleanup_pending).join(",");
   const engines = useMemo<EngineName[]>(
     () => (enginesKey ? (enginesKey.split(",") as EngineName[]) : []),
     [enginesKey],
@@ -502,7 +503,9 @@ export function mergeEngines(...lists: Array<readonly EngineName[] | null | unde
   const out: EngineName[] = [];
   for (const list of lists) {
     if (!Array.isArray(list)) continue;
-    for (const e of list as readonly unknown[]) if (typeof e === "string" && e !== "" && !out.includes(e as EngineName)) out.push(e as EngineName);
+    for (const e of list as readonly unknown[]) {
+      if ((e === "mock" || e === "brush" || e === "gsplat") && !out.includes(e)) out.push(e);
+    }
   }
   return out;
 }

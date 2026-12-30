@@ -6,7 +6,7 @@ import type { DecodeBudget } from "./splatData";
  * Compacts dead (α=0) and non-finite/invalid-scale splats via `compactDeadSplats()`.
  * `.splat` 格式：每个高斯 32 字节，自动过滤无效/透明高斯。
  */
-import { allocSplatData, compactDeadSplats, computeBounds, MAX_SPLAT_COUNT, normalizeQuat, type SplatData } from "./splatData";
+import { allocSplatData, compactDeadSplats, computeBounds, MAX_SPLAT_COUNT, normalizeQuat, sampledRow, type SplatData } from "./splatData";
 
 const ROW = 32;
 const MAX_LINEAR_SCALE = Math.exp(10);
@@ -17,13 +17,13 @@ export function loadSplatFile(buffer: ArrayBuffer, budget?: DecodeBudget): Splat
   }
   const count = buffer.byteLength / ROW;
   const n = Math.min(count, budget?.maxPoints ?? count);
-  if (n > MAX_SPLAT_COUNT) throw new Error(`.splat count ${n} exceeds safety limit (${MAX_SPLAT_COUNT})`);
+  if (count > MAX_SPLAT_COUNT) throw new Error(`.splat count ${count} exceeds safety limit (${MAX_SPLAT_COUNT})`);
   const f32 = new Float32Array(buffer);
   const u8 = new Uint8Array(buffer);
   const out = allocSplatData(n, "srgb"); // RGBA8 display colors, no SH
   const { centers, scales, rotations, colors } = out;
   for (let i = 0; i < n; i++) {
-    const row = Math.floor(i * count / n);
+    const row = sampledRow(i, count, n);
     const f = row * 8;
     const b = row * ROW;
     centers[i * 3] = f32[f]!;

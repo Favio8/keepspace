@@ -1,4 +1,5 @@
 /** Display formatting helpers (dates, sizes, durations). 显示格式化工具。 */
+import type { EngineName, Reconstruction } from "../api/types";
 
 const pad = (n: number): string => String(n).padStart(2, "0");
 
@@ -30,6 +31,7 @@ export function formatCount(n: number): string {
 
 /** Reconstruction engine labels: short (segmented buttons) and full (hint / tooltip). */
 const ENGINE_LABELS: Record<string, { short: string; full: string }> = {
+  device: { short: "手机", full: "手机生成" },
   gsplat: { short: "云端加速", full: "云端 GPU 加速（更快 · 细节更细腻）" },
   brush: { short: "电脑本地", full: "电脑本地重建（完全离线）" },
   mock: { short: "演示", full: "演示模式（快速生成示例，不做真实重建）" },
@@ -43,9 +45,15 @@ export function engineLabel(engine: string, variant: "short" | "full" = "full"):
  * Engines to offer in a visible switcher: the demo `mock` engine is hidden once a real engine
  * exists, except when it is `keep` (the node default / current pick, so nothing switches silently).
  */
-export function visibleEngines<T extends string>(engines: readonly T[], keep?: T | null): T[] {
-  const real = engines.filter((e) => e !== "mock" || e === keep);
-  return real.some((e) => e !== "mock") ? real : [...engines];
+export function visibleEngines(engines: readonly EngineName[], keep?: EngineName | null): EngineName[] {
+  const real: EngineName[] = engines.filter((e) => e === "brush" || e === "gsplat");
+  if (engines.includes("mock") && (real.length === 0 || keep === "mock")) real.push("mock");
+  return real;
+}
+
+/** A demo may be replayed explicitly, but cannot replace a real reconstruction. */
+export function reconstructionEngines(source: Reconstruction["engine"], engines: readonly EngineName[]): EngineName[] {
+  return visibleEngines(engines).filter((engine) => engine !== "mock" || source === "mock");
 }
 
 /** "PSNR 29.4 dB", or null when the Worker reported no (finite) PSNR. */

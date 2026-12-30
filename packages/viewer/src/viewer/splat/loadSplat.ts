@@ -17,6 +17,8 @@ export const SUPPORTED_FORMATS: SplatFormat[] = ["ply", "spz", "splat"];
 
 /** Payloads at or above this byte size decode off the main thread in the inline DecodeWorker. */
 const WORKER_DECODE_THRESHOLD = 128 * 1024;
+const WORKER_START_TIMEOUT_MS = 1800;
+const WORKER_DECODE_TIMEOUT_MS = 23000;
 export const inputLimit = (): number => deviceBudget() ? 32 * 1024 * 1024 : Infinity;
 const budgetError = (): Error => new Error("模型超过手机内存预算，请重新下载手机副本");
 
@@ -313,18 +315,15 @@ async function decodeAsync(format: SplatFormat, bytes: Uint8Array, signal?: Abor
   return new Promise<SplatData>((resolve, reject) => {
     let ready = false;
     let settled = false;
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      if (!ready) return fallbackSync();
-      settled = true;
-      cleanup();
-      reject(new Error("模型解码超时，请重试"));
-    }, 25000);
+    // No bytes have left this thread until the ready handshake. If a WebView
+    // silently blocks a Blob worker, keep most of the host's 30s budget for decode.
+    let timeout = setTimeout(() => fallbackSync(), WORKER_START_TIMEOUT_MS);
     const cleanup = (): void => {
       clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
       worker.onmessage = null;
       worker.onerror = null;
+      worker.onmessageerror = null;
       worker.terminate();
     };
     const fallbackSync = (): void => {
@@ -355,6 +354,13 @@ async function decodeAsync(format: SplatFormat, bytes: Uint8Array, signal?: Abor
       if (msg && "type" in msg && msg.type === "ready") {
         if (ready) return;
         ready = true;
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error("模型解码超时，请重试"));
+        }, WORKER_DECODE_TIMEOUT_MS);
         try {
           const buffer = ownBuffer(bytes);
           const req: DecodeRequest = { id, format, buffer, budget: deviceBudget() };
@@ -371,7 +377,7 @@ async function decodeAsync(format: SplatFormat, bytes: Uint8Array, signal?: Abor
         else reject(new Error(msg.error));
       }
     };
-    worker.onerror = () => {
+    worker.onerror = worker.onmessageerror = () => {
       if (settled) return;
       if (!ready) {
         // Worker failed / CSP-blocked before `"ready"`: buffer was NOT transferred/neutered.
@@ -409,7 +415,10 @@ export async function loadSplatSource(
   const head = bytes.subarray(0, Math.min(16, totalBytes));
   const byExt = source.url ? formatFromUrl(source.url) : null;
   const bySize: SplatFormat | null = looksLikeSplat(bytes) ? "splat" : null;
-  const format = sniffFormat(head) ?? source.format ?? byExt ?? bySize;
+  const declared = source.format ?? byExt;
+  // The first bytes of a raw .splat are an arbitrary float, occasionally even
+  // a gzip signature. Honour explicit raw format only after checking actual rows.
+  const format = declared === "splat" && bySize ? "splat" : sniffFormat(head) ?? declared ?? bySize;
   if (!format) throw new Error("Unrecognized splat format (expected .ply, .spz or .splat)");
   const data = await decodeAsync(format, bytes, signal);
   throwIfAborted(signal);

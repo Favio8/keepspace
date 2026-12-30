@@ -8,8 +8,8 @@ import type { JSX } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { CameraPose, MemoryPin } from "../bridge/protocol";
 import { ApiError } from "../api/client";
-import type { JobStatus, ReconstructRequest, SpaceDetail } from "../api/types";
-import type { UploadMeta } from "../api/uploader";
+import type { EngineName, JobStatus, ReconstructRequest, SpaceDetail } from "../api/types";
+import { uploadConfirmation, type UploadMeta } from "../api/uploader";
 import { isTauriDesktop, notifyDesktopReady, onDesktopOpenPairing } from "../desktop/tauriBridge";
 import type { SpaceEdit } from "./components/Hud";
 import { Icon } from "./components/Icon";
@@ -60,7 +60,7 @@ export function App(): JSX.Element {
   const closePairing = useCallback(() => setPairingOpen(false), []);
 
   const onJobFinished = useCallback((job: JobStatus) => {
-    if (job.status === "COMPLETED") toast(`「${job.title}」重建完成`, "success", 4500);
+    if (job.status === "COMPLETED") toast(`「${job.title}」${job.engine === "mock" ? "演示模型已生成" : "重建完成"}`, "success", 4500);
     else if (job.status === "FAILED") toast(`「${job.title}」重建失败：${job.error_message ?? job.error_code ?? ""}`, "error", 6000);
     const w = workerRef.current;
     if (!w) return;
@@ -81,7 +81,7 @@ export function App(): JSX.Element {
   const { api, conn } = worker;
   const online = conn === "online";
   const uploads = useUploads(api);
-  type Capture = { capture_id: string; title: string; engine: string };
+  type Capture = { capture_id: string; title: string; engine: EngineName };
   const [captures, setCaptures] = useState<Capture[]>([]);
   const [reviewFolders,setReviewFolders] = useState<string[]>([]);
   const [captureRefresh, refreshCaptures] = useState(0);
@@ -105,6 +105,11 @@ export function App(): JSX.Element {
     } catch (error) { toast(errText(error),"error"); }
   };
   const retryCapture = async (id: string, engine: string) => {
+    if (!online || !worker.engines.some(e => e === engine)) {
+      toast("该引擎暂不可用，请检查电脑配置或选择其他方式", "warn");
+      return;
+    }
+    if (engine === "mock" && !window.confirm("演示模式只会生成示例模型。要保留原片并生成演示吗？")) return;
     if (engine === "gsplat" &&
         !window.confirm("重试将发送抽帧图片和稀疏点云到 Colab，并使用云端 GPU 配额。继续？")) return;
     try {
@@ -439,9 +444,15 @@ export function App(): JSX.Element {
 
   const startUpload = async (file: File, meta: UploadMeta): Promise<void> => {
     const res = await uploads.start(file, meta);
-    if (res === "failed") toast("上传未完成，可重新拖入同一文件断点续传", "warn", 5000);
+    if (res === "failed") {
+      toast("上传未确认，请保留原片并查看任务详情", "warn", 5000);
+      refreshCaptures(n => n + 1);
+    }
     else if (res !== "cancelled" && res !== "duplicate") {
-      toast("上传完成，已开始重建", "success");
+      const confirmation = uploadConfirmation(res, meta.engine);
+      toast(confirmation.message, confirmation.warning ? "warn" : "success", confirmation.warning ? 6000 : 3500);
+      if (confirmation.warning) refreshCaptures(n => n + 1);
+      if (res.status === "COMPLETED") void worker.refreshSpaces();
       void worker.refreshJobs();
     }
   };
@@ -510,6 +521,7 @@ export function App(): JSX.Element {
         onSelect={selectSpace}
         onOpenPairing={() => setPairingOpen(true)}
         captures={captures}
+        engines={online ? worker.engines : []}
         reviewFolders={reviewFolders}
         onPurgeCapture={purgeCapture}
         onRetryCapture={retryCapture}
@@ -546,9 +558,14 @@ export function App(): JSX.Element {
           key={`${uploadFile.name}:${uploadFile.size}:${uploadFile.lastModified}`}
           file={uploadFile}
           engines={online ? worker.engines : []}
-          defaultEngine={worker.pairing?.engine ?? null}
+          defaultEngine={worker.pairing?.engine === "mock" ? null : worker.pairing?.engine ?? null}
           onCancel={closeUpload}
           onConfirm={(meta) => {
+            if (!online || !meta.engine || !worker.engines.includes(meta.engine)) {
+              toast("该引擎暂不可用，请检查电脑配置或选择其他方式", "warn");
+              return;
+            }
+            if (meta.engine === "mock" && !window.confirm("电脑目前仅提供演示。上传后会保存原片并生成示例模型，无法还原视频中的真实空间。继续吗？")) return;
             const f = uploadFile;
             setUploadFile(null);
             void startUpload(f, meta);

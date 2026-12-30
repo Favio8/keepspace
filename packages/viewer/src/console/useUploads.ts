@@ -97,7 +97,9 @@ export function useUploads(api: ApiClient): UploadsHook {
 
   const cancel = useCallback((key: string) => {
     const runId = instanceIds.current.get(key);
-    running.current.get(key)?.cancel();
+    // Closing the page keeps a resumable session. Only an explicit cancel
+    // requests the Worker to release unfinished chunks and disk reservations.
+    running.current.get(key)?.cancel(true);
     clearTimer(key);
     timers.current.set(key, window.setTimeout(() => dismissIfCurrent(key, runId), 1200));
   }, [clearTimer, dismissIfCurrent]);

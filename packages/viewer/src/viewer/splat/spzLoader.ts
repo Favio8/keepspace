@@ -12,6 +12,7 @@ import {
   computeBounds,
   MAX_SPLAT_COUNT,
   normalizeQuat,
+  sampledRow,
   shBytesPerSplat,
   type ShDegree,
   type SplatData,
@@ -28,7 +29,7 @@ const SCALE_LUT = new Float32Array(256);
 for (let b = 0; b < 256; b++) SCALE_LUT[b] = Math.exp(b / 16 - 10);
 
 export function isGzip(bytes: Uint8Array): boolean {
-  return bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  return bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 8;
 }
 
 /** SPZ stores one plane per attribute. Sample the same source rows in every
@@ -88,7 +89,7 @@ export function compactSpz(input: Uint8Array, budget: DecodeBudget): Uint8Array 
         continue;
       }
       while (plane.row < retained) {
-        const start = plane.start + Math.floor((plane.row * count) / retained) * plane.width;
+        const start = plane.start + sampledRow(plane.row, count, retained) * plane.width;
         if (start >= end) break;
         const last = Math.min(start + plane.take, end);
         for (let src = Math.max(offset, start); src < last; src++)
@@ -171,7 +172,7 @@ export function loadSpz(buffer: ArrayBuffer | Uint8Array, budget?: DecodeBudget)
   if (keepStride > 0) out.sh = new Uint8Array(count * keepStride);
   const posScale = 1 / (1 << fractionalBits);
   for (let i = 0; i < count; i++) {
-    const src = Math.floor(i * n / count);
+    const src = sampledRow(i, n, count);
     if (out.sh) {
       const from = shOff + src * shStride;
       for (let j = 0; j < keepStride; j++) out.sh[i * keepStride + j] = raw[from + j]!;

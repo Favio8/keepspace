@@ -62,7 +62,7 @@ export function useViewerEngine(
         lastPct = pct;
         patch({ progress: pct === null ? null : pct / 100 });
       },
-      onLoaded: (info) => patch({ phase: "ready", info, progress: 1 }),
+      onFirstFrame: (info) => patch({ phase: "ready", info, progress: 1, error: null }),
       onClear: () => {
         lastPct = undefined;
         patch({ phase: "idle", progress: null, info: null, error: null, swaying: false });

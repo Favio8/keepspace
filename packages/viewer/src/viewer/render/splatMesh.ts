@@ -154,11 +154,14 @@ export class SplatMesh {
     this.validateTextureLimits(n);
 
     const initial = new Uint32Array(n);
-    for (let i = 0; i < n; i++) initial[i] = i;
     this.latestIndices = initial;
-    this._visibleCount = n;
-
-    this.initGpuResources(initial, n);
+    // No geometry is drawable until a real depth order has been uploaded.
+    try {
+      this.initGpuResources(initial, 0);
+    } catch (error) {
+      this.freeGpuResources();
+      throw error;
+    }
 
     const bounds = { center: data.bounds.center, radius: data.bounds.radius };
     this.sorter = new SplatSorter(data.centers, n, bounds, initial, (sorted, visible) => {
@@ -167,8 +170,6 @@ export class SplatMesh {
       this._hasSorted = true;
       this.uploadSortedIndices(sorted, visible);
     });
-    // Synchronous mode sorts on the first `prepare()` before draw; worker mode holds until first result lands.
-    this._hasSorted = this.sorter.mode === "main-thread";
   }
 
   private validateTextureLimits(n: number): { splatH: number; degree: number; shH: number; sourceDegree: number } {
@@ -251,13 +252,13 @@ export class SplatMesh {
     const vbo1 = gl.createBuffer();
     const vao0 = gl.createVertexArray();
     const vao1 = gl.createVertexArray();
-    if (!quadVbo || !quadEbo || !vbo0 || !vbo1 || !vao0 || !vao1) {
-      throw new Error("Failed to allocate WebGL2 splat buffers");
-    }
     this.quadVbo = quadVbo;
     this.quadEbo = quadEbo;
     this.indexVbos = [vbo0, vbo1];
     this.vaos = [vao0, vao1];
+    if (!quadVbo || !quadEbo || !vbo0 || !vbo1 || !vao0 || !vao1) {
+      throw new Error("Failed to allocate WebGL2 splat buffers");
+    }
     this.vboSlot = 0;
 
     gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
@@ -308,11 +309,11 @@ export class SplatMesh {
   }
 
   /** Draws all visible splats into the currently bound framebuffer/viewport. */
-  render(camera: PerspectiveCamera, renderW: number, renderH: number): void {
-    if (this.disposed || !this.program || !this.locs || this._visibleCount <= 0) return;
+  render(camera: PerspectiveCamera, renderW: number, renderH: number): boolean {
+    if (this.disposed || !this._hasSorted || !this.program || !this.locs || this._visibleCount <= 0) return false;
     const gl = this.gl;
     const vao = this.vaos[this.vboSlot];
-    if (!vao || !this.splatTex || !this.shTex) return;
+    if (!vao || !this.splatTex || !this.shTex) return false;
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.locs.uView, false, camera.viewMatrix);
@@ -342,6 +343,7 @@ export class SplatMesh {
     gl.bindVertexArray(vao);
     gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, this._visibleCount);
     gl.bindVertexArray(null);
+    return true;
   }
 
   get hasSorted(): boolean {
@@ -394,6 +396,10 @@ export class SplatMesh {
     if (this.disposed) return;
     this.disposed = true;
     this.sorter.dispose();
+    this.freeGpuResources();
+  }
+
+  private freeGpuResources(): void {
     const gl = this.gl;
     if (!gl.isContextLost()) {
       if (this.vaos[0]) gl.deleteVertexArray(this.vaos[0]);

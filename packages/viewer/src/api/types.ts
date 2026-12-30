@@ -81,7 +81,8 @@ export interface Location {
 
 export interface Reconstruction {
   partial?: boolean;
-  engine: EngineName;
+  /** `device` records the source of a phone export; it is never a Worker command. */
+  engine: EngineName | "device";
   preset: PresetName;
   frames_used: number;
   splat_count: number;
@@ -167,6 +168,7 @@ export interface UploadInitRequest {
   title?: string;
   captured_at?: string;
   location?: Location | null;
+  include_embedded_location?: boolean;
   extract_audio?: boolean;
   preset?: PresetName;
   engine?: EngineName | null;
@@ -196,9 +198,11 @@ export interface UploadStatus {
 export interface UploadCompleteResponse {
   archived: boolean;
   upload_id: string;
+  /** The stable capture identifier, even when recovery created another job. */
   job_id: string;
+  active_job_id?: string | null;
   space_id: string;
-  status: JobState;
+  status: JobState | "RECOVERY_REQUIRED" | "UNAVAILABLE";
   sha256: string;
 }
 

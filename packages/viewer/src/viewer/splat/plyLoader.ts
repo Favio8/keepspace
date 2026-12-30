@@ -15,6 +15,7 @@ import {
   MAX_SPLAT_COUNT,
   normalizeQuat,
   quantizeSh,
+  sampledRow,
   shCoeffs,
   sigmoid,
   type ShDegree,
@@ -243,7 +244,7 @@ export function loadPly(input: ArrayBuffer | Uint8Array, budget?: DecodeBudget):
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const get = (p: PlyProperty, base: number): number => readValue(view, p.type, base + p.offset, le);
     for (let i = 0; i < n; i++) {
-      const base = offset + Math.floor(i * inputCount / n) * stride;
+      const base = offset + sampledRow(i, inputCount, n) * stride;
       centers[i * 3] = get(pos[0]!, base);
       centers[i * 3 + 1] = get(pos[1]!, base);
       centers[i * 3 + 2] = get(pos[2]!, base);

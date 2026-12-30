@@ -153,24 +153,56 @@ function rayBoxEntry(
   return t0 <= t1 ? t0 : -1;
 }
 
-interface Candidate { t: number; a: number; m2: number; i: number }
+interface Candidate { t: number; a: number; i: number }
+
+// Pending intersections form a min-heap. Large translucent surfaces can intersect
+// thousands of overlapping boxes. Sorting the entire hit list at every box used
+// to revisit the same far hits quadratically. Ties follow the stable source order.
+const earlier = (a: Candidate, b: Candidate): boolean => a.t < b.t || (a.t === b.t && a.i < b.i);
+function enqueueHit(hits: Candidate[], hit: Candidate): void {
+  let at = hits.length;
+  while (at > 0) {
+    const parent = (at - 1) >>> 1;
+    if (!earlier(hit, hits[parent]!)) break;
+    hits[at] = hits[parent]!;
+    at = parent;
+  }
+  hits[at] = hit;
+}
+
+function dequeueHit(hits: Candidate[]): Candidate {
+  const first = hits[0]!;
+  const last = hits.pop()!;
+  if (hits.length > 0) {
+    let at = 0;
+    while (2 * at + 1 < hits.length) {
+      let child = 2 * at + 1;
+      if (child + 1 < hits.length && earlier(hits[child + 1]!, hits[child]!)) child++;
+      if (!earlier(hits[child]!, last)) break;
+      hits[at] = hits[child]!;
+      at = child;
+    }
+    hits[at] = last;
+  }
+  return first;
+}
 
 // Reusable scratch arrays for block sorting & hit accumulation (zero per-pick array churn).
 let scratchCap = 0;
 let scratchBlocks = new Int32Array(0);
-let scratchT0 = new Float32Array(0);
+let scratchT0 = new Float64Array(0);
 const scratchHits: Candidate[] = [];
 
 function ensureScratch(cap: number): void {
   if (cap <= scratchCap) return;
   const next = Math.max(256, cap);
   scratchBlocks = new Int32Array(next);
-  scratchT0 = new Float32Array(next);
+  scratchT0 = new Float64Array(next);
   scratchCap = next;
 }
 
 /** In-place quicksort of parallel (blocks, t0) arrays by entry distance ascending. */
-function sortHitBlocks(blocks: Int32Array, t0: Float32Array, lo: number, hi: number): void {
+function sortHitBlocks(blocks: Int32Array, t0: Float64Array, lo: number, hi: number): void {
   while (lo < hi) {
     if (hi - lo < 16) {
       for (let i = lo + 1; i <= hi; i++) {
@@ -219,12 +251,29 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
   const near = opts.near ?? 1e-3;
   const far = opts.far ?? Infinity;
   const [ox, oy, oz] = origin;
-  const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+  const len = Math.hypot(dir[0], dir[1], dir[2]);
+  if (!Number.isFinite(len) || len <= 0 || !origin.every(Number.isFinite) || far < near) return null;
   const dx = dir[0] / len, dy = dir[1] / len, dz = dir[2] / len;
   const { centers: c, scales: s, rotations: q, colors } = data;
   const minAlphaByte = minOpacity * 255;
   const hits = scratchHits;
   hits.length = 0;
+  let transmittance = 1;
+  let clipT = far;
+  let clipIndex = Infinity;
+  let batchEnd: Candidate | undefined;
+  let batchTransmission = 1;
+  const consumeBefore = (nextT0: number): PickHit | null => {
+    while (hits.length && hits[0]!.t < nextT0) {
+      const hit = dequeueHit(hits);
+      transmittance *= 1 - Math.min(0.99, hit.a);
+      if (1 - transmittance >= surfaceAlpha) {
+        hits.length = 0;
+        return toHit(origin, [dx, dy, dz], hit, 1 - transmittance);
+      }
+    }
+    return null;
+  };
 
   const test = (i: number): void => {
     if (colors[i * 4 + 3]! <= minAlphaByte) return;
@@ -232,7 +281,7 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
     const tc = vx * dx + vy * dy + vz * dz;
     const sx = s[i * 3]!, sy = s[i * 3 + 1]!, sz = s[i * 3 + 2]!;
     const reach = cutoff * Math.max(sx, sy, sz);
-    if (tc < near - reach || tc > far + reach) return;
+    if (tc < near - reach || tc > clipT + reach) return;
     const perp2 = vx * vx + vy * vy + vz * vz - tc * tc;
     if (perp2 > reach * reach) return;
 
@@ -250,12 +299,23 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
     const dd = ldx * ldx + ldy * ldy + ldz * ldz;
     if (dd < 1e-20) return;
     const t = -(lox * ldx + loy * ldy + loz * ldz) / dd;
-    if (t < near || t > far) return;
+    if (!Number.isFinite(t) || t < near || t > clipT || (t === clipT && i > clipIndex)) return;
     const px = lox + t * ldx, py = loy + t * ldy, pz = loz + t * ldz;
     const m2 = px * px + py * py + pz * pz;
-    if (m2 > cutoff2) return;
+    if (!Number.isFinite(m2) || m2 > cutoff2) return;
     const a = (colors[i * 4 + 3]! / 255) * Math.exp(-0.5 * m2);
-    hits.push({ t, a, m2, i });
+    const hit = { t, a, i };
+    enqueueHit(hits, hit);
+    // Any subset that is itself opaque enough bounds the final hit from
+    // behind. Do not enqueue an arbitrarily deep stack of co-located splats.
+    if (!batchEnd || earlier(batchEnd, hit)) batchEnd = hit;
+    batchTransmission *= 1 - Math.min(0.99, a);
+    if (1 - batchTransmission > surfaceAlpha + 1e-9) {
+      clipT = batchEnd.t;
+      clipIndex = batchEnd.i;
+      batchEnd = undefined;
+      batchTransmission = 1;
+    }
   };
 
   if (minAlphaByte >= DEFAULT_MIN_OPACITY * 255 - 1e-6 && cutoff <= DEFAULT_SIGMA) {
@@ -278,20 +338,8 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
     // the next block's entry `t0` already reach `surfaceAlpha` (guaranteed exact!).
     for (let hIdx = 0; hIdx < hitCount; hIdx++) {
       const nextT0 = scratchT0[hIdx]!;
-      if (hits.length > 0 && hIdx > 0) {
-        hits.sort((h1, h2) => h1.t - h2.t || h1.i - h2.i);
-        let tr = 1;
-        for (let k = 0; k < hits.length; k++) {
-          const cand = hits[k]!;
-          if (cand.t > nextT0) break;
-          tr *= 1 - Math.min(0.99, cand.a);
-          if (1 - tr >= surfaceAlpha) {
-            const out = toHit(origin, [dx, dy, dz], cand, 1 - tr);
-            hits.length = 0;
-            return out;
-          }
-        }
-      }
+      const result = consumeBefore(nextT0);
+      if (result) return result;
       const b = scratchBlocks[hIdx]!;
       const end = Math.min(data.count, (b + 1) * PICK_BLOCK_SIZE);
       for (let k = b * PICK_BLOCK_SIZE; k < end; k++) test(order[k]!);
@@ -299,20 +347,7 @@ export function pickSplat(data: SplatData, origin: Vec3, dir: Vec3, opts: PickOp
   } else {
     for (let i = 0; i < data.count; i++) test(i);
   }
-  if (hits.length === 0) return null;
-
-  hits.sort((h1, h2) => h1.t - h2.t || h1.i - h2.i);
-  let transmittance = 1;
-  for (const h of hits) {
-    transmittance *= 1 - Math.min(0.99, h.a);
-    if (1 - transmittance >= surfaceAlpha) {
-      const out = toHit(origin, [dx, dy, dz], h, 1 - transmittance);
-      hits.length = 0;
-      return out;
-    }
-  }
-  hits.length = 0;
-  return null;
+  return consumeBefore(Infinity);
 }
 
 function toHit(o: Vec3, d: Vec3, h: Candidate, alpha: number): PickHit {

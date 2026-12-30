@@ -1,6 +1,6 @@
 /** Floating frosted HUD pieces for the 3D workspace. 3D 工作区悬浮磨砂控件。 */
 import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { SpaceDetail } from "../../api/types";
 import type { LoadedInfo } from "../../viewer/viewerEngine";
 import { engineLabel, formatCount, formatDate, formatPsnr } from "../format";
@@ -49,11 +49,13 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
   }, []);
 
   // Another space (or read-only mode) cancels any half-finished edit / armed delete.
-  useEffect(() => {
+  useLayoutEffect(() => {
     setEditing(false);
     setConfirm(false);
   }, [space.id, readOnly]);
-  useEffect(() => setTech(false), [space.id]);
+  // Reset before paint. A delayed passive effect used to close technical
+  // details when a user opened them immediately after a space was selected.
+  useLayoutEffect(() => setTech(false), [space.id]);
   useEffect(() => {
     if (editing) titleInput.current?.select();
   }, [editing]);
@@ -193,7 +195,7 @@ export function HudInfo({ space, format, renderInfo, readOnlyReason, onRename, o
           <div data-k="engine"><dt>生成方式</dt><dd title={r.engine}>{engineLabel(r.engine)}</dd></div>
           <div data-k="splats"><dt>高斯点数</dt><dd class="num">{formatCount(r.splat_count)} splats</dd></div>
           {format && <div data-k="format"><dt>文件格式</dt><dd class="mono">.{format}</dd></div>}
-          {psnr && <div data-k="psnr"><dt>重建质量</dt><dd class="num" title="训练视角重建质量 (峰值信噪比)">{psnr}</dd></div>}
+          {psnr && <div data-k="psnr"><dt>重建质量</dt><dd class="num" title={r.engine === "device" ? "手机模型在留出视角的峰值信噪比" : "峰值信噪比，各引擎的评测视角可能不同"}>{psnr}</dd></div>}
           {renderInfo && (
             <div data-k="render"><dt>本次载入</dt><dd class="num">{renderInfo.loadMs} ms · {renderInfo.sortMode === "worker" ? "后台排序 (worker)" : "主线程排序"}</dd></div>
           )}

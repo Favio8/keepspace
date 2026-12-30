@@ -361,7 +361,7 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const closeLightbox = useCallback(() => setLightbox(null), []);
 
   const clean = mode === "clean";
-  const noRawReason = !space?.has_raw_video ? "原始视频已清理，无法重新生成" : !p.canReconstruct ? "电脑离线或演示模式下无法重新生成" : null;
+  const noRawReason = !space?.has_raw_video ? "当前空间未附带原片，无法重新生成" : !p.canReconstruct ? "电脑离线或演示模式下无法重新生成" : null;
   const readOnlyReason = p.canWrite ? null : p.demo ? "演示模式下无法修改空间" : "节点离线，无法修改空间";
 
   const tools: ToolItem[] = [
@@ -376,7 +376,9 @@ export function Workspace(p: WorkspaceProps): JSX.Element {
   const lightboxPin = lightbox && viewPin && viewPin.id === lightbox.pinId ? viewPin : null;
 
   return (
-    <main class={`ks-workspace${clean ? " is-clean" : ""}${sheetVisible ? " has-sheet" : ""}`} ref={root} data-mode={mode}>
+    <main class={`ks-workspace${clean ? " is-clean" : ""}${sheetVisible ? " has-sheet" : ""}`} ref={root} data-mode={mode}
+      aria-busy={state.phase === "loading" || !!p.loadingSpaceId}
+      data-loaded-space={state.phase === "ready" && !state.error ? state.info?.spaceId : undefined}>
       <div class="ks-stage" ref={host} />
       <div class="ks-stage__frame" aria-hidden="true" />
 

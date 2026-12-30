@@ -6,14 +6,21 @@
 import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { EngineName, PresetName, ReconstructRequest, SpaceDetail } from "../../api/types";
-import { engineLabel, formatCount, formatPsnr, visibleEngines } from "../format";
+import { engineLabel, formatCount, formatPsnr, reconstructionEngines } from "../format";
 import { Icon } from "./Icon";
 
 // Mirrors the Worker's preset table (apps/worker/app/config.py `resolve_preset_params`).
-const DEFAULTS: Record<Exclude<PresetName, "custom">, { label: string; frames: number; splats: number; iters: number }> = {
-  fast: { label: "快速", frames: 45, splats: 250_000, iters: 3500 },
-  balanced: { label: "标准", frames: 80, splats: 500_000, iters: 7000 },
-  high: { label: "超清", frames: 120, splats: 800_000, iters: 12_000 },
+type Preset = Exclude<PresetName, "custom">;
+const LABELS = { fast: "快速", balanced: "标准", high: "超清" };
+const DEFAULTS = {
+  fast: { target_frames: 45, max_splats: 250_000, iterations: 3500 },
+  balanced: { target_frames: 80, max_splats: 500_000, iterations: 7000 },
+  high: { target_frames: 120, max_splats: 800_000, iterations: 12_000 },
+};
+const CLOUD_DEFAULTS = {
+  fast: { target_frames: 60, max_splats: 350_000, iterations: 5000 },
+  balanced: { target_frames: 100, max_splats: 600_000, iterations: 10_000 },
+  high: { target_frames: 150, max_splats: 1_000_000, iterations: 18_000 },
 };
 
 type ModelVersion = import("../../api/types").ModelVersion;
@@ -36,6 +43,24 @@ const clampIters = (raw: string, fallback: number): number => {
   return Number.isFinite(v) && raw.trim() !== "" ? Math.max(ITER_MIN, Math.min(ITER_MAX, v)) : fallback;
 };
 
+type Edits = { frames?: number; splats?: number; itersText?: string };
+
+/** Polling can replace the preset table. Keep only user edits in state and resolve untouched fields live. */
+export function reconstructionDraft(engine: EngineName, preset: Preset, presets: Props["presets"], edits: Edits) {
+  const base = presets?.[engine]?.[preset] ?? (engine === "gsplat" ? CLOUD_DEFAULTS : DEFAULTS)[preset];
+  const frames = edits.frames ?? base.target_frames;
+  const splats = edits.splats ?? base.max_splats;
+  const itersText = edits.itersText ?? String(base.iterations);
+  const iters = clampIters(itersText, base.iterations);
+  const changes: ReconstructRequest = {};
+  if (frames !== base.target_frames) changes.target_frames = frames;
+  if (splats !== base.max_splats) changes.max_splats = splats;
+  if (iters !== base.iterations) changes.iterations = iters;
+  // Sending "custom" discards the baseline's unexposed image resolution and SH degree.
+  return { base, frames, splats, itersText, iters, custom: Object.keys(changes).length > 0,
+    request: { engine, preset, ...changes } };
+}
+
 export function ReconstructDrawer({ space, presets, api, onRestore, engines, defaultEngine, disabledReason, onSubmit, onClose }: Props): JSX.Element {
   const [history, setHistory] = useState<ModelVersion[]>([]);
   const [restoreCamera,setRestoreCamera] = useState(false);
@@ -51,30 +76,19 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
     return () => { live = false; };
   }, [api, versionsPath, space.model_version]);
   const startPreset = space.reconstruction.preset === "custom" ? "balanced" : space.reconstruction.preset;
-  // The demo `mock` engine is hidden once the node offers a real one.
-  const engineList = visibleEngines(engines.length ? engines : [space.reconstruction.engine]);
+  const source = space.reconstruction.engine;
+  const engineList = reconstructionEngines(source, engines);
   // Re-run with the engine that produced the current model when the node still offers it.
-  const startEngine = engineList.includes(space.reconstruction.engine)
-    ? space.reconstruction.engine
-    : defaultEngine && engineList.includes(defaultEngine) ? defaultEngine : engineList[0]!;
+  const startEngine = source !== "device" && engineList.includes(source)
+    ? source
+    : defaultEngine && engineList.includes(defaultEngine) ? defaultEngine : engineList[0] ?? "brush";
   const [engine, setEngine] = useState<EngineName>(startEngine);
-  const PRESETS = { ...DEFAULTS };
-  for (const p of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) {
-    const configured = presets?.[engine]?.[p];
-    if (configured) PRESETS[p] = {
-      label: DEFAULTS[p].label, frames: configured.target_frames,
-      splats: configured.max_splats, iters: configured.iterations,
-    };
-  }
-  const [preset, setPreset] = useState<Exclude<PresetName, "custom">>(startPreset);
-  const [frames, setFrames] = useState(PRESETS[startPreset].frames);
-  const [splats, setSplats] = useState(PRESETS[startPreset].splats);
-  // Free-form text while typing; clamped only on blur / submit.
-  const [itersText, setItersText] = useState(String(PRESETS[startPreset].iters));
+  const [preset, setPreset] = useState<Preset>(startPreset);
+  const [edits, setEdits] = useState<Edits>({});
+  const { base, frames, splats, itersText, iters, custom, request } = reconstructionDraft(engine, preset, presets, edits);
   const [busy, setBusy] = useState(false);
   const aliveRef = useRef(true);
   const busyRef = useRef(false);
-  const iters = clampIters(itersText, PRESETS[preset].iters);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -83,22 +97,10 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
     };
   }, []);
 
-  const engineListKey = engineList.join(",");
-  useEffect(() => {
-    if (engineList.length > 0 && !engineList.includes(engine)) {
-      setEngine(defaultEngine && engineList.includes(defaultEngine) ? defaultEngine : engineList[0]!);
-    }
-  }, [engineListKey, engine, defaultEngine]);
-
-  const pickPreset = (p: Exclude<PresetName, "custom">): void => {
-    setPreset(p);
-    setFrames(PRESETS[p].frames);
-    setSplats(PRESETS[p].splats);
-    setItersText(String(PRESETS[p].iters));
+  const commitIterations = (): void => {
+    setEdits(prev => ({ ...prev, itersText: iters === base.iterations ? undefined : String(iters) }));
   };
-  useEffect(() => { pickPreset(preset); }, [engine, presets]);
-  const custom = frames !== PRESETS[preset].frames || splats !== PRESETS[preset].splats || iters !== PRESETS[preset].iters;
-  const disabled = disabledReason !== null;
+  const reason = disabledReason ?? (!engineList.includes(engine) ? "所选引擎暂不可用，请检查电脑配置或选择其他方式" : null);
 
   return (
     <div class="ks-glass-panel ks-drawer" role="dialog" aria-label="重新生成空间">
@@ -143,29 +145,37 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
                 class={engine === en ? "is-on" : ""}
                 title={engineLabel(en)}
                 data-engine={en}
-                onClick={() => setEngine(en)}
+                onClick={() => { if (engine !== en) { setEngine(en); setEdits({}); } }}
               >
                 {engineLabel(en, "short")}
               </button>
             ))}
           </div>
-          <small class="ks-dfield__hint" data-engine-label={engine}>{engineLabel(engine)}</small>
+          <small class="ks-dfield__hint" data-engine-label={engineList.includes(engine) ? engine : undefined}>
+            {engineList.includes(engine) ? engineLabel(engine) : engineList.length > 0 ? "请选择可用的生成方式" : "暂无可用的重建引擎"}
+          </small>
         </div>
         <div class="ks-dfield">
-          <span>预设{custom && <em> · 自定义</em>}</span>
+          <span>预设{custom && <em> · 已微调</em>}</span>
           <div class="ks-segmented ks-segmented--dark">
-            {(Object.keys(PRESETS) as Array<keyof typeof PRESETS>).map((p) => (
-              <button type="button" key={p} class={preset === p && !custom ? "is-on" : ""} onClick={() => pickPreset(p)}>{PRESETS[p].label}</button>
+            {(Object.keys(LABELS) as Preset[]).map((p) => (
+              <button type="button" key={p} class={preset === p ? "is-on" : ""} onClick={() => { setPreset(p); setEdits({}); }}>{LABELS[p]}</button>
             ))}
           </div>
         </div>
         <label class="ks-dfield">
           <span>画面帧数 <b class="num">{frames}</b></span>
-          <input type="range" min={30} max={200} step={5} value={frames} onInput={(e) => setFrames(Number((e.target as HTMLInputElement).value))} />
+          <input type="range" min={30} max={200} step={5} value={frames} onInput={e => {
+            const value = Number(e.currentTarget.value);
+            setEdits(prev => ({ ...prev, frames: value === base.target_frames ? undefined : value }));
+          }} />
         </label>
         <label class="ks-dfield">
           <span>细节上限 <b class="num">{formatCount(splats)}</b></span>
-          <input type="range" min={100_000} max={1_500_000} step={50_000} value={splats} onInput={(e) => setSplats(Number((e.target as HTMLInputElement).value))} />
+          <input type="range" min={100_000} max={1_500_000} step={50_000} value={splats} onInput={e => {
+            const value = Number(e.currentTarget.value);
+            setEdits(prev => ({ ...prev, splats: value === base.max_splats ? undefined : value }));
+          }} />
         </label>
         <label class="ks-dfield">
           <span>训练轮数</span>
@@ -176,23 +186,27 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
             max={ITER_MAX}
             step={1000}
             value={itersText}
-            onInput={(e) => setItersText((e.target as HTMLInputElement).value)}
-            onBlur={() => setItersText(String(iters))}
+            onInput={e => {
+              const value = e.currentTarget.value;
+              setEdits(prev => ({ ...prev, itersText: value }));
+            }}
+            onBlur={commitIterations}
           />
         </label>
-        <div class="ks-dfield ks-drawer__submit" title={disabledReason ?? undefined}>
+        <div class="ks-dfield ks-drawer__submit" title={reason ?? undefined}>
           <button
             type="button"
             class="ks-btn ks-btn--primary"
-            disabled={disabled || busy}
+            disabled={reason !== null || busy}
             onClick={async () => {
-              if (disabled || busyRef.current) return;
+              if (reason || busyRef.current) return;
               if (engine === "gsplat" && !window.confirm("使用 Colab 云端 GPU 训练？将发送抽帧图片和稀疏点云，可能消耗付费算力。")) return;
-              setItersText(String(iters));
+              if (engine === "mock" && !window.confirm("演示模式只会生成示例模型，并将它设为当前版本。继续吗？")) return;
+              commitIterations();
               busyRef.current = true;
               setBusy(true);
               try {
-                await onSubmit(custom ? { engine, preset: "custom", target_frames: frames, max_splats: splats, iterations: iters } : { engine, preset });
+                await onSubmit(request);
               } finally {
                 busyRef.current = false;
                 if (aliveRef.current) setBusy(false);
@@ -201,7 +215,7 @@ export function ReconstructDrawer({ space, presets, api, onRestore, engines, def
           >
             <Icon name="refresh" size={16} />{busy ? "提交中…" : "开始重新生成"}
           </button>
-          <small>{disabledReason ?? "新版本完成前，当前空间仍可正常浏览"}</small>
+          <small>{reason ?? "新版本完成前，当前空间仍可正常浏览"}</small>
         </div>
       </div>
     </div>

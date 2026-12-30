@@ -14,6 +14,8 @@ import { BEHIND_CAMERA_Z, createScratch, sortSplats, type SortBounds, type SortS
 import type { SortRequest, SortResponse } from "./sortWorker";
 
 const SYNC_THRESHOLD = 60_000;
+// Some WebViews silently suspend a Blob worker, including after a successful first draw.
+const SORT_TIMEOUT_MS = 1500;
 /**
  * Re-sort once any view-direction component moved by ≥ 0.005 (≈ 0.29° of rotation).
  */
@@ -34,6 +36,7 @@ export class SplatSorter {
   private lastRow: Row | null = null;
   private pending: Row | null = null;
   private inFlight = false;
+  private orderTimer: ReturnType<typeof setTimeout> | null = null;
   private seq = 0;
   private visible: number;
   private front: Uint32Array;
@@ -55,24 +58,17 @@ export class SplatSorter {
   private startWorker(): void {
     try {
       const worker = new SortWorker();
+      this.worker = worker;
       if (typeof worker.postMessage !== "function") {
         this.stopWorker();
         return;
       }
       worker.onmessage = (e: MessageEvent<SortResponse>) => this.onWorkerResult(e.data);
-      worker.onerror = (e) => {
-        console.warn("[splat-sort] worker failed, falling back to main thread", e.message);
-        this.stopWorker();
-        this.inFlight = false;
-        this.lastRow = null;
-        this.pending = null;
-        this.onApplied?.();
-      };
+      worker.onerror = worker.onmessageerror = () => this.fallback();
       // The worker needs its own copy (main thread keeps centers for picking); transfer it.
       const centers = this.centers.slice(0, this.count * 3);
       const init: SortRequest = { type: "init", centers, count: this.count, bounds: this.bounds };
       worker.postMessage(init, [centers.buffer]);
-      this.worker = worker;
       this.back = new Uint32Array(this.count);
       this.mode = "worker";
     } catch (err) {
@@ -82,9 +78,29 @@ export class SplatSorter {
   }
 
   private stopWorker(): void {
-    this.worker?.terminate();
+    if (this.orderTimer !== null) clearTimeout(this.orderTimer);
+    this.orderTimer = null;
+    if (this.worker) {
+      this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
+      this.worker.terminate?.();
+    }
     this.worker = null;
+    this.back = null;
+    this.inFlight = false;
     this.mode = "main-thread";
+  }
+
+  private fallback(): void {
+    if (!this.worker) return;
+    const current = this.pending ?? this.lastRow;
+    this.stopWorker();
+    this.pending = this.lastRow = null;
+    if (current) {
+      // The worker only owns the back buffer. The front is still available for a
+      // synchronous sort. Never signal readiness before uploading a real order.
+      this.request(current);
+      this.onApplied?.();
+    }
   }
 
   private needsSort(row: Row): boolean {
@@ -116,7 +132,15 @@ export class SplatSorter {
       const out = this.back;
       this.back = null;
       const msg: SortRequest = { type: "sort", id: ++this.seq, viewRow: row, out };
-      this.worker.postMessage(msg, [out.buffer]);
+      const id = msg.id;
+      this.orderTimer = setTimeout(() => {
+        if (this.inFlight && this.seq === id) this.fallback();
+      }, SORT_TIMEOUT_MS);
+      try {
+        this.worker.postMessage(msg, [out.buffer]);
+      } catch {
+        this.fallback();
+      }
       return;
     }
     if (!this.needsSort(row)) {
@@ -131,18 +155,19 @@ export class SplatSorter {
   }
 
   private onWorkerResult(res: SortResponse): void {
+    if (!this.worker || !this.inFlight || res.id !== this.seq) return;
+    if (this.orderTimer !== null) clearTimeout(this.orderTimer);
+    this.orderTimer = null;
     this.inFlight = false;
-    if (!this.worker) return;
-    if (res.visible >= 0) {
-      const shown = this.front;
-      this.front = res.indices;
-      this.back = shown;
-      this.visible = res.visible;
-      this.apply(this.front, this.visible);
-      this.onApplied?.();
-    } else {
-      this.back = res.indices;
+    if (!Number.isSafeInteger(res.visible) || res.visible < 0 || res.visible > this.count || res.indices?.length !== this.count) {
+      this.fallback();
+      return;
     }
+    this.back = this.front;
+    this.front = res.indices;
+    this.visible = res.visible;
+    this.apply(this.front, this.visible);
+    this.onApplied?.();
     if (this.pending) {
       const next = this.pending;
       this.pending = null;
@@ -152,6 +177,7 @@ export class SplatSorter {
 
   dispose(): void {
     this.stopWorker();
+    this.pending = this.lastRow = null;
     this.onApplied = null;
   }
 }
