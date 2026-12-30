@@ -1,0 +1,35 @@
+apply plugin: 'com.android.library'
+
+group = 'app.keepspace.nativecore'
+version = '1.0.0'
+
+def expoModulesCorePlugin = new File(project(':expo-modules-core').projectDir, 'ExpoModulesCorePlugin.gradle')
+apply from: expoModulesCorePlugin
+applyKotlinExpoModulesCorePlugin()
+useCoreDependencies()
+useDefaultAndroidSdkVersions()
+
+android {
+    namespace 'app.keepspace.nativecore'
+    ndkVersion rootProject.ext.ndkVersion
+    defaultConfig {
+        consumerProguardFiles 'consumer-rules.pro'
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared'
+                cppFlags '-std=c++17', '-fexceptions', '-frtti'
+            }
+        }
+    }
+    buildFeatures { prefab true }
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+}
+
+dependencies {
+    implementation 'org.opencv:opencv:4.12.0'
+}

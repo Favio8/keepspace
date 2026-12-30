@@ -1,0 +1,6 @@
+{
+  "name": "keepspace-native",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline Android reconstruction and portable local backup for KeepSpace"
+}

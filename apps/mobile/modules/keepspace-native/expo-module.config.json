@@ -1,0 +1,9 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": [
+      "app.keepspace.nativecore.ReconstructionModule",
+      "app.keepspace.nativecore.BackupModule"
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(keepspace_native LANGUAGES CXX)
+find_package(OpenCV REQUIRED CONFIG)
+add_library(keepspace_native SHARED bridge.cpp sfm.cpp gaussian.cpp)
+target_compile_features(keepspace_native PRIVATE cxx_std_17)
+target_compile_options(keepspace_native PRIVATE -Wall -Wextra -fvisibility=hidden)
+target_link_options(keepspace_native PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(keepspace_native PRIVATE OpenCV::opencv_java4 jnigraphics)
